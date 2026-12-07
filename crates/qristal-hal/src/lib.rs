@@ -1,0 +1,735 @@
+#![cfg_attr(not(feature = "std"), no_std)]
+
+extern crate alloc;
+
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicUsize, Ordering};
+
+/// ITU-R BT.709 integer luma weights in Q16 fixed-point (`13933 + 46871 + 4732 = 65536`).
+pub const LUMA_Q16_R: u32 = 13_933;
+pub const LUMA_Q16_G: u32 = 46_871;
+pub const LUMA_Q16_B: u32 = 4_732;
+
+/// Input pixel memory layout for zero-copy host ingestion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PixelFormat {
+    /// Single-channel 8-bit luma (`Y800`, `Gray8`, or the `Y` plane of `NV12` / `YUV420p`).
+    Gray8,
+    /// 4-byte `R, G, B, A` (`Web ImageData`, `HTMLCanvasElement`, `PNG` decode).
+    Rgba8,
+    /// 4-byte `B, G, R, A` (`Windows MediaFoundation`, `macOS/iOS CVPixelBuffer`, `X11`).
+    Bgra8,
+}
+
+impl PixelFormat {
+    #[inline]
+    pub const fn bytes_per_pixel(self) -> usize {
+        match self {
+            Self::Gray8 => 1,
+            Self::Rgba8 | Self::Bgra8 => 4,
+        }
+    }
+}
+
+/// Borrowed strided 2D pixel view (`0` heap allocations on camera/canvas buffer handoff).
+#[derive(Clone, Copy, Debug)]
+pub struct ImageView<'a> {
+    pub data: &'a [u8],
+    pub width: usize,
+    pub height: usize,
+    /// Byte distance between consecutive rows (`>= width * format.bytes_per_pixel()`).
+    pub row_stride: usize,
+    pub format: PixelFormat,
+}
+
+impl<'a> ImageView<'a> {
+    #[inline]
+    pub fn gray8(data: &'a [u8], width: usize, height: usize) -> Option<Self> {
+        Self::with_stride(data, width, height, width, PixelFormat::Gray8)
+    }
+
+    #[inline]
+    pub fn rgba8(data: &'a [u8], width: usize, height: usize) -> Option<Self> {
+        Self::with_stride(data, width, height, width.checked_mul(4)?, PixelFormat::Rgba8)
+    }
+
+    #[inline]
+    pub fn bgra8(data: &'a [u8], width: usize, height: usize) -> Option<Self> {
+        Self::with_stride(data, width, height, width.checked_mul(4)?, PixelFormat::Bgra8)
+    }
+
+    #[inline]
+    pub fn with_stride(
+        data: &'a [u8],
+        width: usize,
+        height: usize,
+        row_stride: usize,
+        format: PixelFormat,
+    ) -> Option<Self> {
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let min_row_bytes = width.checked_mul(format.bytes_per_pixel())?;
+        if row_stride < min_row_bytes {
+            return None;
+        }
+        let needed = row_stride
+            .checked_mul(height - 1)?
+            .checked_add(min_row_bytes)?;
+        if data.len() < needed {
+            return None;
+        }
+        Some(Self {
+            data,
+            width,
+            height,
+            row_stride,
+            format,
+        })
+    }
+
+    #[inline]
+    pub fn is_tight_gray8(&self) -> bool {
+        self.format == PixelFormat::Gray8 && self.row_stride == self.width
+    }
+}
+
+// ==================== MULTI-ISA SIMD DISPATCH (`wasm32-simd128` / `NEON` / `AVX2` / `Scalar`) ====================
+
+#[inline]
+fn rgba_row_to_luma_scalar<const BGRA: bool>(row: &[u8], out: &mut [u8], hist: &mut [u32; 256]) {
+    for (px, dst) in row.chunks_exact(4).zip(out.iter_mut()) {
+        let (r, g, b) = if BGRA {
+            (u32::from(px[2]), u32::from(px[1]), u32::from(px[0]))
+        } else {
+            (u32::from(px[0]), u32::from(px[1]), u32::from(px[2]))
+        };
+        let y = ((LUMA_Q16_R * r + LUMA_Q16_G * g + LUMA_Q16_B * b + 32_768) >> 16) as u8;
+        *dst = y;
+        hist[usize::from(y)] += 1;
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
+fn rgba_row_to_luma_wasm<const BGRA: bool>(row: &[u8], out: &mut [u8], hist: &mut [u32; 256]) {
+    use core::arch::wasm32::*;
+    let pixels = out.len();
+    let chunks = pixels / 4;
+    let mask = u32x4_splat(0xFF);
+    let (c0, c2) = if BGRA {
+        (u32x4_splat(LUMA_Q16_B), u32x4_splat(LUMA_Q16_R))
+    } else {
+        (u32x4_splat(LUMA_Q16_R), u32x4_splat(LUMA_Q16_B))
+    };
+    let c1 = u32x4_splat(LUMA_Q16_G);
+    let half = u32x4_splat(32_768);
+
+    for i in 0..chunks {
+        let base = i * 4;
+        // SAFETY: `base * 4 + 16 <= row.len()`.
+        let v = unsafe { v128_load(row.as_ptr().add(base * 4) as *const v128) };
+        let ch0 = v128_and(v, mask);
+        let ch1 = v128_and(u32x4_shr(v, 8), mask);
+        let ch2 = v128_and(u32x4_shr(v, 16), mask);
+        let acc = i32x4_add(
+            i32x4_add(i32x4_mul(ch0, c0), i32x4_mul(ch1, c1)),
+            i32x4_add(i32x4_mul(ch2, c2), half),
+        );
+        let y = u32x4_shr(acc, 16);
+        let y0 = u32x4_extract_lane::<0>(y) as u8;
+        let y1 = u32x4_extract_lane::<1>(y) as u8;
+        let y2 = u32x4_extract_lane::<2>(y) as u8;
+        let y3 = u32x4_extract_lane::<3>(y) as u8;
+        out[base] = y0;
+        out[base + 1] = y1;
+        out[base + 2] = y2;
+        out[base + 3] = y3;
+        hist[usize::from(y0)] += 1;
+        hist[usize::from(y1)] += 1;
+        hist[usize::from(y2)] += 1;
+        hist[usize::from(y3)] += 1;
+    }
+    let rem = chunks * 4;
+    if rem < pixels {
+        rgba_row_to_luma_scalar::<BGRA>(&row[(rem * 4)..], &mut out[rem..], hist);
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn rgba_row_to_luma_neon<const BGRA: bool>(row: &[u8], out: &mut [u8], hist: &mut [u32; 256]) {
+    use core::arch::aarch64::*;
+    let pixels = out.len();
+    let chunks = pixels / 8;
+    // Q8 weights (`54 + 183 + 19 = 256`) match BT.709 within <= 1 LSB, or exact Q16 4-wide:
+    // Use exact Q16 4-wide lanes so NEON, AVX2, Wasm SIMD128, and Scalar produce bit-identical u8 luma!
+    let chunks4 = pixels / 4;
+    // SAFETY: `aarch64` always mandates NEON.
+    unsafe {
+        let (w0, w2) = if BGRA {
+            (vdupq_n_u32(LUMA_Q16_B), vdupq_n_u32(LUMA_Q16_R))
+        } else {
+            (vdupq_n_u32(LUMA_Q16_R), vdupq_n_u32(LUMA_Q16_B))
+        };
+        let w1 = vdupq_n_u32(LUMA_Q16_G);
+        let half = vdupq_n_u32(32_768);
+        let mask = vdupq_n_u32(0xFF);
+        let _ = chunks;
+        for i in 0..chunks4 {
+            let base = i * 4;
+            let v = vld1q_u32(row.as_ptr().add(base * 4) as *const u32);
+            let ch0 = vandq_u32(v, mask);
+            let ch1 = vandq_u32(vshrq_n_u32(v, 8), mask);
+            let ch2 = vandq_u32(vshrq_n_u32(v, 16), mask);
+            let acc = vaddq_u32(
+                vaddq_u32(vmulq_u32(ch0, w0), vmulq_u32(ch1, w1)),
+                vaddq_u32(vmulq_u32(ch2, w2), half),
+            );
+            let y = vshrq_n_u32(acc, 16);
+            let mut lanes = [0u32; 4];
+            vst1q_u32(lanes.as_mut_ptr(), y);
+            for k in 0..4 {
+                let yk = lanes[k] as u8;
+                out[base + k] = yk;
+                hist[usize::from(yk)] += 1;
+            }
+        }
+    }
+    let rem = chunks4 * 4;
+    if rem < pixels {
+        rgba_row_to_luma_scalar::<BGRA>(&row[(rem * 4)..], &mut out[rem..], hist);
+    }
+}
+
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn rgba_row_to_luma_avx2<const BGRA: bool>(
+    row: &[u8],
+    out: &mut [u8],
+    hist: &mut [u32; 256],
+) {
+    use core::arch::x86_64::*;
+    let pixels = out.len();
+    let chunks8 = pixels / 8;
+    let mask = _mm256_set1_epi32(0xFF);
+    let (w0, w2) = if BGRA {
+        (
+            _mm256_set1_epi32(LUMA_Q16_B as i32),
+            _mm256_set1_epi32(LUMA_Q16_R as i32),
+        )
+    } else {
+        (
+            _mm256_set1_epi32(LUMA_Q16_R as i32),
+            _mm256_set1_epi32(LUMA_Q16_B as i32),
+        )
+    };
+    let w1 = _mm256_set1_epi32(LUMA_Q16_G as i32);
+    let half = _mm256_set1_epi32(32_768);
+
+    for i in 0..chunks8 {
+        let base = i * 8;
+        let v = unsafe { _mm256_loadu_si256(row.as_ptr().add(base * 4) as *const __m256i) };
+        let ch0 = _mm256_and_si256(v, mask);
+        let ch1 = _mm256_and_si256(_mm256_srli_epi32(v, 8), mask);
+        let ch2 = _mm256_and_si256(_mm256_srli_epi32(v, 16), mask);
+        let acc = _mm256_add_epi32(
+            _mm256_add_epi32(_mm256_mullo_epi32(ch0, w0), _mm256_mullo_epi32(ch1, w1)),
+            _mm256_add_epi32(_mm256_mullo_epi32(ch2, w2), half),
+        );
+        let y = _mm256_srli_epi32(acc, 16);
+        let mut lanes = [0u32; 8];
+        unsafe { _mm256_storeu_si256(lanes.as_mut_ptr() as *mut __m256i, y) };
+        for k in 0..8 {
+            let yk = lanes[k] as u8;
+            out[base + k] = yk;
+            hist[usize::from(yk)] += 1;
+        }
+    }
+    let rem = chunks8 * 8;
+    if rem < pixels {
+        rgba_row_to_luma_scalar::<BGRA>(&row[(rem * 4)..], &mut out[rem..], hist);
+    }
+}
+
+/// Converts any strided `ImageView` (`Gray8`, `Rgba8`, `Bgra8`) into a contiguous `u8` luma plane
+/// and 256-bin histogram using the fastest available ISA (`AVX2`, `NEON`, `Wasm SIMD128`, or `Scalar`).
+/// All SIMD paths compute the exact Q16 BT.709 formula, guaranteeing bit-identical cross-platform outputs.
+pub fn extract_luma_and_histogram(view: ImageView<'_>, dst_gray: &mut [u8], hist: &mut [u32; 256]) {
+    let pixels = view.width * view.height;
+    assert!(dst_gray.len() >= pixels);
+    hist.fill(0);
+
+    match view.format {
+        PixelFormat::Gray8 => {
+            for y in 0..view.height {
+                let src = &view.data[(y * view.row_stride)..(y * view.row_stride + view.width)];
+                let dst = &mut dst_gray[(y * view.width)..((y + 1) * view.width)];
+                dst.copy_from_slice(src);
+                for &g in src {
+                    hist[usize::from(g)] += 1;
+                }
+            }
+        }
+        PixelFormat::Rgba8 => {
+            for y in 0..view.height {
+                let row =
+                    &view.data[(y * view.row_stride)..(y * view.row_stride + view.width * 4)];
+                let dst = &mut dst_gray[(y * view.width)..((y + 1) * view.width)];
+                dispatch_rgba_row::<false>(row, dst, hist);
+            }
+        }
+        PixelFormat::Bgra8 => {
+            for y in 0..view.height {
+                let row =
+                    &view.data[(y * view.row_stride)..(y * view.row_stride + view.width * 4)];
+                let dst = &mut dst_gray[(y * view.width)..((y + 1) * view.width)];
+                dispatch_rgba_row::<true>(row, dst, hist);
+            }
+        }
+    }
+}
+
+#[inline]
+fn dispatch_rgba_row<const BGRA: bool>(row: &[u8], dst: &mut [u8], hist: &mut [u32; 256]) {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        return rgba_row_to_luma_wasm::<BGRA>(row, dst, hist);
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        return rgba_row_to_luma_neon::<BGRA>(row, dst, hist);
+    }
+    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: guarded by runtime AVX2 detection.
+            unsafe {
+                return rgba_row_to_luma_avx2::<BGRA>(row, dst, hist);
+            }
+        }
+    }
+    #[allow(unreachable_code)]
+    rgba_row_to_luma_scalar::<BGRA>(row, dst, hist);
+}
+
+/// Fast SIMD bitwise polarity inversion (`buf[i] ^= 0xFF`).
+#[inline]
+pub fn invert_u8_in_place(buf: &mut [u8]) {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        use core::arch::wasm32::*;
+        let ones = u8x16_splat(0xFF);
+        let chunks = buf.len() / 16;
+        for i in 0..chunks {
+            let off = i * 16;
+            unsafe {
+                let ptr = buf.as_mut_ptr().add(off) as *mut v128;
+                v128_store(ptr, v128_xor(v128_load(ptr), ones));
+            }
+        }
+        for b in &mut buf[(chunks * 16)..] {
+            *b ^= 0xFF;
+        }
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::aarch64::*;
+        let chunks = buf.len() / 16;
+        unsafe {
+            for i in 0..chunks {
+                let ptr = buf.as_mut_ptr().add(i * 16);
+                vst1q_u8(ptr, vmvnq_u8(vld1q_u8(ptr)));
+            }
+        }
+        for b in &mut buf[(chunks * 16)..] {
+            *b ^= 0xFF;
+        }
+        return;
+    }
+    #[allow(unreachable_code)]
+    for word in buf.chunks_exact_mut(8) {
+        let v = u64::from_ne_bytes(word.try_into().unwrap()) ^ u64::MAX;
+        word.copy_from_slice(&v.to_ne_bytes());
+    }
+    let rem = (buf.len() / 8) * 8;
+    #[allow(unreachable_code)]
+    for b in &mut buf[rem..] {
+        *b ^= 0xFF;
+    }
+}
+
+/// Exact 2x2 rounded box-filter dyadic downsampler (`((a + b + c + d + 2) >> 2)`).
+#[inline]
+pub fn downsample_2x2_box(src: &[u8], dst: &mut [u8], width: usize, height: usize) {
+    let hw = width >> 1;
+    let hh = height >> 1;
+    assert!(dst.len() >= hw * hh);
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::aarch64::*;
+        for y in 0..hh {
+            let r0 = &src[(y * 2) * width..];
+            let r1 = &src[(y * 2 + 1) * width..];
+            let out_row = &mut dst[(y * hw)..((y + 1) * hw)];
+            let chunks = hw / 8;
+            unsafe {
+                for i in 0..chunks {
+                    let s0 = vpaddlq_u8(vld1q_u8(r0.as_ptr().add(i * 16)));
+                    let s1 = vpaddlq_u8(vld1q_u8(r1.as_ptr().add(i * 16)));
+                    let sum = vaddq_u16(s0, s1);
+                    let avg = vrshrn_n_u16(sum, 2);
+                    vst1_u8(out_row.as_mut_ptr().add(i * 8), avg);
+                }
+            }
+            for x in (chunks * 8)..hw {
+                let c = x * 2;
+                out_row[x] = ((u16::from(r0[c])
+                    + u16::from(r0[c + 1])
+                    + u16::from(r1[c])
+                    + u16::from(r1[c + 1])
+                    + 2)
+                    >> 2) as u8;
+            }
+        }
+        return;
+    }
+
+    #[allow(unreachable_code)]
+    for y in 0..hh {
+        let r0 = (y * 2) * width;
+        let r1 = r0 + width;
+        let out_off = y * hw;
+        for x in 0..hw {
+            let c = x * 2;
+            dst[out_off + x] = ((u16::from(src[r0 + c])
+                + u16::from(src[r0 + c + 1])
+                + u16::from(src[r1 + c])
+                + u16::from(src[r1 + c + 1])
+                + 2)
+                >> 2) as u8;
+        }
+    }
+}
+
+// ==================== MONOTONIC CLOCK & SUB-MILLISECOND BUDGET PREEMPTION ====================
+
+/// Monotonic microsecond clock trait for Anytime deadline scheduling.
+pub trait MonotonicClock: Sync {
+    /// Returns elapsed microseconds since an arbitrary monotonic epoch.
+    fn now_us(&self) -> u64;
+}
+
+/// Externally driven or zero-clock (`no_std` / deterministic unit test fallback).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FixedClock(pub u64);
+
+impl MonotonicClock for FixedClock {
+    #[inline(always)]
+    fn now_us(&self) -> u64 {
+        self.0
+    }
+}
+
+/// Function-pointer clock used by Wasm hosts (`performance.now() * 1000.0` import).
+#[derive(Clone, Copy)]
+pub struct FnClock(pub fn() -> u64);
+
+impl MonotonicClock for FnClock {
+    #[inline(always)]
+    fn now_us(&self) -> u64 {
+        (self.0)()
+    }
+}
+
+#[cfg(feature = "std")]
+#[derive(Clone, Copy, Debug)]
+pub struct StdClock {
+    origin: std::time::Instant,
+}
+
+#[cfg(feature = "std")]
+impl Default for StdClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(feature = "std")]
+impl StdClock {
+    #[inline]
+    pub fn new() -> Self {
+        Self {
+            origin: std::time::Instant::now(),
+        }
+    }
+}
+
+#[cfg(feature = "std")]
+impl MonotonicClock for StdClock {
+    #[inline]
+    fn now_us(&self) -> u64 {
+        self.origin.elapsed().as_micros() as u64
+    }
+}
+
+/// Execution budget policy shared across every Anytime tier, surface solver, and RS OSD loop.
+#[derive(Clone, Copy, Debug)]
+pub struct BudgetPolicy {
+    /// Soft deadline in microseconds (`u64::MAX` for `exhaustive-offline`, `42_000` for `realtime-42ms`).
+    pub deadline_us: u64,
+    /// Maximum hypothesis evaluations (`usize::MAX` for multi-QR / offline, `10` for realtime single-QR).
+    pub max_hypothesis_evaluations: usize,
+}
+
+impl BudgetPolicy {
+    #[inline]
+    pub const fn exhaustive_offline() -> Self {
+        Self {
+            deadline_us: 650_000,
+            max_hypothesis_evaluations: 28,
+        }
+    }
+
+    #[inline]
+    pub const fn realtime_42ms() -> Self {
+        Self {
+            deadline_us: 42_000,
+            max_hypothesis_evaluations: 12,
+        }
+    }
+
+    #[inline]
+    pub const fn with_deadline_ms(ms: u64) -> Self {
+        Self {
+            deadline_us: ms.saturating_mul(1_000),
+            max_hypothesis_evaluations: 48,
+        }
+    }
+}
+
+pub struct BudgetTracker<'a> {
+    clock: &'a dyn MonotonicClock,
+    start_us: u64,
+    deadline_abs_us: u64,
+    max_evals: usize,
+    evals: AtomicUsize,
+}
+
+impl<'a> BudgetTracker<'a> {
+    #[inline]
+    pub fn new(clock: &'a dyn MonotonicClock, policy: BudgetPolicy) -> Self {
+        let start_us = clock.now_us();
+        Self {
+            clock,
+            start_us,
+            deadline_abs_us: start_us.saturating_add(policy.deadline_us),
+            max_evals: policy.max_hypothesis_evaluations,
+            evals: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    pub fn elapsed_us(&self) -> u64 {
+        self.clock.now_us().saturating_sub(self.start_us)
+    }
+
+    #[inline]
+    pub fn has_time_budget(&self) -> bool {
+        self.clock.now_us() < self.deadline_abs_us
+    }
+
+    #[inline]
+    pub fn has_budget(&self) -> bool {
+        let ev = self.evals.load(Ordering::Relaxed);
+        ev == 0 || (ev < self.max_evals && self.has_time_budget())
+    }
+
+    #[inline]
+    pub fn record_evaluation(&self) -> usize {
+        self.evals.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    #[inline]
+    pub fn evaluations(&self) -> usize {
+        self.evals.load(Ordering::Relaxed)
+    }
+}
+
+// ==================== WORK-STEALING PARALLEL POOL (ZERO EXTERNAL CRATES!) ====================
+
+/// Work-stealing parallel map trait for independent multi-QR cliques or spatial tiles.
+pub trait ParallelPool: Sync {
+    fn thread_count(&self) -> usize;
+
+    fn map_indexed<T, R, F>(&self, items: &[T], f: F) -> Vec<R>
+    where
+        T: Sync,
+        R: Send,
+        F: Fn(usize, &T) -> R + Sync;
+}
+
+/// Single-threaded deterministic executor (`#![no_std]` & single-worker Wasm).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SequentialPool;
+
+impl ParallelPool for SequentialPool {
+    #[inline]
+    fn thread_count(&self) -> usize {
+        1
+    }
+
+    fn map_indexed<T, R, F>(&self, items: &[T], f: F) -> Vec<R>
+    where
+        T: Sync,
+        R: Send,
+        F: Fn(usize, &T) -> R + Sync,
+    {
+        items.iter().enumerate().map(|(i, item)| f(i, item)).collect()
+    }
+}
+
+/// Zero-crate lock-free atomic work-stealing thread pool built on `std::thread::scope`!
+/// Automatically scales across all cores on macOS, Linux, and Windows without `rayon`.
+#[cfg(feature = "std")]
+#[derive(Clone, Copy, Debug)]
+pub struct NativeWorkStealingPool {
+    pub threads: usize,
+}
+
+#[cfg(feature = "std")]
+impl Default for NativeWorkStealingPool {
+    fn default() -> Self {
+        let n = std::thread::available_parallelism()
+            .map(|p| p.get())
+            .unwrap_or(1)
+            .clamp(1, 32);
+        Self { threads: n }
+    }
+}
+
+#[cfg(feature = "std")]
+impl ParallelPool for NativeWorkStealingPool {
+    #[inline]
+    fn thread_count(&self) -> usize {
+        self.threads
+    }
+
+    fn map_indexed<T, R, F>(&self, items: &[T], f: F) -> Vec<R>
+    where
+        T: Sync,
+        R: Send,
+        F: Fn(usize, &T) -> R + Sync,
+    {
+        let n = items.len();
+        if n <= 1 || self.threads <= 1 {
+            return SequentialPool.map_indexed(items, f);
+        }
+        let workers = self.threads.min(n);
+        let cursor = AtomicUsize::new(0);
+        let mut slots: Vec<Option<R>> = (0..n).map(|_| None).collect();
+        // Split `slots` into per-worker collected `(idx, R)` batches to avoid false sharing
+        let batches: Vec<Vec<(usize, R)>> = std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                handles.push(s.spawn(|| {
+                    let mut local = Vec::new();
+                    loop {
+                        let idx = cursor.fetch_add(1, Ordering::Relaxed);
+                        if idx >= n {
+                            break;
+                        }
+                        local.push((idx, f(idx, &items[idx])));
+                    }
+                    local
+                }));
+            }
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for batch in batches {
+            for (idx, val) in batch {
+                slots[idx] = Some(val);
+            }
+        }
+        slots.into_iter().map(|opt| opt.unwrap()).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn simd_and_scalar_luma_match_bit_identically_on_rgba_and_bgra() {
+        let width = 37;
+        let height = 5;
+        let stride = 160; // padded stride > 37 * 4
+        let mut rgba = alloc::vec![0u8; stride * height];
+        let mut bgra = alloc::vec![0u8; stride * height];
+        for y in 0..height {
+            for x in 0..width {
+                let r = ((x * 19 + y * 53) & 0xFF) as u8;
+                let g = ((x * 71 + y * 11 + 40) & 0xFF) as u8;
+                let b = ((x * 131 + y * 97 + 9) & 0xFF) as u8;
+                let off = y * stride + x * 4;
+                rgba[off..off + 4].copy_from_slice(&[r, g, b, 255]);
+                bgra[off..off + 4].copy_from_slice(&[b, g, r, 255]);
+            }
+        }
+
+        let v_rgba = ImageView::with_stride(&rgba, width, height, stride, PixelFormat::Rgba8).unwrap();
+        let v_bgra = ImageView::with_stride(&bgra, width, height, stride, PixelFormat::Bgra8).unwrap();
+
+        let mut g1 = alloc::vec![0u8; width * height];
+        let mut g2 = alloc::vec![0u8; width * height];
+        let mut h1 = [0u32; 256];
+        let mut h2 = [0u32; 256];
+        extract_luma_and_histogram(v_rgba, &mut g1, &mut h1);
+        extract_luma_and_histogram(v_bgra, &mut g2, &mut h2);
+        assert_eq!(g1, g2);
+        assert_eq!(h1, h2);
+
+        // Verify against pure scalar reference
+        let mut ref_g = alloc::vec![0u8; width * height];
+        let mut ref_h = [0u32; 256];
+        for y in 0..height {
+            rgba_row_to_luma_scalar::<false>(
+                &rgba[(y * stride)..(y * stride + width * 4)],
+                &mut ref_g[(y * width)..((y + 1) * width)],
+                &mut ref_h,
+            );
+        }
+        assert_eq!(g1, ref_g);
+        assert_eq!(h1, ref_h);
+    }
+
+    #[test]
+    fn box_2x2_and_invert_preserve_exact_values() {
+        let src: Vec<u8> = (0..64).map(|i| (i * 3) as u8).collect();
+        let mut dst = alloc::vec![0u8; 16];
+        downsample_2x2_box(&src, &mut dst, 8, 8);
+        assert_eq!(
+            dst[0],
+            ((u16::from(src[0]) + u16::from(src[1]) + u16::from(src[8]) + u16::from(src[9]) + 2) >> 2)
+                as u8
+        );
+        let orig = src.clone();
+        let mut inv = src;
+        invert_u8_in_place(&mut inv);
+        invert_u8_in_place(&mut inv);
+        assert_eq!(inv, orig);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn native_work_stealing_pool_preserves_order_and_results() {
+        let pool = NativeWorkStealingPool { threads: 4 };
+        let inputs: Vec<usize> = (0..100).collect();
+        let out = pool.map_indexed(&inputs, |idx, &v| idx + v * v);
+        for i in 0..100 {
+            assert_eq!(out[i], i + i * i);
+        }
+    }
+}

@@ -1,0 +1,744 @@
+use std::cell::RefCell;
+
+const RECORD_STRIDE: usize = 12; // cx, cy, size, score, x0, y0, x1, y1, x2, y2, x3, y3
+const PEAK_STRIDE: usize = 6; // x, y, module_pitch, response, contrast_snr, z_score
+
+#[derive(Clone, Copy)]
+struct Pt {
+    x: f64,
+    y: f64,
+}
+
+#[inline]
+fn find_root(parent: &mut [u32], mut x: u32) -> u32 {
+    while parent[x as usize] != x {
+        let p = parent[x as usize];
+        parent[x as usize] = parent[p as usize];
+        x = p;
+    }
+    x
+}
+
+#[inline]
+fn union_roots(parent: &mut [u32], a: u32, b: u32) -> u32 {
+    let ra = find_root(parent, a);
+    let rb = find_root(parent, b);
+    if ra == rb {
+        return ra;
+    }
+    if ra < rb {
+        parent[rb as usize] = ra;
+        ra
+    } else {
+        parent[ra as usize] = rb;
+        rb
+    }
+}
+
+#[inline]
+fn cross2(o: Pt, a: Pt, b: Pt) -> f64 {
+    (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x)
+}
+
+fn convex_hull(points: &mut Vec<Pt>) -> Vec<Pt> {
+    if points.len() <= 3 {
+        return points.clone();
+    }
+    points.sort_by(|a, b| {
+        a.x.total_cmp(&b.x).then_with(|| a.y.total_cmp(&b.y))
+    });
+    let mut lower: Vec<Pt> = Vec::with_capacity(points.len());
+    for &p in points.iter() {
+        while lower.len() >= 2 && cross2(lower[lower.len() - 2], lower[lower.len() - 1], p) <= 0.0 {
+            lower.pop();
+        }
+        lower.push(p);
+    }
+    let mut upper: Vec<Pt> = Vec::with_capacity(points.len());
+    for &p in points.iter().rev() {
+        while upper.len() >= 2 && cross2(upper[upper.len() - 2], upper[upper.len() - 1], p) <= 0.0 {
+            upper.pop();
+        }
+        upper.push(p);
+    }
+    lower.pop();
+    upper.pop();
+    lower.extend(upper);
+    lower
+}
+
+fn reduce_hull_to_quad(mut hull: Vec<Pt>) -> Option<[Pt; 4]> {
+    if hull.len() < 4 {
+        return None;
+    }
+    while hull.len() > 4 {
+        let n = hull.len();
+        let mut min_idx = 0;
+        let mut min_area2 = f64::INFINITY;
+        for i in 0..n {
+            let prev = hull[(i + n - 1) % n];
+            let curr = hull[i];
+            let next = hull[(i + 1) % n];
+            let area2 = cross2(prev, curr, next).abs();
+            if area2 < min_area2 {
+                min_area2 = area2;
+                min_idx = i;
+            }
+        }
+        hull.remove(min_idx);
+    }
+    Some([hull[0], hull[1], hull[2], hull[3]])
+}
+
+fn diagonal_intersection(q: [Pt; 4]) -> Option<Pt> {
+    let [a, b, c, d] = q;
+    let (rx, ry) = (c.x - a.x, c.y - a.y);
+    let (sx, sy) = (d.x - b.x, d.y - b.y);
+    let denom = rx * sy - ry * sx;
+    if denom.abs() < 1e-9 {
+        return None;
+    }
+    let t = ((b.x - a.x) * sy - (b.y - a.y) * sx) / denom;
+    Some(Pt {
+        x: a.x + t * rx,
+        y: a.y + t * ry,
+    })
+}
+
+#[derive(Default)]
+pub struct TopoState {
+    labels: Vec<u32>,
+    parent: Vec<u32>,
+    output: Vec<f64>,
+    sat: Vec<u32>,
+    sat2: Vec<f64>,
+    peaks_output: Vec<f64>,
+}
+
+impl TopoState {
+    pub fn output_ptr(&self) -> *const f64 {
+        self.output.as_ptr()
+    }
+
+    pub fn peaks_output_ptr(&self) -> *const f64 {
+        self.peaks_output.as_ptr()
+    }
+
+    /// Resident `(8, 4)` Digital Jordan Inclusion Tree finder extractor.
+    pub fn detect_topo_on(&mut self, binary: &[u8], width: usize, height: usize) -> usize {
+        self.output.clear();
+        let pixels = width.saturating_mul(height);
+        if width < 7 || height < 7 || binary.len() < pixels {
+            return 0;
+        }
+        self.labels.resize(pixels, 0);
+        self.parent.clear();
+        self.parent.push(0); // label 0 unused
+        let mut next_label = 1u32;
+
+        // Pass 1: unified (8, 4) Jordan union-find
+        for y in 0..height {
+            let row = y * width;
+            let prev_row = row.wrapping_sub(width);
+            for x in 0..width {
+                let idx = row + x;
+                let dark = binary[idx] == 0;
+                let mut best = 0u32;
+                let mut try_merge = |n_idx: usize, parent: &mut Vec<u32>, labels: &[u32]| {
+                    if (binary[n_idx] == 0) != dark {
+                        return;
+                    }
+                    let root = find_root(parent, labels[n_idx]);
+                    if best == 0 {
+                        best = root;
+                    } else if best != root {
+                        best = union_roots(parent, best, root);
+                    }
+                };
+                if dark {
+                    if y > 0 {
+                        if x > 0 {
+                            try_merge(prev_row + x - 1, &mut self.parent, &self.labels);
+                        }
+                        try_merge(prev_row + x, &mut self.parent, &self.labels);
+                        if x + 1 < width {
+                            try_merge(prev_row + x + 1, &mut self.parent, &self.labels);
+                        }
+                    }
+                    if x > 0 {
+                        try_merge(idx - 1, &mut self.parent, &self.labels);
+                    }
+                } else {
+                    if y > 0 {
+                        try_merge(prev_row + x, &mut self.parent, &self.labels);
+                    }
+                    if x > 0 {
+                        try_merge(idx - 1, &mut self.parent, &self.labels);
+                    }
+                }
+                if best == 0 {
+                    self.parent.push(next_label);
+                    self.labels[idx] = next_label;
+                    next_label += 1;
+                } else {
+                    self.labels[idx] = best;
+                }
+            }
+        }
+
+        // Pass 2: raster-first canonical IDs (`parent_id < child_id`!)
+        let mut remap = vec![0u32; next_label as usize];
+        let mut comp_count = 0usize;
+        for i in 1..(next_label as usize) {
+            let root = find_root(&mut self.parent, i as u32) as usize;
+            if remap[root] == 0 {
+                comp_count += 1;
+                remap[root] = comp_count as u32;
+            }
+            remap[i] = remap[root];
+        }
+        if comp_count < 4 {
+            return 0;
+        }
+
+        let n_slots = comp_count + 1;
+        let mut is_dark = vec![0u8; n_slots];
+        let mut touches_border = vec![0u8; n_slots];
+        let mut first_pixel = vec![-1i32; n_slots];
+        let mut area = vec![0u32; n_slots];
+        let mut min_x = vec![u32::MAX; n_slots];
+        let mut min_y = vec![u32::MAX; n_slots];
+        let mut max_x = vec![0u32; n_slots];
+        let mut max_y = vec![0u32; n_slots];
+        let mut sum_x = vec![0.0f64; n_slots];
+        let mut sum_y = vec![0.0f64; n_slots];
+        let mut sum_xx = vec![0.0f64; n_slots];
+        let mut sum_xy = vec![0.0f64; n_slots];
+        let mut sum_yy = vec![0.0f64; n_slots];
+
+        for y in 0..height {
+            let row = y * width;
+            let y_border = y == 0 || y == height - 1;
+            let yf = y as f64;
+            let yu = y as u32;
+            for x in 0..width {
+                let idx = row + x;
+                let id = remap[self.labels[idx] as usize] as usize;
+                self.labels[idx] = id as u32;
+                if first_pixel[id] < 0 {
+                    first_pixel[id] = idx as i32;
+                    is_dark[id] = u8::from(binary[idx] == 0);
+                }
+                if y_border || x == 0 || x == width - 1 {
+                    touches_border[id] = 1;
+                }
+                let xf = x as f64;
+                let xu = x as u32;
+                area[id] += 1;
+                sum_x[id] += xf;
+                sum_y[id] += yf;
+                sum_xx[id] += xf * xf;
+                sum_xy[id] += xf * yf;
+                sum_yy[id] += yf * yf;
+                if xu < min_x[id] {
+                    min_x[id] = xu;
+                }
+                if xu > max_x[id] {
+                    max_x[id] = xu;
+                }
+                if yu < min_y[id] {
+                    min_y[id] = yu;
+                }
+                if yu > max_y[id] {
+                    max_y[id] = yu;
+                }
+            }
+        }
+
+        let mut enclosing_parent = vec![0usize; n_slots];
+        let mut child_count = vec![0u32; n_slots];
+        let mut subtree_area = area.clone();
+        for id in 1..=comp_count {
+            if touches_border[id] == 0 && first_pixel[id] >= width as i32 {
+                let p_id = self.labels[(first_pixel[id] as usize) - width] as usize;
+                enclosing_parent[id] = p_id;
+                child_count[p_id] += 1;
+            }
+        }
+        for id in (1..=comp_count).rev() {
+            let p_id = enclosing_parent[id];
+            if p_id > 0 {
+                subtree_area[p_id] += subtree_area[id];
+            }
+        }
+
+        let max_side = ((width.min(height) as f64) * 0.78).max(16.0);
+        struct RingCand {
+            ring_id: usize,
+            core_id: usize,
+            white_sheet_id: usize,
+            score: f64,
+        }
+        let mut best_by_ring: Vec<RingCand> = Vec::new();
+
+        for core_id in 1..=comp_count {
+            if is_dark[core_id] == 0 || touches_border[core_id] != 0 {
+                continue;
+            }
+            if child_count[core_id] > 1 || subtree_area[core_id] - area[core_id] > 2 {
+                continue;
+            }
+            let a1 = f64::from(subtree_area[core_id]);
+            if a1 < 2.0 {
+                continue;
+            }
+            let sep_id = enclosing_parent[core_id];
+            if sep_id == 0 || is_dark[sep_id] != 0 || touches_border[sep_id] != 0 {
+                continue;
+            }
+            let ring_id = enclosing_parent[sep_id];
+            if ring_id == 0 || is_dark[ring_id] == 0 {
+                continue;
+            }
+            let ring_bw = max_x[ring_id] - min_x[ring_id] + 1;
+            let ring_bh = max_y[ring_id] - min_y[ring_id] + 1;
+            if f64::from(ring_bw.max(ring_bh)) > max_side || ring_bw < 4 || ring_bh < 4 {
+                continue;
+            }
+
+            let a2 = f64::from(subtree_area[sep_id]);
+            let a3 = f64::from(area[ring_id]) + a2;
+            let inner_ratio = a2 / a1;
+            let outer_ratio = a3 / a2;
+            if !(1.25..=7.2).contains(&inner_ratio) || !(1.18..=4.2).contains(&outer_ratio) {
+                continue;
+            }
+
+            let ca = f64::from(area[core_id]);
+            let ra = f64::from(area[ring_id]);
+            let cx1 = sum_x[core_id] / ca;
+            let cy1 = sum_y[core_id] / ca;
+            let cx3 = sum_x[ring_id] / ra;
+            let cy3 = sum_y[ring_id] / ra;
+            let sxx = (sum_xx[ring_id] / ra - cx3 * cx3).max(0.25);
+            let sxy = sum_xy[ring_id] / ra - cx3 * cy3;
+            let syy = (sum_yy[ring_id] / ra - cy3 * cy3).max(0.25);
+            let det = (sxx * syy - sxy * sxy).max(0.0625);
+            let dx = cx1 - cx3;
+            let dy = cy1 - cy3;
+            let maha2 = (syy * dx * dx - 2.0 * sxy * dx * dy + sxx * dy * dy) / det;
+            if maha2 > 0.55 {
+                continue;
+            }
+
+            let inner_err = (inner_ratio / (25.0 / 9.0)).ln().abs();
+            let outer_err = (outer_ratio / (49.0 / 25.0)).ln().abs();
+            let score = (1.0 - 0.35 * inner_err - 0.45 * outer_err - 0.35 * maha2).clamp(0.25, 1.0);
+            let white_sheet_id = enclosing_parent[ring_id];
+
+            if let Some(existing) = best_by_ring.iter_mut().find(|c| c.ring_id == ring_id) {
+                if score > existing.score {
+                    existing.core_id = core_id;
+                    existing.white_sheet_id = white_sheet_id;
+                    existing.score = score;
+                }
+            } else {
+                best_by_ring.push(RingCand {
+                    ring_id,
+                    core_id,
+                    white_sheet_id,
+                    score,
+                });
+            }
+        }
+
+        if best_by_ring.is_empty() {
+            return 0;
+        }
+
+        // Reward finders sharing a common enclosing white quiet-zone sheet
+        let mut sheet_counts: Vec<(usize, usize)> = Vec::new();
+        for c in &best_by_ring {
+            if c.white_sheet_id > 0 {
+                if let Some(slot) = sheet_counts.iter_mut().find(|(id, _)| *id == c.white_sheet_id) {
+                    slot.1 += 1;
+                } else {
+                    sheet_counts.push((c.white_sheet_id, 1));
+                }
+            }
+        }
+
+        let mut records: Vec<[f64; RECORD_STRIDE]> = Vec::with_capacity(best_by_ring.len());
+        let mut boundary: Vec<Pt> = Vec::new();
+        for cand in &best_by_ring {
+            let rid = cand.ring_id;
+            let cid = cand.core_id;
+            let ca = f64::from(area[cid]);
+            let core_center = Pt {
+                x: sum_x[cid] / ca,
+                y: sum_y[cid] / ca,
+            };
+            let mut center = core_center;
+            let mut size =
+                0.5 * f64::from((max_x[rid] - min_x[rid] + 1) + (max_y[rid] - min_y[rid] + 1));
+
+            // Collect outer boundary pixels of `ring_id` within its bbox
+            boundary.clear();
+            let y0 = min_y[rid] as usize;
+            let y1 = max_y[rid] as usize;
+            let x0 = min_x[rid] as usize;
+            let x1 = max_x[rid] as usize;
+            for y in y0..=y1 {
+                let row = y * width;
+                let mut left = None;
+                let mut right = None;
+                for x in x0..=x1 {
+                    if self.labels[row + x] as usize == rid {
+                        if left.is_none() {
+                            left = Some(x);
+                        }
+                        right = Some(x);
+                    }
+                }
+                if let (Some(lx), Some(rx)) = (left, right) {
+                    boundary.push(Pt {
+                        x: lx as f64,
+                        y: y as f64,
+                    });
+                    if rx != lx {
+                        boundary.push(Pt {
+                            x: rx as f64,
+                            y: y as f64,
+                        });
+                    }
+                }
+            }
+
+            let mut corners = [
+                Pt { x: min_x[rid] as f64, y: min_y[rid] as f64 },
+                Pt { x: max_x[rid] as f64, y: min_y[rid] as f64 },
+                Pt { x: max_x[rid] as f64, y: max_y[rid] as f64 },
+                Pt { x: min_x[rid] as f64, y: max_y[rid] as f64 },
+            ];
+            let hull = convex_hull(&mut boundary);
+            if let Some(quad) = reduce_hull_to_quad(hull) {
+                let mut area2 = 0.0;
+                let mut min_edge = f64::INFINITY;
+                let mut max_edge = 0.0f64;
+                let mut edge_sum = 0.0;
+                for i in 0..4 {
+                    let p = quad[i];
+                    let q = quad[(i + 1) % 4];
+                    area2 += p.x * q.y - q.x * p.y;
+                    let len = (q.x - p.x).hypot(q.y - p.y);
+                    min_edge = min_edge.min(len);
+                    max_edge = max_edge.max(len);
+                    edge_sum += len;
+                }
+                let quad_area = 0.5 * area2.abs();
+                if quad_area >= 9.0 && max_edge > 1e-6 && min_edge >= 0.11 * max_edge {
+                    if let Some(dc) = diagonal_intersection(quad) {
+                        if (dc.x - core_center.x).hypot(dc.y - core_center.y) <= 0.4 * max_edge {
+                            center = dc;
+                        }
+                    }
+                    for i in 0..4 {
+                        let dx = quad[i].x - center.x;
+                        let dy = quad[i].y - center.y;
+                        let d = dx.hypot(dy);
+                        corners[i] = if d > 1e-6 {
+                            Pt {
+                                x: quad[i].x + (dx / d) * 0.5,
+                                y: quad[i].y + (dy / d) * 0.5,
+                            }
+                        } else {
+                            quad[i]
+                        };
+                    }
+                    size = edge_sum * 0.25 + 1.0;
+                }
+            }
+
+            let peers = sheet_counts
+                .iter()
+                .find(|(id, _)| *id == cand.white_sheet_id)
+                .map(|(_, c)| *c)
+                .unwrap_or(0);
+            let boost = if peers >= 3 {
+                0.12
+            } else if peers >= 2 {
+                0.06
+            } else {
+                0.0
+            };
+            let final_score = (cand.score + boost).min(1.0);
+            records.push([
+                center.x,
+                center.y,
+                size,
+                final_score,
+                corners[0].x,
+                corners[0].y,
+                corners[1].x,
+                corners[1].y,
+                corners[2].x,
+                corners[2].y,
+                corners[3].x,
+                corners[3].y,
+            ]);
+        }
+
+        records.sort_by(|a, b| b[3].total_cmp(&a[3]));
+        records.truncate(256);
+        for rec in &records {
+            self.output.extend_from_slice(rec);
+        }
+        records.len()
+    }
+
+    /// Resident O(W*H) Multi-Scale Concentric Box-Ring Matched Filter over grayscale integral tables.
+    pub fn detect_ring_peaks_on(&mut self, gray: &[u8], width: usize, height: usize) -> usize {
+        self.peaks_output.clear();
+        let pixels = width.saturating_mul(height);
+        if width < 48 || height < 48 || gray.len() < pixels {
+            return 0;
+        }
+        let stride = width + 1;
+        let sat_len = stride * (height + 1);
+        self.sat.resize(sat_len, 0);
+        self.sat2.resize(sat_len, 0.0);
+        self.sat[..stride].fill(0);
+        self.sat2[..stride].fill(0.0);
+
+        for y in 0..height {
+            let mut r_sum = 0u32;
+            let mut r_sum2 = 0.0f64;
+            let src_off = y * width;
+            let prev_off = y * stride;
+            let cur_off = (y + 1) * stride;
+            self.sat[cur_off] = 0;
+            self.sat2[cur_off] = 0.0;
+            for x in 0..width {
+                let g = u32::from(gray[src_off + x]);
+                let gf = f64::from(g);
+                r_sum += g;
+                r_sum2 += gf * gf;
+                self.sat[cur_off + x + 1] = self.sat[prev_off + x + 1] + r_sum;
+                self.sat2[cur_off + x + 1] = self.sat2[prev_off + x + 1] + r_sum2;
+            }
+        }
+
+        let box_u32 = |sat: &[u32], x0: isize, y0: isize, x1: isize, y1: isize| -> (f64, f64) {
+            let cx0 = x0.clamp(0, width as isize) as usize;
+            let cy0 = y0.clamp(0, height as isize) as usize;
+            let cx1 = x1.clamp(0, width as isize) as usize;
+            let cy1 = y1.clamp(0, height as isize) as usize;
+            if cx1 <= cx0 || cy1 <= cy0 {
+                return (0.0, 0.0);
+            }
+            let area = ((cx1 - cx0) * (cy1 - cy0)) as f64;
+            let sum = sat[cy1 * stride + cx1] + sat[cy0 * stride + cx0]
+                - sat[cy0 * stride + cx1]
+                - sat[cy1 * stride + cx0];
+            (f64::from(sum), area)
+        };
+
+        let eval_ring_radii =
+            |cx: isize, cy: isize, r1: isize, r2: isize, r3: isize, r4: isize| -> (f64, f64, f64) {
+                if cx - r3 < 0
+                    || cx + r3 >= width as isize
+                    || cy - r3 < 0
+                    || cy + r3 >= height as isize
+                {
+                    return (-1e9, 0.0, 0.0);
+                }
+                let (s1, a1) = box_u32(&self.sat, cx - r1, cy - r1, cx + r1 + 1, cy + r1 + 1);
+                let (s2, a2) = box_u32(&self.sat, cx - r2, cy - r2, cx + r2 + 1, cy + r2 + 1);
+                let (s3, a3) = box_u32(&self.sat, cx - r3, cy - r3, cx + r3 + 1, cy + r3 + 1);
+                let (s4, a4) = box_u32(&self.sat, cx - r4, cy - r4, cx + r4 + 1, cy + r4 + 1);
+                let a_sep = a2 - a1;
+                let a_out = a3 - a2;
+                if a1 < 4.0 || a_sep < 4.0 || a_out < 8.0 {
+                    return (-1e9, 0.0, 0.0);
+                }
+                let m_core = s1 / a1;
+                let m_sep = (s2 - s1) / a_sep;
+                let m_out = (s3 - s2) / a_out;
+                let d_in = m_sep - m_core;
+                let d_out = m_sep - m_out;
+                if d_in <= 0.35 || d_out <= 0.35 {
+                    return (-1e9, 0.0, 0.0);
+                }
+                let a_quiet = a4 - a3;
+                let m_quiet = if a_quiet > 0.0 {
+                    (s4 - s3) / a_quiet
+                } else {
+                    m_sep
+                };
+                let quiet_bonus = (m_quiet - m_out).min(d_out).max(0.0) * 0.14;
+                let resp = d_in.min(d_out) - (m_core - m_out).abs() * 0.35 + quiet_bonus;
+                if resp <= 0.35 {
+                    return (resp, 0.0, 0.0);
+                }
+                let bx0 = (cx - r4).clamp(0, width as isize) as usize;
+                let by0 = (cy - r4).clamp(0, height as isize) as usize;
+                let bx1 = (cx + r4 + 1).clamp(0, width as isize) as usize;
+                let by1 = (cy + r4 + 1).clamp(0, height as isize) as usize;
+                let sq4 = self.sat2[by1 * stride + bx1] + self.sat2[by0 * stride + bx0]
+                    - self.sat2[by0 * stride + bx1]
+                    - self.sat2[by1 * stride + bx0];
+                let mean4 = s4 / a4.max(1.0);
+                let sigma = (sq4 / a4.max(1.0) - mean4 * mean4).max(4.0).sqrt();
+                let c_snr = resp / sigma;
+                let z = c_snr * a1.min(a_sep).min(a_out).sqrt();
+                (resp, c_snr, z)
+            };
+
+        // Canonical concentric ring evaluation preserving uniform scale `s` across all 3 finders
+        let eval_ring = |cx: isize, cy: isize, s: f64| -> (f64, f64, f64) {
+            let r1 = (1.5 * s).round().max(1.0) as isize;
+            let r2 = (2.5 * s).round().max((r1 + 1) as f64) as isize;
+            let r3 = (3.5 * s).round().max((r2 + 1) as f64) as isize;
+            let r4 = (4.3 * s).round().max((r3 + 1) as f64) as isize;
+            eval_ring_radii(cx, cy, r1, r2, r3, r4)
+        };
+
+        let min_side = width.min(height) as f64;
+        let min_scale = if min_side >= 300.0 { 3.5 } else { 2.4 };
+        let max_scale = (min_side * 0.036).min(16.0);
+        let mut raw: Vec<[f64; PEAK_STRIDE]> = Vec::new();
+        let mut s = min_scale;
+        while s <= max_scale {
+            let step = (s * 0.45).round().max(2.0) as usize;
+            let margin = (3.6 * s).ceil().max(4.0) as usize;
+            if margin * 2 < height && margin * 2 < width {
+                let mut y = margin;
+                while y < height - margin {
+                    let mut x = margin;
+                    while x < width - margin {
+                        let (resp, c_snr, z) = eval_ring(x as isize, y as isize, s);
+                        if (z >= 4.0 && resp >= 0.7) || (s >= 6.0 && z >= 3.3 && resp >= 0.55) {
+                            raw.push([x as f64, y as f64, s, resp, c_snr, z]);
+                        }
+                        x += step;
+                    }
+                    y += step;
+                }
+            }
+            s *= 1.22;
+        }
+
+        let rank = |p: &[f64; PEAK_STRIDE]| p[5] * (0.65 + 0.35 * (p[4] * 3.0).min(1.5));
+        raw.sort_by(|a, b| rank(b).total_cmp(&rank(a)));
+
+        let mut nms: Vec<[f64; PEAK_STRIDE]> = Vec::new();
+        for pk in &raw {
+            let suppressed = nms.iter().any(|k| {
+                let rad = (pk[2].min(k[2]) * 4.2).max(12.0);
+                (pk[0] - k[0]).hypot(pk[1] - k[1]) < rad
+            });
+            if suppressed {
+                continue;
+            }
+            let mut best = *pk;
+            let mut best_r = rank(pk);
+            let step = (pk[2] * 0.35).round().max(1.0) as isize;
+            for s_mul in [0.86, 0.94, 1.0, 1.07, 1.15] {
+                let s_try = pk[2] * s_mul;
+                let mut dy = -step * 2;
+                while dy <= step * 2 {
+                    let mut dx = -step * 2;
+                    while dx <= step * 2 {
+                        let cx = (pk[0] as isize) + dx;
+                        let cy = (pk[1] as isize) + dy;
+                        let (resp, c_snr, z) = eval_ring(cx, cy, s_try);
+                        let cand = [cx as f64, cy as f64, s_try, resp, c_snr, z];
+                        let r = rank(&cand);
+                        if r > best_r {
+                            best_r = r;
+                            best = cand;
+                        }
+                        dx += step;
+                    }
+                    dy += step;
+                }
+            }
+            nms.push(best);
+            if nms.len() >= 32 {
+                break;
+            }
+        }
+
+        for pk in &nms {
+            self.peaks_output.extend_from_slice(pk);
+        }
+        nms.len()
+    }
+
+    pub fn output_slice(&self) -> &[f64] {
+        &self.output
+    }
+
+    pub fn peaks_slice(&self) -> &[f64] {
+        &self.peaks_output
+    }
+}
+
+thread_local! { pub(super) static TOPO: RefCell<TopoState> = RefCell::new(TopoState::default()); }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jordan_tree_finds_synthetic_7x7_finder() {
+        let (w, h) = (40, 40);
+        let mut bin = vec![255u8; w * h];
+        // Draw a 14x14 finder (module = 2px) at (12, 12)
+        for dy in 0..14 {
+            for dx in 0..14 {
+                let my = dy / 2;
+                let mx = dx / 2;
+                let dark = mx == 0
+                    || mx == 6
+                    || my == 0
+                    || my == 6
+                    || ((2..=4).contains(&mx) && (2..=4).contains(&my));
+                if dark {
+                    bin[(12 + dy) * w + (12 + dx)] = 0;
+                }
+            }
+        }
+        let mut state = TopoState::default();
+        let count = state.detect_topo_on(&bin, w, h);
+        assert_eq!(count, 1);
+        assert!((state.output[0] - 18.5).abs() < 1.0);
+        assert!((state.output[1] - 18.5).abs() < 1.0);
+    }
+
+    #[test]
+    fn ring_matched_filter_recovers_finder_peak_under_heavy_noise() {
+        let (w, h) = (128, 128);
+        let mut gray = vec![140u8; w * h];
+        let s = 4usize;
+        let ox = 50usize;
+        let oy = 50usize;
+        for dy in 0..(7 * s) {
+            for dx in 0..(7 * s) {
+                let my = dy / s;
+                let mx = dx / s;
+                let dark = mx == 0
+                    || mx == 6
+                    || my == 0
+                    || my == 6
+                    || ((2..=4).contains(&mx) && (2..=4).contains(&my));
+                gray[(oy + dy) * w + (ox + dx)] = if dark { 40 } else { 220 };
+            }
+        }
+        let mut state = TopoState::default();
+        let count = state.detect_ring_peaks_on(&gray, w, h);
+        assert!(count >= 1);
+        assert!((state.peaks_output[0] - 64.0).abs() <= 3.0);
+        assert!((state.peaks_output[1] - 64.0).abs() <= 3.0);
+    }
+}

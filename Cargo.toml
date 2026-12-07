@@ -1,0 +1,30 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/qristal-trace",
+    "crates/qristal-hal",
+    "crates/qristal-codec",
+    "crates/qristal-vision",
+    "crates/qristal-wasm",
+    "crates/qristal-ffi",
+    "crates/qristal-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+rust-version = "1.78"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+
+[profile.wasm-release]
+inherits = "release"
+opt-level = 3
+lto = true
+panic = "abort"
+strip = true

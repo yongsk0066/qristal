@@ -1,0 +1,16 @@
+[package]
+name = "qristal-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Stable C99 ABI (cdylib / staticlib) for qristal across Linux, Windows, and macOS"
+
+[lib]
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+qristal-trace = { path = "../qristal-trace", features = ["std"] }
+qristal-hal = { path = "../qristal-hal", features = ["std"] }
+qristal-codec = { path = "../qristal-codec", features = ["std", "decode", "encode"] }
+qristal-vision = { path = "../qristal-vision", features = ["std"] }

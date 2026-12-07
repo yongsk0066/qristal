@@ -1,0 +1,20 @@
+[package]
+name = "qristal-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Zero-dependency wasm32-unknown-unknown resident arena and binary wire bridge for qristal"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["std"]
+std = ["qristal-trace/std", "qristal-hal/std", "qristal-codec/std", "qristal-vision/std"]
+
+[dependencies]
+qristal-trace = { path = "../qristal-trace", default-features = false }
+qristal-hal = { path = "../qristal-hal", default-features = false }
+qristal-codec = { path = "../qristal-codec", default-features = false, features = ["decode", "encode"] }
+qristal-vision = { path = "../qristal-vision", default-features = false }

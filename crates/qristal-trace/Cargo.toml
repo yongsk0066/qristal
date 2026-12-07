@@ -1,0 +1,11 @@
+[package]
+name = "qristal-trace"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Zero-cost diagnostic stage trace contracts for the qristal QR engine"
+
+[features]
+default = []
+std = []

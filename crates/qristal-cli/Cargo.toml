@@ -1,0 +1,17 @@
+[package]
+name = "qristal-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Multi-core native CLI scanner, encoder, and benchmark runner for qristal"
+
+[[bin]]
+name = "qristal"
+path = "src/main.rs"
+
+[dependencies]
+qristal-trace = { path = "../qristal-trace", features = ["std"] }
+qristal-hal = { path = "../qristal-hal", features = ["std"] }
+qristal-codec = { path = "../qristal-codec", features = ["std", "decode", "encode"] }
+qristal-vision = { path = "../qristal-vision", features = ["std"] }

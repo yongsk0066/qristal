@@ -1,0 +1,16 @@
+[package]
+name = "qristal-vision"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "no_std pure-Rust Anytime 4-Tier QR vision, 4-octave pyramid, non-rigid manifold PDE, and Analysis-by-Synthesis engine"
+
+[features]
+default = ["std"]
+std = ["qristal-hal/std", "qristal-codec/std", "qristal-trace/std"]
+
+[dependencies]
+qristal-trace = { path = "../qristal-trace", default-features = false }
+qristal-hal = { path = "../qristal-hal", default-features = false }
+qristal-codec = { path = "../qristal-codec", default-features = false, features = ["decode", "encode"] }
