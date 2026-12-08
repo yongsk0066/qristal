@@ -181,51 +181,81 @@ fn calibrate_raw_modules_to_llr(
         }
 
         if let Some(ver) = Version::from_matrix_size(qr_size) {
-            let mut best_alpha = 0.0_f32;
-            let mut best_corr = -1e9_f32;
-            for step_a in 0..=9 {
-                let a = (step_a as f32) * 0.02;
-                let inv_c = 1.0 / (1.0 - 4.0 * a).max(0.25);
-                let mut corr = 0.0_f32;
-                for r in 1..(qr_size - 1) {
-                    for c in 1..(qr_size - 1) {
-                        if let Some(gt_b) = fixed_function_bit(ver, r, c) {
-                            let gt = if gt_b == 1 { -1.0_f32 } else { 1.0_f32 };
-                            let idx = r * qr_size + c;
-                            let neigh = norm[idx - qr_size]
-                                + norm[idx + qr_size]
-                                + norm[idx - 1]
-                                + norm[idx + 1];
-                            let deconv = ((norm[idx] - a * neigh) * inv_c).clamp(-1.5, 1.5);
-                            corr += gt * deconv;
-                        }
+            let mut base_mse = 0.0_f32;
+            let mut n_func = 0usize;
+            for r in 1..(qr_size - 1) {
+                for c in 1..(qr_size - 1) {
+                    if let Some(gt_b) = fixed_function_bit(ver, r, c) {
+                        let gt = if gt_b == 1 { -1.0_f32 } else { 1.0_f32 };
+                        let d = norm[r * qr_size + c].clamp(-1.25, 1.25) - gt;
+                        base_mse += d * d;
+                        n_func += 1;
                     }
-                }
-                if corr > best_corr {
-                    best_corr = corr;
-                    best_alpha = a;
                 }
             }
-            if best_alpha >= 0.02 {
-                let mut x_est = norm;
-                let inv_c = 1.0 / (1.0 - 4.0 * best_alpha).max(0.28);
-                for _ in 0..3 {
-                    let mut next = x_est.clone();
+
+            let mut best_alpha = 0.0_f32;
+            let mut best_mse = base_mse;
+            if n_func >= 32 && base_mse > 1e-4 {
+                for step_a in 1..=8 {
+                    let a = (step_a as f32) * 0.02;
+                    let inv_c = 1.0 / (1.0 - 4.0 * a + 0.06).max(0.32);
+                    let mut mse = 0.0_f32;
                     for r in 1..(qr_size - 1) {
                         for c in 1..(qr_size - 1) {
-                            let idx = r * qr_size + c;
-                            let neigh = x_est[idx - qr_size]
-                                + x_est[idx + qr_size]
-                                + x_est[idx - 1]
-                                + x_est[idx + 1];
-                            let target = (x_est[idx] - best_alpha * neigh) * inv_c;
-                            next[idx] = (0.35 * x_est[idx] + 0.65 * target).clamp(-2.2, 2.2);
+                            if let Some(gt_b) = fixed_function_bit(ver, r, c) {
+                                let gt = if gt_b == 1 { -1.0_f32 } else { 1.0_f32 };
+                                let idx = r * qr_size + c;
+                                let neigh = norm[idx - qr_size]
+                                    + norm[idx + qr_size]
+                                    + norm[idx - 1]
+                                    + norm[idx + 1];
+                                let deconv = ((norm[idx] - a * neigh) * inv_c).clamp(-1.25, 1.25);
+                                let d = deconv - gt;
+                                mse += d * d;
+                            }
                         }
                     }
-                    x_est = next;
+                    if mse < best_mse {
+                        best_mse = mse;
+                        best_alpha = a;
+                    }
                 }
-                for i in 0..total_mods {
-                    llr[i] = (x_est[i] * 6.0).clamp(-32.0, 32.0);
+            }
+
+            // Activate 5-tap optical unmixing ONLY when it strictly reduces function-pattern MSE by >= 5%!
+            if best_alpha >= 0.02 && best_mse <= base_mse * 0.95 {
+                let inv_c = 1.0 / (1.0 - 4.0 * best_alpha + 0.06).max(0.32);
+                let mut x_est = norm.clone();
+                for r in 1..(qr_size - 1) {
+                    for c in 1..(qr_size - 1) {
+                        let idx = r * qr_size + c;
+                        let c_val = norm[idx];
+                        let n0 = norm[idx - qr_size];
+                        let n1 = norm[idx + qr_size];
+                        let n2 = norm[idx - 1];
+                        let n3 = norm[idx + 1];
+                        // Uniform-polarity interior blocks (e.g. `3x3` finder core) cannot have been inverted by blur
+                        let same_sign_core = (c_val < -0.15
+                            && n0 < -0.15
+                            && n1 < -0.15
+                            && n2 < -0.15
+                            && n3 < -0.15)
+                            || (c_val > 0.15 && n0 > 0.15 && n1 > 0.15 && n2 > 0.15 && n3 > 0.15);
+                        if same_sign_core {
+                            x_est[idx] = c_val;
+                        } else {
+                            let neigh = n0 + n1 + n2 + n3;
+                            let target = (c_val - best_alpha * neigh) * inv_c;
+                            x_est[idx] = (0.25 * c_val + 0.75 * target).clamp(-2.2, 2.2);
+                        }
+                    }
+                }
+                for r in 0..qr_size {
+                    for c in 0..qr_size {
+                        let i = r * qr_size + c;
+                        llr[i] = (x_est[i] * 6.0 * glare_weight(r, c)).clamp(-32.0, 32.0);
+                    }
                 }
                 return SoftGrid::new(qr_size, llr);
             }
@@ -530,7 +560,7 @@ pub fn evaluate_rectified_samplers(
     let mut soft = sample_rectified_llr(rectified, geom, 1)?;
     let (mut st_m, st_tot) = soft.structure_match_ratio(0.2);
 
-    if let Some(dec) = try_grid(&soft, true) {
+    if let Some(dec) = try_grid(&soft, false) {
         return Some(RectifiedOutcome {
             payload: Some(dec),
             soft,
@@ -693,7 +723,7 @@ pub fn evaluate_rectified_samplers(
         if let Some(deconv_g) = sample_rectified_llr(rectified, geom, 2) {
             let (dm, _) = deconv_g.structure_match_ratio(0.2);
             st_m = st_m.max(dm);
-            if let Some(dec) = try_grid(&deconv_g, true) {
+            if let Some(dec) = try_grid(&deconv_g, false) {
                 return Some(RectifiedOutcome {
                     payload: Some(dec),
                     soft: deconv_g,
@@ -874,7 +904,7 @@ pub fn evaluate_rectified_samplers(
         if geom.qr_size <= 65
             && st_tot > 0
             && (best_m as f64) >= (st_tot as f64) * osd_gate
-            && budget.has_time_budget()
+            && budget.can_afford_us(5_000)
         {
             if let Some(dec) = try_grid(&best_g, true) {
                 return Some(RectifiedOutcome {

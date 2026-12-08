@@ -308,6 +308,11 @@ impl TopoState {
 
             let a2 = f64::from(subtree_area[sep_id]);
             let a3 = f64::from(area[ring_id]) + a2;
+            let bbox_area = f64::from(ring_bw) * f64::from(ring_bh);
+            // Reject percolating fractal background webs enclosing thousands of unrelated holes
+            if a3 < 0.08 * bbox_area || f64::from(subtree_area[ring_id]) > a3 * 1.45 {
+                continue;
+            }
             let inner_ratio = a2 / a1;
             let outer_ratio = a3 / a2;
             if !(1.25..=7.2).contains(&inner_ratio) || !(1.18..=4.2).contains(&outer_ratio) {

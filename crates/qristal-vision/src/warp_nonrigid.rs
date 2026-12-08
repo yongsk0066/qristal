@@ -3,11 +3,14 @@ use std::cell::RefCell;
 const MAX_SIDE: usize = (177 + 4) * 10;
 const MAX_GRID_N: usize = 65;
 
+const LANCZOS_PHASES: usize = 256;
+
 #[derive(Default)]
 pub struct NonRigidWarp {
     grid_n: usize,
     grid_coords: Vec<f32>,
     output: Vec<u8>,
+    lanczos3_lut: Vec<[f32; 6]>,
 }
 
 impl NonRigidWarp {
@@ -148,32 +151,36 @@ impl NonRigidWarp {
             ]
         }
 
-        #[inline]
-        fn lanczos3_weights(t: f32) -> [f32; 6] {
-            if t.abs() < 1e-6 {
-                return [0.0, 0.0, 1.0, 0.0, 0.0, 0.0];
-            }
-            let mut w = [0.0_f32; 6];
-            let mut sum = 0.0_f32;
-            for (k, slot) in w.iter_mut().enumerate() {
-                let x = t - ((k as f32) - 2.0);
-                let ax = x.abs();
-                if ax < 3.0 {
-                    let px = core::f32::consts::PI * x;
-                    let px3 = px * (1.0 / 3.0);
-                    let val = (px.sin() * px3.sin()) / (px * px3);
-                    *slot = val;
-                    sum += val;
+        if use_lanczos3 && self.lanczos3_lut.len() != LANCZOS_PHASES + 1 {
+            self.lanczos3_lut.resize(LANCZOS_PHASES + 1, [0.0; 6]);
+            for p in 0..=LANCZOS_PHASES {
+                let t = (p as f32) / (LANCZOS_PHASES as f32);
+                if t <= 1e-6 {
+                    self.lanczos3_lut[p] = [0.0, 0.0, 1.0, 0.0, 0.0, 0.0];
+                    continue;
                 }
-            }
-            if sum.abs() > 1e-6 {
-                let inv_s = 1.0 / sum;
-                for slot in &mut w {
-                    *slot *= inv_s;
+                let mut w_row = [0.0_f32; 6];
+                let mut sum = 0.0_f32;
+                for (k, slot) in w_row.iter_mut().enumerate() {
+                    let x = t - ((k as f32) - 2.0);
+                    if x.abs() < 3.0 {
+                        let px = core::f32::consts::PI * x;
+                        let px3 = px * (1.0 / 3.0);
+                        let val = (px.sin() * px3.sin()) / (px * px3);
+                        *slot = val;
+                        sum += val;
+                    }
                 }
+                if sum.abs() > 1e-6 {
+                    let inv_s = 1.0 / sum;
+                    for slot in &mut w_row {
+                        *slot *= inv_s;
+                    }
+                }
+                self.lanczos3_lut[p] = w_row;
             }
-            w
         }
+        let lut = &self.lanczos3_lut;
 
         for y in 0..side {
             let yf = y as f64;
@@ -196,33 +203,67 @@ impl NonRigidWarp {
                 let tx = (u - ix as f64) as f32;
                 let ty = (v - iy as f64) as f32;
                 let acc = if use_lanczos3 {
-                    let wx = lanczos3_weights(tx);
-                    let wy = lanczos3_weights(ty);
-                    let mut s = 0.0_f32;
-                    for j in 0..6 {
-                        let sy = iy + (j as isize) - 2;
-                        let row_val = pixel(ix - 2, sy) * wx[0]
-                            + pixel(ix - 1, sy) * wx[1]
-                            + pixel(ix, sy) * wx[2]
-                            + pixel(ix + 1, sy) * wx[3]
-                            + pixel(ix + 2, sy) * wx[4]
-                            + pixel(ix + 3, sy) * wx[5];
-                        s += row_val * wy[j];
+                    let px_i = ((tx * (LANCZOS_PHASES as f32) + 0.5) as usize).min(LANCZOS_PHASES);
+                    let py_i = ((ty * (LANCZOS_PHASES as f32) + 0.5) as usize).min(LANCZOS_PHASES);
+                    let wx = lut[px_i];
+                    let wy = lut[py_i];
+                    if ix >= 2 && ix + 3 < w && iy >= 2 && iy + 3 < h {
+                        let bx = (ix - 2) as usize;
+                        let mut s = 0.0_f32;
+                        for (j, &wy_j) in wy.iter().enumerate() {
+                            let ro = ((iy - 2) as usize + j) * width + bx;
+                            let r_sl = &gray[ro..ro + 6];
+                            let row_val = f32::from(r_sl[0]) * wx[0]
+                                + f32::from(r_sl[1]) * wx[1]
+                                + f32::from(r_sl[2]) * wx[2]
+                                + f32::from(r_sl[3]) * wx[3]
+                                + f32::from(r_sl[4]) * wx[4]
+                                + f32::from(r_sl[5]) * wx[5];
+                            s += row_val * wy_j;
+                        }
+                        s
+                    } else {
+                        let mut s = 0.0_f32;
+                        for (j, &wy_j) in wy.iter().enumerate() {
+                            let sy = iy + (j as isize) - 2;
+                            let row_val = pixel(ix - 2, sy) * wx[0]
+                                + pixel(ix - 1, sy) * wx[1]
+                                + pixel(ix, sy) * wx[2]
+                                + pixel(ix + 1, sy) * wx[3]
+                                + pixel(ix + 2, sy) * wx[4]
+                                + pixel(ix + 3, sy) * wx[5];
+                            s += row_val * wy_j;
+                        }
+                        s
                     }
-                    s
                 } else {
                     let wx = catmull_weights(tx);
                     let wy = catmull_weights(ty);
-                    let mut s = 0.0_f32;
-                    for j in 0..4 {
-                        let sy = iy + (j as isize) - 1;
-                        let row_val = pixel(ix - 1, sy) * wx[0]
-                            + pixel(ix, sy) * wx[1]
-                            + pixel(ix + 1, sy) * wx[2]
-                            + pixel(ix + 2, sy) * wx[3];
-                        s += row_val * wy[j];
+                    if ix >= 1 && ix + 2 < w && iy >= 1 && iy + 2 < h {
+                        let bx = (ix - 1) as usize;
+                        let mut s = 0.0_f32;
+                        for (j, &wy_j) in wy.iter().enumerate() {
+                            let ro = ((iy - 1) as usize + j) * width + bx;
+                            let r_sl = &gray[ro..ro + 4];
+                            let row_val = f32::from(r_sl[0]) * wx[0]
+                                + f32::from(r_sl[1]) * wx[1]
+                                + f32::from(r_sl[2]) * wx[2]
+                                + f32::from(r_sl[3]) * wx[3];
+                            s += row_val * wy_j;
+                        }
+                        s
+                    } else {
+                        let mut s = 0.0_f32;
+                        for (j, &wy_j) in wy.iter().enumerate() {
+                            let sy = iy + (j as isize) - 1;
+                            let row_val = pixel(ix - 1, sy) * wx[0]
+                                + pixel(ix, sy) * wx[1]
+                                + pixel(ix + 1, sy) * wx[2]
+                                + pixel(ix + 2, sy) * wx[3];
+                            s += row_val * wy_j;
+                        }
+                        s
                     }
-                    s
                 };
                 *dst = (acc + 0.5).clamp(0.0, 255.0) as u8;
             }

@@ -354,7 +354,12 @@ impl CclDetector {
             if c.min_x > a.min_x || c.max_x < a.max_x || c.min_y > a.min_y || c.max_y < a.max_y {
                 continue;
             }
-            if a_bw >= c_bw * 0.72 || a_bh >= c_bh * 0.72 {
+            if a_bw >= c_bw * 0.72
+                || a_bh >= c_bh * 0.72
+                || a_bw < c_bw * 0.12
+                || a_bh < c_bh * 0.12
+                || f64::from(c.area + a.area) < 0.08 * c_bw * c_bh
+            {
                 continue;
             }
 

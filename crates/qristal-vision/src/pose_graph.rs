@@ -83,6 +83,9 @@ pub struct PoseGraphState {
     harvested_inv_ret: bool,
     cached_ret_gray: Option<Vec<u8>>,
     cached_ret_bin: Option<Vec<u8>>,
+    cached_half_bin: Vec<u8>,
+    cached_half_w: usize,
+    cached_half_h: usize,
     nodes: Vec<FinderNode>,
     inv_bin: Vec<u8>,
     shifted_bin: Vec<u8>,
@@ -1592,23 +1595,10 @@ impl PoseGraphState {
         scale: f64,
         offset: f64,
         polarity: u8,
-        run_ccl_and_runs: bool,
+        run_topo: bool,
     ) {
-        // 1. Jordan Inclusion Tree (provides exact 4-corner quads)
-        super::topo_finder::TOPO.with_borrow_mut(|topo| {
-            let cnt = topo.detect_topo_on(bin, w, h);
-            let ptr = topo.output_ptr();
-            let slice = unsafe { std::slice::from_raw_parts(ptr, cnt * 12) };
-            for i in 0..cnt {
-                self.push_raw_record(&slice[i * 12..(i + 1) * 12], scale, offset, polarity);
-            }
-        });
-
-        if !run_ccl_and_runs {
-            return;
-        }
-
-        // 2. Concentric CCL
+        let prev_nodes = self.nodes.len();
+        // 1. Concentric CCL (8-connected dark pixels only — fast on multi-megapixel planes!)
         super::finder_ccl::CCL.with_borrow_mut(|ccl| {
             let cnt = ccl.detect_on(bin, w, h);
             let slice = &ccl.output[..cnt * 12];
@@ -1617,7 +1607,7 @@ impl PoseGraphState {
             }
         });
 
-        // 3. 4-Way Scanline Runs (synthesizing axis-aligned quad if no Jordan quad matched)
+        // 2. 4-Way Bit-Packed Scanline Runs
         super::finder_runs::RUNS.with_borrow_mut(|runs| {
             let cnt = runs.scan_on(bin, w, h);
             let ptr = runs.output_ptr();
@@ -1645,7 +1635,6 @@ impl PoseGraphState {
                     rx - hr,
                     ry + hr,
                 ];
-                // Mark synthetic run corners with zero span if we don't want `has_quad = true`
                 let cx = rec[0] * scale + offset;
                 let cy = rec[1] * scale + offset;
                 let size = rec[2] * scale;
@@ -1672,6 +1661,19 @@ impl PoseGraphState {
                 }
             }
         });
+
+        // 3. Dual-Polarity `(8, 4)` Jordan Inclusion Tree — invoked ONLY when `run_topo == true`
+        //    (and on `> 640x480` planes, only if CCL or RUNS saw at least 1 candidate structure on this plane!).
+        if run_topo && (w * h <= 640 * 480 || self.nodes.len() > prev_nodes) {
+            super::topo_finder::TOPO.with_borrow_mut(|topo| {
+                let cnt = topo.detect_topo_on(bin, w, h);
+                let ptr = topo.output_ptr();
+                let slice = unsafe { std::slice::from_raw_parts(ptr, cnt * 12) };
+                for i in 0..cnt {
+                    self.push_raw_record(&slice[i * 12..(i + 1) * 12], scale, offset, polarity);
+                }
+            });
+        }
     }
 
     /// Executes full Stage II unified `k in {3, 2, 1}` clique extraction & Multi-QR packing!
@@ -1708,6 +1710,30 @@ impl PoseGraphState {
     /// - `tier == 3`: Full all-in-one (`tier 0 + 1 + 2`) for monolithic searches & unit tests.
     /// - `tier == 4`: Pre-conditioned single-plane (`deblur.gray`) full `k in {3, 1, 0}` extraction without redundant Retinex rebuild.
     #[allow(clippy::too_many_arguments)]
+    /// Coarse-first `< 1.6 ms` `L3(1/8x) + L2(1/4x) + L1(1/2x)` pose graph extraction.
+    /// Does NOT require `bin_1x` (`L0` `2.76MP` binarization/CCL/Jordan contour tree skipped completely!).
+    pub fn extract_pose_graph_coarse(
+        &mut self,
+        gray_1x: &[u8],
+        width: usize,
+        height: usize,
+        generation: u64,
+        max_cliques: usize,
+        single_mode: bool,
+    ) -> usize {
+        self.extract_pose_graph_internal(
+            gray_1x,
+            &[],
+            &[],
+            width,
+            height,
+            generation,
+            max_cliques,
+            single_mode,
+            -1,
+        )
+    }
+
     pub fn extract_pose_graph_tier(
         &mut self,
         gray_1x: &[u8],
@@ -1720,11 +1746,41 @@ impl PoseGraphState {
         single_mode: bool,
         tier: usize,
     ) -> usize {
+        self.extract_pose_graph_internal(
+            gray_1x,
+            bin_1x,
+            thr_1x,
+            width,
+            height,
+            generation,
+            max_cliques,
+            single_mode,
+            tier as i32,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn extract_pose_graph_internal(
+        &mut self,
+        gray_1x: &[u8],
+        bin_1x: &[u8],
+        thr_1x: &[f32],
+        width: usize,
+        height: usize,
+        generation: u64,
+        max_cliques: usize,
+        single_mode: bool,
+        tier: i32,
+    ) -> usize {
         self.hypotheses.clear();
         self.clique_finders.clear();
 
         let pixels = width.saturating_mul(height);
-        if width < 16 || height < 16 || gray_1x.len() < pixels || bin_1x.len() < pixels {
+        if width < 16
+            || height < 16
+            || gray_1x.len() < pixels
+            || (tier >= 0 && bin_1x.len() < pixels)
+        {
             return 0;
         }
 
@@ -1737,26 +1793,32 @@ impl PoseGraphState {
             self.cached_generation = generation;
             self.cached_width = width;
             self.cached_height = height;
-            self.harvested_tier = -1;
+            self.harvested_tier = -2;
             self.harvested_inv_raw = false;
             self.harvested_inv_ret = false;
             self.cached_ret_gray = None;
             self.cached_ret_bin = None;
+            self.cached_half_bin.clear();
+            self.cached_half_w = 0;
+            self.cached_half_h = 0;
             self.nodes.clear();
         }
 
-        let want_retinex_deblur = matches!(tier, 1..=3);
+        let want_l0_raw = tier >= 0;
+        let want_retinex_deblur = matches!(tier, 1 | 3);
         let want_inverted = matches!(tier, 2 | 3);
         let want_k1_k0 = tier >= 2;
         let skip_k3_cliques = false;
 
-        // 1. Tier-0 incremental harvest: 4-Octave Normal-Polarity Raw (`L3=1/8x..L0=1x`) — harvested AT MOST ONCE per frame!
-        if self.harvested_tier < 0 {
+        // 1A. Coarse octaves (`L3=1/8x, L2=1/4x, L1=1/2x`) — harvested AT MOST ONCE per frame (`< 1.4ms`)!
+        if self.harvested_tier < -1 {
             let mut raw_oct_planes: Vec<(Vec<u8>, usize, usize, f64, f64)> = Vec::new();
             super::arena_pyramid::PYRAMID.with_borrow_mut(|pyr| {
                 if pyr.ensure_raw_octaves(gray_1x, width, height, generation) {
-                    if pyr.eighth_w >= 28
-                        && pyr.eighth_h >= 28
+                    // Gate `L3 (1/8x)` and `L2 (1/4x)` on sufficient pixel dimensions so tiny `40x40`
+                    // postage-stamp octaves never alias interior QR data modules into fake 5px finders!
+                    if pyr.eighth_w >= 84
+                        && pyr.eighth_h >= 84
                         && pyr.raw_bin_eighth.len() == pyr.eighth_w * pyr.eighth_h
                     {
                         raw_oct_planes.push((
@@ -1767,8 +1829,8 @@ impl PoseGraphState {
                             3.5,
                         ));
                     }
-                    if pyr.quart_w >= 24
-                        && pyr.quart_h >= 24
+                    if pyr.quart_w >= 72
+                        && pyr.quart_h >= 72
                         && pyr.raw_bin_quart.len() == pyr.quart_w * pyr.quart_h
                     {
                         raw_oct_planes.push((
@@ -1779,10 +1841,14 @@ impl PoseGraphState {
                             1.5,
                         ));
                     }
-                    if pyr.half_w >= 16
-                        && pyr.half_h >= 16
+                    if pyr.half_w >= 48
+                        && pyr.half_h >= 48
                         && pyr.raw_bin_half.len() == pyr.half_w * pyr.half_h
                     {
+                        self.cached_half_bin.resize(pyr.raw_bin_half.len(), 255);
+                        self.cached_half_bin.copy_from_slice(&pyr.raw_bin_half);
+                        self.cached_half_w = pyr.half_w;
+                        self.cached_half_h = pyr.half_h;
                         raw_oct_planes.push((
                             pyr.raw_bin_half.clone(),
                             pyr.half_w,
@@ -1795,21 +1861,27 @@ impl PoseGraphState {
             });
 
             for &(ref p_bin, pw, ph, sc, off) in &raw_oct_planes {
-                self.harvest_binary_plane(p_bin, pw, ph, sc, off, 0, true);
+                let run_topo = sc >= 3.5
+                    || pw * ph <= 360_000
+                    || self.nodes.iter().filter(|n| n.has_quad).count() < 2;
+                self.harvest_binary_plane(p_bin, pw, ph, sc, off, 0, run_topo);
             }
+            self.harvested_tier = -1;
+        }
+
+        // 1B. Fine `L0` (`1x`) raw plane — harvested lazily ONLY when coarse `L3..L1` wasn't enough!
+        if want_l0_raw && self.harvested_tier < 0 {
             let topo_1x =
                 pixels <= 640 * 480 || self.nodes.iter().filter(|n| n.has_quad).count() < 3;
             self.harvest_binary_plane(bin_1x, width, height, 1.0, 0.0, 0, topo_1x);
             self.harvested_tier = 0;
         }
 
-        // 2. Tier-1 incremental harvest: Multi-octave Intrinsic Retinex (`L2, L1, L0`) + Cepstral Wiener-deblurred — harvested AT MOST ONCE per frame!
+        // 2. Tier-1 incremental harvest: Multi-octave Intrinsic Retinex (`L2, L1, L0`) + Dual-Tone HDR
+        //    + `< 0.75ms` `256x256` `L1` coarse OTF deblur for washed-out blurred finders!
         if want_retinex_deblur && self.harvested_tier < 1 {
-            let mut cep_rep = super::spectral_cepstrum::CEPSTRUM.with_borrow_mut(|cep| {
-                cep.analyze_roi(gray_1x, width, height, 0, 0, width - 1, height - 1)
-            });
-
             let mut pyr_planes: Vec<(Vec<u8>, usize, usize, f64, f64)> = Vec::new();
+            let mut half_for_deblur: Option<(Vec<u8>, usize, usize)> = None;
             super::arena_pyramid::PYRAMID.with_borrow_mut(|pyr| {
                 if pyr.ensure_built(gray_1x, width, height, generation) {
                     self.cached_ret_gray = Some(pyr.ret_1x.clone());
@@ -1837,71 +1909,42 @@ impl PoseGraphState {
                             2.0,
                             0.5,
                         ));
+                        half_for_deblur =
+                            Some((pyr.raw_half.clone(), pyr.half_w, pyr.half_h));
                     }
                     pyr_planes.push((pyr.ret_bin_1x.clone(), width, height, 1.0, 0.0));
                     if pyr.hdr_bin_1x.len() == pixels {
                         pyr_planes.push((pyr.hdr_bin_1x.clone(), width, height, 1.0, 0.0));
                     }
-
-                    if cep_rep.motion_length_px < 2.8 && cep_rep.defocus_radius_px < 2.0 {
-                        let ret_cep =
-                            super::spectral_cepstrum::CEPSTRUM.with_borrow_mut(|cep| {
-                                cep.analyze_roi(
-                                    &pyr.ret_1x,
-                                    width,
-                                    height,
-                                    0,
-                                    0,
-                                    width - 1,
-                                    height - 1,
-                                )
-                            });
-                        if (ret_cep.motion_length_px >= 2.8 && ret_cep.motion_confidence >= 4.0)
-                            || ret_cep.defocus_radius_px >= 2.2
-                        {
-                            cep_rep = ret_cep;
-                            if pyr.ensure_deblurred_unified(
-                                gray_1x,
-                                width,
-                                height,
-                                generation,
-                                cep_rep.motion_length_px,
-                                cep_rep.motion_angle_rad,
-                                cep_rep.defocus_radius_px,
-                                true,
-                            ) {
-                                pyr_planes.push((pyr.deblur_bin_1x.clone(), width, height, 1.0, 0.0));
-                            }
-                        }
-                    }
-                }
-                if ((cep_rep.motion_length_px >= 3.5 && cep_rep.motion_confidence >= 4.0)
-                    || cep_rep.defocus_radius_px >= 2.4)
-                    && pyr.deblur_1x.len() != pixels
-                    && pyr.ensure_deblurred_unified(
-                        gray_1x,
-                        width,
-                        height,
-                        generation,
-                        cep_rep.motion_length_px,
-                        cep_rep.motion_angle_rad,
-                        cep_rep.defocus_radius_px,
-                        false,
-                    )
-                {
-                    pyr_planes.push((pyr.deblur_bin_1x.clone(), width, height, 1.0, 0.0));
                 }
             });
 
+            // Fast `< 0.75 ms` `256x256` L1 OTF deblur finder discovery when strong frame blur washes out finders
+            if let Some((h_gray, hw, hh)) = half_for_deblur {
+                if hw >= 48 && hh >= 48 {
+                    let deb_half = super::spectral_cepstrum::CEPSTRUM.with_borrow_mut(|cep| {
+                        cep.analyze_and_deblur_pose_roi(&h_gray, hw, hh, 0, 0, hw - 1, hh - 1)
+                            .map(|(d, dw, dh, _)| (d.to_vec(), dw, dh))
+                    });
+                    if let Some((dg, dw, dh)) = deb_half {
+                        let mut d_bin = vec![255u8; dw * dh];
+                        let mut d_thr = vec![128.0f32; dw * dh];
+                        let mut grid = super::threshold::ThresholdGrid::default();
+                        let tile = if dw.min(dh) < 360 { 8 } else { 16 };
+                        grid.apply(&dg, dw, tile, &mut d_bin, &mut d_thr);
+                        pyr_planes.push((d_bin, dw, dh, 2.0, 0.5));
+                    }
+                }
+            }
+
             for (p_bin, pw, ph, sc, off) in pyr_planes {
-                let run_topo = sc > 1.0
-                    || pw * ph <= 640 * 480
-                    || self.nodes.iter().filter(|n| n.has_quad).count() < 3;
+                let run_topo = pw * ph <= 360_000
+                    || (self.nodes.iter().filter(|n| n.has_quad).count() < 2 && !self.nodes.is_empty());
                 self.harvest_binary_plane(&p_bin, pw, ph, sc, off, 0, run_topo);
             }
 
             let norm_quads = self.nodes.iter().filter(|n| n.polarity == 0 && n.has_quad).count();
-            if norm_quads < 3 && thr_1x.len() >= pixels {
+            if norm_quads < 3 && pixels <= 640 * 480 && thr_1x.len() >= pixels {
                 self.shifted_bin.resize(pixels, 255);
                 for delta in [-12.0_f32, 12.0_f32] {
                     for i in 0..pixels {
@@ -2151,14 +2194,31 @@ impl PoseGraphState {
                         // Multi-QR Cross-Symbol Guard + Timing Transition Bonus:
                         // Walk along both timing legs (`3` modules inward from `TL->TR` and `TL->BL`);
                         // reject triples that cross wide blank inter-symbol background gaps!
-                        let plane_bin = if pol == 0 {
-                            bin_1x
+                        // When `tier == -1` (`CoarseOctavesL3L2L1`, before `L0` binarization), sample `cached_half_bin` (`0.5x`)!
+                        let (plane_bin, pb_w, pb_h, pb_sc): (&[u8], usize, usize, f64) = if pol == 0 {
+                            if bin_1x.len() >= pixels {
+                                (bin_1x, width, height, 1.0)
+                            } else if !self.cached_half_bin.is_empty()
+                                && self.cached_half_bin.len()
+                                    >= self.cached_half_w * self.cached_half_h
+                            {
+                                (
+                                    self.cached_half_bin.as_slice(),
+                                    self.cached_half_w,
+                                    self.cached_half_h,
+                                    0.5,
+                                )
+                            } else {
+                                (&[], 0, 0, 1.0)
+                            }
+                        } else if self.inv_bin.len() >= pixels {
+                            (self.inv_bin.as_slice(), width, height, 1.0)
                         } else {
-                            self.inv_bin.as_slice()
+                            (&[], 0, 0, 1.0)
                         };
                         let mut timing_bonus = 0.0_f64;
                         let mut gap_violation = false;
-                        if plane_bin.len() >= pixels && mod_px >= 1.2 {
+                        if pb_w > 0 && plane_bin.len() >= pb_w * pb_h && mod_px * pb_sc >= 1.1 {
                             for (dx, dy, len, ix, iy) in [
                                 (ux / u_len, uy / u_len, u_len, vx / v_len, vy / v_len),
                                 (vx / v_len, vy / v_len, v_len, ux / u_len, uy / u_len),
@@ -2175,12 +2235,18 @@ impl PoseGraphState {
                                 let mut prev = 127u8;
                                 for s in 0..=steps {
                                     let t = t0 + (t1 - t0) * ((s as f64) / (steps as f64));
-                                    let sx = (tl.cx + dx * t + ix * 3.0 * mod_px).round() as isize;
-                                    let sy = (tl.cy + dy * t + iy * 3.0 * mod_px).round() as isize;
-                                    if sx < 0 || sy < 0 || sx >= width as isize || sy >= height as isize {
+                                    let sx =
+                                        ((tl.cx + dx * t + ix * 3.0 * mod_px) * pb_sc).round() as isize;
+                                    let sy =
+                                        ((tl.cy + dy * t + iy * 3.0 * mod_px) * pb_sc).round() as isize;
+                                    if sx < 0
+                                        || sy < 0
+                                        || sx >= pb_w as isize
+                                        || sy >= pb_h as isize
+                                    {
                                         break;
                                     }
-                                    let b = plane_bin[(sy as usize) * width + (sx as usize)];
+                                    let b = plane_bin[(sy as usize) * pb_w + (sx as usize)];
                                     if prev != 127 {
                                         if b != prev {
                                             trans += 1;
@@ -2994,6 +3060,10 @@ impl PoseGraphState {
 
     pub fn clique_finders_slice(&self) -> &[f64] {
         &self.clique_finders
+    }
+
+    pub fn nodes_slice(&self) -> &[FinderNode] {
+        &self.nodes
     }
 }
 

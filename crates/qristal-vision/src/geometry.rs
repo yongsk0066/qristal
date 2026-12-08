@@ -584,7 +584,7 @@ pub fn select_top_three_finder_poses(cands: &[FinderObs], max_poses: usize) -> V
 
 /// Assigns a finder's 4 CCW corners to local finder module corners `[(0,0), (7,0), (7,7), (0,7)]`
 /// aligned with the symbol basis `(u_dir, v_dir)`.
-fn orient_finder_quad_corners(
+pub(crate) fn orient_finder_quad_corners(
     f: &FinderObs,
     u_dir: (f64, f64),
     v_dir: (f64, f64),
@@ -623,7 +623,7 @@ fn orient_finder_quad_corners(
 }
 
 #[inline]
-fn synthesize_finder_quad(
+pub(crate) fn synthesize_finder_quad(
     f: &FinderObs,
     u_dir: (f64, f64),
     v_dir: (f64, f64),
@@ -1192,6 +1192,20 @@ pub fn refine_outer_quad_by_projection(
     height: usize,
     generation: u64,
 ) -> Option<[(f64, f64); 4]> {
+    refine_outer_quad_by_projection_with_budget(
+        pose, seed_hom, gray, width, height, generation, None,
+    )
+}
+
+pub fn refine_outer_quad_by_projection_with_budget(
+    pose: &ThreeFinderPose,
+    seed_hom: &PlanarHomography,
+    gray: &[u8],
+    width: usize,
+    height: usize,
+    generation: u64,
+    budget: Option<&qristal_hal::BudgetTracker<'_>>,
+) -> Option<[(f64, f64); 4]> {
     let ux = pose.tr.cx - pose.tl.cx;
     let uy = pose.tr.cy - pose.tl.cy;
     let vx = pose.bl.cx - pose.tl.cx;
@@ -1347,17 +1361,22 @@ pub fn refine_outer_quad_by_projection(
             && is_valid_candidate_quad(p1, p2, p3, cand, expected_ratios)
     };
 
-    // Nyquist-safe warp resolution across V1..V40 (`3 px/mod`, clamped `[96, 192]`) + visited subpixel memo!
-    let warp_size = (seed_hom.geom.qr_size * 3).clamp(96, 192);
-    let coarse_size = ((warp_size * 3) / 4).max(96);
+    // Nyquist-safe warp resolution across V1..V40 (`3 px/mod`, clamped `[96, 168]`) + visited subpixel memo!
+    let warp_size = (seed_hom.geom.qr_size * 3).clamp(96, 168);
+    let coarse_size = ((warp_size * 3) / 4).max(88);
     let has_3_quads =
         pose.tl.corners.is_some() && pose.tr.corners.is_some() && pose.bl.corners.is_some();
-    let max_proj_evals: usize = if has_3_quads { 148 } else { 88 };
+    let max_proj_evals: usize = if has_3_quads { 76 } else { 64 };
     let proj_evals = core::cell::Cell::new(0usize);
     let visited_q4: core::cell::RefCell<Vec<(i32, i32, usize, (f64, f64, f64))>> =
-        core::cell::RefCell::new(Vec::with_capacity(160));
+        core::cell::RefCell::new(Vec::with_capacity(96));
 
     let eval_cand = |cand: (f64, f64), ws: usize| -> (f64, f64, f64) {
+        if let Some(b) = budget {
+            if !b.has_time_budget() {
+                return (f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+            }
+        }
         let kx = (cand.0 * 4.0).round() as i32;
         let ky = (cand.1 * 4.0).round() as i32;
         if let Some(&(_, _, _, cached)) = visited_q4
@@ -1419,7 +1438,7 @@ pub fn refine_outer_quad_by_projection(
         }
     }
 
-    // 4. `7x7` Wide Coarse Grid Search along right (`anchor - p2`) & bottom (`anchor - p3`) rays
+    // 4. `5x5` (VP-seeded) / `7x7` (unseeded) Coarse Grid Search along right & bottom rays
     let top_len = (p2.0 - p1.0).hypot(p2.1 - p1.1);
     let left_len = (p3.0 - p1.0).hypot(p3.1 - p1.1);
     let rad_frac = if has_vp_seed { 0.20 } else { 0.44 };
@@ -1448,11 +1467,13 @@ pub fn refine_outer_quad_by_projection(
     let seed_anchor = best_p4;
     let gv = axis_dir(true, seed_anchor);
     let gh = axis_dir(false, seed_anchor);
-    let mut coarse_cands: Vec<(f64, (f64, f64))> = Vec::with_capacity(49);
-    for vi in 0..7usize {
-        let vt = (vi as f64 / 6.0) * 2.0 - 1.0;
-        for hi in 0..7usize {
-            let ht = (hi as f64 / 6.0) * 2.0 - 1.0;
+    let grid_n = if has_vp_seed { 5usize } else { 7usize };
+    let grid_denom = (grid_n - 1) as f64;
+    let mut coarse_cands: Vec<(f64, (f64, f64))> = Vec::with_capacity(grid_n * grid_n);
+    for vi in 0..grid_n {
+        let vt = (vi as f64 / grid_denom) * 2.0 - 1.0;
+        for hi in 0..grid_n {
+            let ht = (hi as f64 / grid_denom) * 2.0 - 1.0;
             let cand = (
                 seed_anchor.0 + gh.0 * horiz_limit * ht + gv.0 * vert_limit * vt,
                 seed_anchor.1 + gh.1 * horiz_limit * ht + gv.1 * vert_limit * vt,
@@ -1467,7 +1488,7 @@ pub fn refine_outer_quad_by_projection(
         }
     }
     coarse_cands.sort_by(|a, b| b.0.total_cmp(&a.0));
-    for &(_, pt) in coarse_cands.iter().take(6) {
+    for &(_, pt) in coarse_cands.iter().take(4) {
         let ev = eval_cand(pt, warp_size);
         if ev.2 > best_eval.2 {
             best_p4 = pt;
@@ -2051,9 +2072,22 @@ pub fn try_nyquist_direct_lattice(
         acc.clamp(0.0, 255.0)
     };
 
+    // Fast 6-sample finder core-vs-separator contrast check (`< 0.2 us`): rejects random noise speck triangles
+    let pre_d = sample_impulse(pose.tl.cx, pose.tl.cy)
+        + sample_impulse(pose.tr.cx, pose.tr.cy)
+        + sample_impulse(pose.bl.cx, pose.bl.cy);
+    let sep_off = (src_pitch * 2.0).max(1.5);
+    let pre_l = sample_impulse(pose.tl.cx + sep_off, pose.tl.cy)
+        + sample_impulse(pose.tr.cx - sep_off, pose.tr.cy)
+        + sample_impulse(pose.bl.cx, pose.bl.cy - sep_off);
+    if pre_l - pre_d < 24.0 {
+        return None;
+    }
+
     let v0 = pose.est_version.0;
     let mut cand_vs = Vec::new();
-    for dv in [0i16, -1, 1, -2, 2] {
+    let deltas: &[i16] = if v0 >= 15 { &[0, -1, 1] } else { &[0, -1, 1, -2, 2] };
+    for &dv in deltas {
         let vn = (v0 as i16 + dv).clamp(1, 40) as u8;
         let v = Version(vn);
         if !cand_vs.contains(&v) {
@@ -2072,51 +2106,83 @@ pub fn try_nyquist_direct_lattice(
         let evx0 = (pose.bl.cx - pose.tl.cx) / span;
         let evy0 = (pose.bl.cy - pose.tl.cy) / span;
 
+        let k_end = qr_n - 9;
+        let k_step = ((qr_n.saturating_sub(16)) / 28).max(1);
+        let eval_timing_cfg = |du: f64, dv: f64, sc: f64, use_imp: bool| -> f32 {
+            let eux = eux0 * sc;
+            let euy = euy0 * sc;
+            let evx = evx0 * sc;
+            let evy = evy0 * sc;
+            let mut d_sum = 0.0_f32;
+            let mut l_sum = 0.0_f32;
+            let mut d_n = 0u32;
+            let mut l_n = 0u32;
+            let mut k = 8usize;
+            while k <= k_end {
+                for kk in [k, (k + 1).min(k_end)] {
+                    let kf = kk as f64 + 0.5;
+                    let h_x = pose.tl.cx + (kf - 3.5 + du) * eux + (3.0 + dv) * evx;
+                    let h_y = pose.tl.cy + (kf - 3.5 + du) * euy + (3.0 + dv) * evy;
+                    let v_x = pose.tl.cx + (3.0 + du) * eux + (kf - 3.5 + dv) * evx;
+                    let v_y = pose.tl.cy + (3.0 + du) * euy + (kf - 3.5 + dv) * evy;
+                    let hv = if use_imp {
+                        sample_impulse(h_x, h_y)
+                    } else {
+                        sample_catmull(h_x, h_y)
+                    };
+                    let vv = if use_imp {
+                        sample_impulse(v_x, v_y)
+                    } else {
+                        sample_catmull(v_x, v_y)
+                    };
+                    if kk % 2 == 0 {
+                        d_sum += hv + vv;
+                        d_n += 2;
+                    } else {
+                        l_sum += hv + vv;
+                        l_n += 2;
+                    }
+                    if k_step == 1 {
+                        break;
+                    }
+                }
+                k += if k_step == 1 { 1 } else { k_step * 2 };
+            }
+            if d_n > 0 && l_n > 0 {
+                (l_sum / l_n as f32) - (d_sum / d_n as f32)
+            } else {
+                f32::NEG_INFINITY
+            }
+        };
+
+        // Stage A: Coarse 5x5 impulse timing-phase sweep at `sc = 1.0` (`25` fast checks)
         let mut best_sc = f32::NEG_INFINITY;
         let mut best_cfg = (0.0_f64, 0.0_f64, 1.0_f64, true);
+        for &dv in &[-0.5_f64, -0.25, 0.0, 0.25, 0.5] {
+            for &du in &[-0.5_f64, -0.25, 0.0, 0.25, 0.5] {
+                let c = eval_timing_cfg(du, dv, 1.0, true);
+                if c > best_sc {
+                    best_sc = c;
+                    best_cfg = (du, dv, 1.0, true);
+                }
+            }
+        }
+        if best_sc < 8.0 {
+            continue;
+        }
 
+        // Stage B: Local scale + Catmull-Rom refinement around coarse winner (`27` checks)
+        let (seed_du, seed_dv) = (best_cfg.0, best_cfg.1);
         for use_imp in [true, false] {
             for &sc in &[1.0_f64, 0.985, 1.015] {
-                let eux = eux0 * sc;
-                let euy = euy0 * sc;
-                let evx = evx0 * sc;
-                let evy = evy0 * sc;
-                for &dv in &[-0.5_f64, -0.25, 0.0, 0.25, 0.5] {
-                    for &du in &[-0.5_f64, -0.25, 0.0, 0.25, 0.5] {
-                        let mut d_sum = 0.0_f32;
-                        let mut l_sum = 0.0_f32;
-                        let mut d_n = 0u32;
-                        let mut l_n = 0u32;
-                        for k in 8..=(qr_n - 9) {
-                            let kf = k as f64 + 0.5;
-                            let h_x = pose.tl.cx + (kf - 3.5 + du) * eux + (3.0 + dv) * evx;
-                            let h_y = pose.tl.cy + (kf - 3.5 + du) * euy + (3.0 + dv) * evy;
-                            let v_x = pose.tl.cx + (3.0 + du) * eux + (kf - 3.5 + dv) * evx;
-                            let v_y = pose.tl.cy + (3.0 + du) * euy + (kf - 3.5 + dv) * evy;
-                            let hv = if use_imp {
-                                sample_impulse(h_x, h_y)
-                            } else {
-                                sample_catmull(h_x, h_y)
-                            };
-                            let vv = if use_imp {
-                                sample_impulse(v_x, v_y)
-                            } else {
-                                sample_catmull(v_x, v_y)
-                            };
-                            if k % 2 == 0 {
-                                d_sum += hv + vv;
-                                d_n += 2;
-                            } else {
-                                l_sum += hv + vv;
-                                l_n += 2;
-                            }
-                        }
-                        if d_n > 0 && l_n > 0 {
-                            let contrast = (l_sum / l_n as f32) - (d_sum / d_n as f32);
-                            if contrast > best_sc {
-                                best_sc = contrast;
-                                best_cfg = (du, dv, sc, use_imp);
-                            }
+                for &ddv in &[-0.25_f64, 0.0, 0.25] {
+                    let dv = (seed_dv + ddv).clamp(-0.5, 0.5);
+                    for &ddu in &[-0.25_f64, 0.0, 0.25] {
+                        let du = (seed_du + ddu).clamp(-0.5, 0.5);
+                        let c = eval_timing_cfg(du, dv, sc, use_imp);
+                        if c > best_sc {
+                            best_sc = c;
+                            best_cfg = (du, dv, sc, use_imp);
                         }
                     }
                 }
@@ -2167,9 +2233,19 @@ pub fn try_nyquist_direct_lattice(
         {
             continue;
         }
-        if let Some(dec) = decode_soft_grid(&soft, qr_n <= 57) {
+        if let Some(dec) = decode_soft_grid(&soft, false) {
             if let Some(hom) = build_planar_homography(pose, ver, None, None) {
                 return Some((dec, hom, soft));
+            }
+        }
+        if qr_n <= 45
+            && (st_m as f64) >= (st_tot as f64) * 0.74
+            && soft.corner_finder_match_ratio(0.2) >= 0.72
+        {
+            if let Some(dec) = decode_soft_grid(&soft, true) {
+                if let Some(hom) = build_planar_homography(pose, ver, None, None) {
+                    return Some((dec, hom, soft));
+                }
             }
         }
     }

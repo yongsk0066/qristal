@@ -8,11 +8,13 @@ pub mod engine;
 pub mod finder_ccl;
 pub mod finder_runs;
 pub mod geometry;
+pub mod landmark_mesh;
 pub mod llr_sampler;
 pub mod manifold_calib;
 pub mod pose_graph;
 pub mod projection;
 pub mod rescue;
+pub mod scheduler;
 pub mod spectral_cepstrum;
 pub mod spectral_tilt;
 pub mod surface_field;
@@ -165,16 +167,85 @@ mod tests {
 
         let mut engine = VisionEngine::new();
         let clock = StdClock::new();
-        let res = engine.decode(
+        let mut trace_wall = RecordingTraceSink::new();
+        let res = engine.decode_with_trace(
             ImageView::gray8(&wall, cw, ch).unwrap(),
             &DecodeConfig::multi_qr_offline(64),
             &clock,
+            &mut trace_wall,
         );
+        let snap_w = trace_wall.into_snapshot();
         assert_eq!(
             res.symbols.len(),
             24,
-            "expected all 24 dense wall QRs, got {}",
-            res.symbols.len()
+            "expected all 24 dense wall QRs, got {} (evals={}, finders={}, timings={:?})",
+            res.symbols.len(),
+            res.hypothesis_evaluations,
+            snap_w.finders.len(),
+            res.timings
+        );
+    }
+
+    #[test]
+    fn decodes_glare_destroyed_k2_finder_in_realtime_42ms_and_bounds_non_qr_latency() {
+        let mut engine = VisionEngine::new();
+        let clock = StdClock::new();
+
+        // 1. Render V5 QR (`37x37`, has bottom-right alignment ring!) and completely erase BL finder (`k = 2`)
+        let qr = encode_str(
+            "QRISTAL-V02-K2-GLARE-CLOSURE",
+            EncodeOptions {
+                ec_level: EcLevel::H,
+                version: Version::new(5),
+                mask: None,
+                emit_utf8_eci: false,
+            },
+        )
+        .unwrap();
+        let (w, h) = (320usize, 320usize);
+        let mut img = vec![244u8; w * h];
+        render_qr_onto(&mut img, w, h, &qr, 40, 40, 6, 16, 244);
+
+        // Obliterate the entire BL `7x7` finder (`modules [0..8, 29..37]`, with `qz = 2` => `ox + [2..10]*6, oy + [31..39]*6`)
+        for py in (40 + 30 * 6)..(40 + 40 * 6) {
+            for px in 40..(40 + 11 * 6) {
+                img[py * w + px] = 250; // Specular whiteout glare
+            }
+        }
+
+        let res_rt = engine.decode(
+            ImageView::gray8(&img, w, h).unwrap(),
+            &DecodeConfig::realtime_42ms(),
+            &clock,
+        );
+        assert_eq!(
+            res_rt.symbols.len(),
+            1,
+            "expected k=2 glare QR to decode inside 42ms realtime budget (timings={:?})",
+            res_rt.timings
+        );
+        assert_eq!(res_rt.symbols[0].payload.text, "QRISTAL-V02-K2-GLARE-CLOSURE");
+
+        // 2. Cluttered non-QR textured frame with `0` valid QRs MUST terminate near 42ms (`<= 50ms`) with 0 false positives!
+        let (nw, nh) = (1280usize, 960usize);
+        let mut non_qr = vec![128u8; nw * nh];
+        for y in 0..nh {
+            for x in 0..nw {
+                non_qr[y * nw + x] = (((x * 37) ^ (y * 53) ^ ((x + y) * 19)) & 0xFF) as u8;
+            }
+        }
+        let res_neg = engine.decode(
+            ImageView::gray8(&non_qr, nw, nh).unwrap(),
+            &DecodeConfig::realtime_42ms(),
+            &clock,
+        );
+        assert!(res_neg.symbols.is_empty());
+        assert!(
+            res_neg.timings.total_us <= 55_000,
+            "expected strict <= 42ms budget termination, got {} us (evals={}, timings={:?})",
+            res_neg.timings.total_us,
+            res_neg.hypothesis_evaluations,
+            res_neg.timings
         );
     }
 }

@@ -685,17 +685,17 @@ impl SpectralCepstrumState {
             }
         }
         let hf_rolloff = rad_log[5] - 0.5 * (rad_log[48] + rad_log[52]);
-        if report.motion_length_px < 2.6 && step_sharpness < 0.34 && hf_rolloff >= 3.6 {
+        if step_sharpness < 0.42 && hf_rolloff >= 3.1 {
             let mut best_dip = 0.0_f64;
             let mut best_k0 = 0usize;
-            for k0 in 7..=32usize {
+            for k0 in 7..=34usize {
                 let k_in = (k0 * 7) / 10;
                 let k_side = ((k0 * 135) / 100).min(58);
                 if k_in >= 3 && k_side > k0 + 1 {
                     // Sidelobe rebound after isotropic Airy/Bessel annular zero (`rad_log[k_side] > rad_log[k0]`)
                     let rebound = rad_log[k_side] - rad_log[k0];
                     let drop_in = rad_log[k_in] - rad_log[k0];
-                    if rebound >= 0.32 && drop_in >= 1.25 {
+                    if rebound >= 0.26 && drop_in >= 1.10 {
                         let score = rebound * drop_in;
                         if score > best_dip {
                             best_dip = score;
@@ -706,7 +706,7 @@ impl SpectralCepstrumState {
             }
             if best_k0 > 0 {
                 // `self.power` was sampled at native `1.0 px` step on `128x128`, so `R_px = 0.6098 * 128 / k0`!
-                report.defocus_radius_px = (0.6098 * 128.0 / (best_k0 as f64)).clamp(2.2, 11.5);
+                report.defocus_radius_px = (0.6098 * 128.0 / (best_k0 as f64)).clamp(1.9, 11.5);
             }
         }
         report.moire_spike_ratio = f64::from(max_moire_ratio);
@@ -748,6 +748,84 @@ impl SpectralCepstrumState {
         defocus_radius_px: f64,
         nsr: f32,
     ) -> &[u8] {
+        self.wiener_deblur_capped(
+            src,
+            width,
+            height,
+            length_px,
+            angle_rad,
+            defocus_radius_px,
+            nsr,
+            512,
+        )
+    }
+
+    /// Pose-local `< 0.9 ms` `<= 256x256` OTF Wiener + Moire-Notch restoration strictly inside
+    /// a candidate QR bounding box `[rx0..=rx1, ry0..=ry1]`, eliminating background spectral dilution.
+    #[allow(clippy::too_many_arguments)]
+    pub fn analyze_and_deblur_pose_roi(
+        &mut self,
+        src: &[u8],
+        width: usize,
+        height: usize,
+        rx0: usize,
+        ry0: usize,
+        rx1: usize,
+        ry1: usize,
+    ) -> Option<(&[u8], usize, usize, SpectralCepstrumReport)> {
+        if width < 24 || height < 24 || src.len() < width * height {
+            return None;
+        }
+        let x0 = rx0.min(width - 2);
+        let y0 = ry0.min(height - 2);
+        let x1 = rx1.clamp(x0 + 15, width - 1);
+        let y1 = ry1.clamp(y0 + 15, height - 1);
+        let rw = x1 - x0 + 1;
+        let rh = y1 - y0 + 1;
+        if rw < 20 || rh < 20 {
+            return None;
+        }
+
+        let rep = self.analyze_roi(src, width, height, x0, y0, x1, y1);
+        let has_motion = rep.motion_length_px >= 2.6 && rep.motion_confidence >= 2.8;
+        let has_defocus = rep.defocus_radius_px >= 1.9;
+        let has_moire = rep.moire_spike_ratio >= 28.0;
+        if !has_motion && !has_defocus && !has_moire {
+            return None;
+        }
+
+        let mut crop = vec![0u8; rw * rh];
+        for r in 0..rh {
+            let s_off = (y0 + r) * width + x0;
+            crop[r * rw..(r + 1) * rw].copy_from_slice(&src[s_off..s_off + rw]);
+        }
+        let eff_motion = if has_motion { rep.motion_length_px } else { 0.0 };
+        let eff_defocus = if has_defocus { rep.defocus_radius_px } else { 0.0 };
+        let _ = self.wiener_deblur_capped(
+            &crop,
+            rw,
+            rh,
+            eff_motion,
+            rep.motion_angle_rad,
+            eff_defocus,
+            0.022,
+            256,
+        );
+        Some((&self.deblurred_gray[..rw * rh], rw, rh, rep))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn wiener_deblur_capped(
+        &mut self,
+        src: &[u8],
+        width: usize,
+        height: usize,
+        length_px: f64,
+        angle_rad: f64,
+        defocus_radius_px: f64,
+        nsr: f32,
+        max_fft_dim: usize,
+    ) -> &[u8] {
         let pixels = width * height;
         self.deblurred_gray.resize(pixels, 255);
         self.deblurred_gray.copy_from_slice(&src[..pixels]);
@@ -755,12 +833,17 @@ impl SpectralCepstrumState {
             return &self.deblurred_gray;
         }
 
-        // Choose smallest power-of-2 grid `fft_n in {128, 256, 512}` covering ROI (or downsample 2x if > 512)
+        // Choose smallest power-of-2 grid `fft_n in {64, 128, 256, ..=max_fft_dim}` covering ROI
+        let cap = max_fft_dim.next_power_of_two().clamp(64, 512);
         let max_dim = width.max(height);
-        let scale = if max_dim > 512 { 512.0 / (max_dim as f64) } else { 1.0 };
+        let scale = if max_dim > cap {
+            (cap as f64) / (max_dim as f64)
+        } else {
+            1.0
+        };
         let sw = ((width as f64 * scale).round() as usize).max(16);
         let sh = ((height as f64 * scale).round() as usize).max(16);
-        let fft_n = sw.max(sh).next_power_of_two().clamp(64, 512);
+        let fft_n = sw.max(sh).next_power_of_two().clamp(64, cap);
         let total = fft_n * fft_n;
 
         self.deblur_re.assign_len_zero(total);
@@ -786,35 +869,55 @@ impl SpectralCepstrumState {
             }
         }
 
-        // Build wrap-around zero-phase unified Line / Circular-Disk PSF!
+        // Build wrap-around zero-phase unified `(Linear-Motion * Circular-Defocus)` compound PSF!
         let eff_len = length_px * scale;
         let eff_rad = defocus_radius_px * scale;
         let mut psf_sum = 0.0_f32;
-        if eff_rad >= 1.5 && eff_len < 2.5 {
-            let r_ceil = (eff_rad.ceil() as isize).clamp(2, 18);
-            for dy in -r_ceil..=r_ceil {
-                for dx in -r_ceil..=r_ceil {
-                    let d = ((dx * dx + dy * dy) as f64).sqrt();
-                    let w = (eff_rad + 0.5 - d).clamp(0.0, 1.0) as f32;
-                    if w > 0.0 {
-                        let px = dx.rem_euclid(fft_n as isize) as usize;
-                        let py = dy.rem_euclid(fft_n as isize) as usize;
-                        self.psf_re[py * fft_n + px] += w;
-                        psf_sum += w;
+        let has_line = eff_len >= 2.2;
+        let has_disk = eff_rad >= 1.4;
+
+        let taps = if has_line {
+            (((eff_len * 2.0).ceil() as usize).clamp(5, 33)) | 1
+        } else {
+            1
+        };
+        let (uy, ux) = angle_rad.sin_cos();
+        let r_ceil = if has_disk {
+            (eff_rad.ceil() as isize).clamp(1, 14)
+        } else {
+            0
+        };
+
+        for t in 0..taps {
+            let s = if taps > 1 {
+                (t as f64) / ((taps - 1) as f64) - 0.5
+            } else {
+                0.0
+            };
+            let cx = s * eff_len * ux;
+            let cy = s * eff_len * uy;
+            if has_disk {
+                let x_base = cx.round() as isize;
+                let y_base = cy.round() as isize;
+                for dy in -r_ceil..=r_ceil {
+                    for dx in -r_ceil..=r_ceil {
+                        let gx = (x_base + dx) as f64 - cx;
+                        let gy = (y_base + dy) as f64 - cy;
+                        let d = gx.hypot(gy);
+                        let w = (eff_rad + 0.5 - d).clamp(0.0, 1.0) as f32;
+                        if w > 0.0 {
+                            let px = (x_base + dx).rem_euclid(fft_n as isize) as usize;
+                            let py = (y_base + dy).rem_euclid(fft_n as isize) as usize;
+                            self.psf_re[py * fft_n + px] += w;
+                            psf_sum += w;
+                        }
                     }
                 }
-            }
-        } else {
-            let taps = ((eff_len * 2.0).ceil() as usize).max(5) | 1;
-            let (uy, ux) = angle_rad.sin_cos();
-            for t in 0..taps {
-                let s = (t as f64) / ((taps - 1) as f64) - 0.5;
-                let fx = s * eff_len * ux;
-                let fy = s * eff_len * uy;
-                let x0 = fx.floor() as isize;
-                let y0 = fy.floor() as isize;
-                let tx = (fx - x0 as f64) as f32;
-                let ty = (fy - y0 as f64) as f32;
+            } else {
+                let x0 = cx.floor() as isize;
+                let y0 = cy.floor() as isize;
+                let tx = (cx - x0 as f64) as f32;
+                let ty = (cy - y0 as f64) as f32;
                 for (dy, wy) in [(0isize, 1.0 - ty), (1isize, ty)] {
                     for (dx, wx) in [(0isize, 1.0 - tx), (1isize, tx)] {
                         let w = wx * wy;
@@ -1066,6 +1169,31 @@ mod tests {
             ang_err_deg <= 6.0,
             "expected ~25 deg motion angle, got {:.2} deg",
             rep_blur.motion_angle_rad.to_degrees()
+        );
+
+        // Pose-local 256x256 OTF deblur recovers sharp gradient energy strictly inside the QR ROI
+        let (roi_deb, rw, rh, rep_local) = st
+            .analyze_and_deblur_pose_roi(&blurred, w, h, 16, 16, 176, 176)
+            .expect("expected local pose ROI deblur to trigger");
+        assert_eq!((rw, rh), (161, 161));
+        assert!(rep_local.motion_length_px >= 10.0);
+        let grad_energy = |img: &[u8], stride: usize, ox: usize, oy: usize| -> f64 {
+            let mut acc = 0.0;
+            for r in 8..(rh - 8) {
+                for c in 8..(rw - 8) {
+                    let g = (img[(oy + r) * stride + (ox + c + 1)] as f64
+                        - img[(oy + r) * stride + (ox + c - 1)] as f64)
+                        .abs();
+                    acc += g;
+                }
+            }
+            acc
+        };
+        let e_before = grad_energy(&blurred, w, 16, 16);
+        let e_after = grad_energy(roi_deb, rw, 0, 0);
+        assert!(
+            e_after > e_before * 1.18,
+            "expected local OTF deblur to sharpen edges ({e_after:.1} vs {e_before:.1})"
         );
     }
 }

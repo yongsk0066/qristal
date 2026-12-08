@@ -4,7 +4,353 @@
 /// Primary `FRAME.gray` / `FRAME.binary` / `FRAME.threshold` are NEVER overwritten by
 /// auxiliary `0.5x`, Retinex, polarity-inversion, or Wiener pre-deblurring passes.
 /// Instead, `PyramidArena` materializes dedicated read-only scale planes keyed by `generation`.
+use qristal_hal::{downsample_2x2_box, extract_luma_roi, ImageView};
 use std::cell::RefCell;
+
+use crate::geometry::FinderObs;
+use crate::pose_graph::sort_corners_ccw;
+
+/// Maximum working dimension for `L0` pyramid base (`<= 2048px`), bounding `L0` working memory
+/// while `ImageView<'a>` (`L_sensor`, up to `12.2MP+`) remains zero-copy accessible for ROI crops.
+pub const MAX_L0_DIMENSION: usize = 2048;
+
+/// Coordinate mapping between `L0` (`<= 2048px`) and native `L_sensor` (`ImageView<'a>`, e.g. `4032x3024`).
+#[derive(Clone, Copy, Debug)]
+pub struct SensorScale {
+    pub sensor_w: usize,
+    pub sensor_h: usize,
+    pub l0_w: usize,
+    pub l0_h: usize,
+    /// Multiply `L0` `x` by `l0_to_sensor_x` to obtain native `L_sensor` `x`.
+    pub l0_to_sensor_x: f64,
+    /// Multiply `L0` `y` by `l0_to_sensor_y` to obtain native `L_sensor` `y`.
+    pub l0_to_sensor_y: f64,
+}
+
+impl SensorScale {
+    #[inline]
+    pub fn from_view(view: ImageView<'_>) -> Self {
+        let sw = view.width;
+        let sh = view.height;
+        let max_dim = sw.max(sh);
+        if max_dim <= MAX_L0_DIMENSION {
+            Self {
+                sensor_w: sw,
+                sensor_h: sh,
+                l0_w: sw,
+                l0_h: sh,
+                l0_to_sensor_x: 1.0,
+                l0_to_sensor_y: 1.0,
+            }
+        } else if max_dim <= MAX_L0_DIMENSION * 2 && sw >= 32 && sh >= 32 {
+            // Exact 2x dyadic downscale (`4032x3024 -> 2016x1512`): unlocks streaming SIMD `2x2` box ingest!
+            let l0_w = sw / 2;
+            let l0_h = sh / 2;
+            Self {
+                sensor_w: sw,
+                sensor_h: sh,
+                l0_w,
+                l0_h,
+                l0_to_sensor_x: (sw as f64) / (l0_w as f64),
+                l0_to_sensor_y: (sh as f64) / (l0_h as f64),
+            }
+        } else {
+            let ratio = (MAX_L0_DIMENSION as f64) / (max_dim as f64);
+            let l0_w = ((sw as f64 * ratio).round() as usize).max(16);
+            let l0_h = ((sh as f64 * ratio).round() as usize).max(16);
+            Self {
+                sensor_w: sw,
+                sensor_h: sh,
+                l0_w,
+                l0_h,
+                l0_to_sensor_x: (sw as f64) / (l0_w as f64),
+                l0_to_sensor_y: (sh as f64) / (l0_h as f64),
+            }
+        }
+    }
+
+    #[inline]
+    pub fn has_higher_res_sensor(&self) -> bool {
+        self.sensor_w > self.l0_w || self.sensor_h > self.l0_h
+    }
+
+    #[inline]
+    pub fn map_l0_to_sensor(&self, x: f64, y: f64) -> (f64, f64) {
+        if !self.has_higher_res_sensor() {
+            (x, y)
+        } else {
+            (
+                (x + 0.5) * self.l0_to_sensor_x - 0.5,
+                (y + 0.5) * self.l0_to_sensor_y - 0.5,
+            )
+        }
+    }
+}
+
+/// Translates and scales a `rect_to_img` homography `(rx, ry) -> (x_l0, y_l0)` into ROI-local coordinates
+/// `((x_l0 + 0.5) * sx - 0.5 - ox, (y_l0 + 0.5) * sy - 0.5 - oy)`.
+#[inline]
+pub fn translate_and_scale_rect_to_roi(
+    rect_to_img: &[f64; 9],
+    sx: f64,
+    sy: f64,
+    ox: f64,
+    oy: f64,
+) -> [f64; 9] {
+    let shift_x = 0.5 * (sx - 1.0) - ox;
+    let shift_y = 0.5 * (sy - 1.0) - oy;
+    [
+        sx * rect_to_img[0] + shift_x * rect_to_img[6],
+        sx * rect_to_img[1] + shift_x * rect_to_img[7],
+        sx * rect_to_img[2] + shift_x * rect_to_img[8],
+        sy * rect_to_img[3] + shift_y * rect_to_img[6],
+        sy * rect_to_img[4] + shift_y * rect_to_img[7],
+        sy * rect_to_img[5] + shift_y * rect_to_img[8],
+        rect_to_img[6],
+        rect_to_img[7],
+        rect_to_img[8],
+    ]
+}
+
+/// Translates and scales a `33x33` control grid `coords` (`L0` space) into ROI-local coordinates.
+pub fn translate_and_scale_grid_to_roi(
+    coords: &[f32],
+    sx: f64,
+    sy: f64,
+    ox: f64,
+    oy: f64,
+    out: &mut Vec<f32>,
+) {
+    out.clear();
+    out.reserve(coords.len());
+    let shift_x = 0.5 * (sx - 1.0) - ox;
+    let shift_y = 0.5 * (sy - 1.0) - oy;
+    for pair in coords.chunks_exact(2) {
+        out.push((f64::from(pair[0]) * sx + shift_x) as f32);
+        out.push((f64::from(pair[1]) * sy + shift_y) as f32);
+    }
+}
+
+/// Extracts a zero-copy strided native `L_sensor` grayscale ROI around an `L0` quad `[p1, p2, p4, p3]`
+/// whenever `L_sensor` has higher resolution than `L0` (e.g. `4032x3024` 12.2MP `boofcv/lots` or `V25..V40`).
+pub fn extract_native_sensor_quad_roi(
+    view: ImageView<'_>,
+    scale: SensorScale,
+    quad_l0: &[(f64, f64); 4],
+    pad_px_sensor: usize,
+    dst_buf: &mut Vec<u8>,
+) -> Option<(usize, usize, usize, usize)> {
+    if !scale.has_higher_res_sensor() {
+        return None;
+    }
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for &(lx, ly) in quad_l0 {
+        let (sx, sy) = scale.map_l0_to_sensor(lx, ly);
+        min_x = min_x.min(sx);
+        min_y = min_y.min(sy);
+        max_x = max_x.max(sx);
+        max_y = max_y.max(sy);
+    }
+    if !min_x.is_finite() || !min_y.is_finite() || !max_x.is_finite() || !max_y.is_finite() {
+        return None;
+    }
+    let rx0 = (min_x.floor().max(0.0) as usize).saturating_sub(pad_px_sensor);
+    let ry0 = (min_y.floor().max(0.0) as usize).saturating_sub(pad_px_sensor);
+    let rx1 = ((max_x.ceil().max(0.0) as usize) + pad_px_sensor).min(view.width - 1);
+    let ry1 = ((max_y.ceil().max(0.0) as usize) + pad_px_sensor).min(view.height - 1);
+    if rx1 <= rx0 + 16 || ry1 <= ry0 + 16 {
+        return None;
+    }
+    let rw = rx1 - rx0 + 1;
+    let rh = ry1 - ry0 + 1;
+    // Bound single-symbol native ROI memory (`<= 1400x1400`)
+    if rw > 1600 || rh > 1600 {
+        return None;
+    }
+    dst_buf.resize(rw * rh, 0);
+    if extract_luma_roi(view, rx0, ry0, rw, rh, dst_buf) {
+        Some((rx0, ry0, rw, rh))
+    } else {
+        None
+    }
+}
+
+/// Refines a coarse-octave (`L3/L2/L1`) `FinderObs` directly against `L0` grayscale edges in `< 2 us`!
+/// Recovers full `0.1px` `L0` subpixel 4-corner quad precision without running `2.76MP` `L0` CCL/Jordan trees.
+pub fn refine_coarse_finder_on_l0(
+    mut f: FinderObs,
+    gray_l0: &[u8],
+    width: usize,
+    height: usize,
+) -> FinderObs {
+    if width < 16 || height < 16 || f.size < 7.0 || gray_l0.len() < width * height {
+        return f;
+    }
+    let pol_sign = if f.polarity == 0 { 1.0_f64 } else { -1.0_f64 };
+    let samp = |x: f64, y: f64| -> Option<f64> {
+        if !(x >= 1.0 && x < (width - 2) as f64 && y >= 1.0 && y < (height - 2) as f64) {
+            return None;
+        }
+        let ix = x as usize;
+        let iy = y as usize;
+        let tx = x - ix as f64;
+        let ty = y - iy as f64;
+        let r0 = iy * width + ix;
+        let r1 = r0 + width;
+        let top = f64::from(gray_l0[r0]) * (1.0 - tx) + f64::from(gray_l0[r0 + 1]) * tx;
+        let bot = f64::from(gray_l0[r1]) * (1.0 - tx) + f64::from(gray_l0[r1 + 1]) * tx;
+        Some(top * (1.0 - ty) + bot * ty)
+    };
+
+    let seed_corners = match f.corners {
+        Some(cs) => cs,
+        None => {
+            let h = 0.5 * f.size;
+            [
+                (f.cx - h, f.cy - h),
+                (f.cx + h, f.cy - h),
+                (f.cx + h, f.cy + h),
+                (f.cx - h, f.cy + h),
+            ]
+        }
+    };
+
+    let mod_px = (f.size / 7.0).max(1.0);
+    // Bound search to `< 1.35` modules (`< 2.0` modules to inner 3x3 core or adjacent data dark->light edge)
+    // while covering `+-3..5px` L2/L3 coarse pyramid quantization!
+    let search_r = (mod_px * 1.15).clamp(2.5, 6.0);
+    let steps = (search_r * 2.0).ceil() as isize;
+    let mut lines = [[0.0_f64; 3]; 4];
+
+    for e in 0..4usize {
+        let a = seed_corners[e];
+        let b = seed_corners[(e + 1) & 3];
+        let ex = b.0 - a.0;
+        let ey = b.1 - a.1;
+        let el = ex.hypot(ey);
+        if el < 4.0 {
+            return f;
+        }
+        // Outward normal pointing away from `(f.cx, f.cy)`
+        let mut nx = -ey / el;
+        let mut ny = ex / el;
+        let mid_e = (0.5 * (a.0 + b.0), 0.5 * (a.1 + b.1));
+        if (mid_e.0 - f.cx) * nx + (mid_e.1 - f.cy) * ny < 0.0 {
+            nx = -nx;
+            ny = -ny;
+        }
+
+        let mut pts: [(f64, f64); 5] = [(0.0, 0.0); 5];
+        let mut n_pts = 0usize;
+        for &t in &[0.22_f64, 0.36, 0.50, 0.64, 0.78] {
+            let bx = a.0 + ex * t;
+            let by = a.1 + ey * t;
+            let mut best_g = 11.0_f64;
+            let mut best_s = 0.0_f64;
+            let mut found = false;
+            for si in -steps..=steps {
+                let s = (si as f64) * 0.5;
+                let (Some(vm), Some(vp)) = (
+                    samp(bx + nx * (s - 0.75), by + ny * (s - 0.75)),
+                    samp(bx + nx * (s + 0.75), by + ny * (s + 0.75)),
+                ) else {
+                    continue;
+                };
+                let g = (vp - vm) * pol_sign;
+                if g > best_g {
+                    best_g = g;
+                    best_s = s;
+                    found = true;
+                }
+            }
+            if found {
+                // 3-point parabolic subpixel peak refinement (`+-0.5px`)
+                let mut sub_s = best_s;
+                if let (Some(gm_m), Some(gm_p), Some(gp_m), Some(gp_p)) = (
+                    samp(bx + nx * (best_s - 1.25), by + ny * (best_s - 1.25)),
+                    samp(bx + nx * (best_s - 0.25), by + ny * (best_s - 0.25)),
+                    samp(bx + nx * (best_s - 0.25), by + ny * (best_s - 0.25)),
+                    samp(bx + nx * (best_s + 0.75), by + ny * (best_s + 0.75)),
+                ) {
+                    let g_minus = (gm_p - gm_m) * pol_sign;
+                    let g_plus = (gp_p - gp_m) * pol_sign;
+                    let denom = 2.0 * (g_minus - 2.0 * best_g + g_plus);
+                    if denom.abs() > 1e-4 {
+                        let delta = ((g_minus - g_plus) / denom).clamp(-0.5, 0.5);
+                        sub_s += delta * 0.5;
+                    }
+                }
+                pts[n_pts] = (bx + nx * sub_s, by + ny * sub_s);
+                n_pts += 1;
+            }
+        }
+        if n_pts < 3 {
+            return f;
+        }
+        // Total least-squares line `lx * x + ly * y + lc = 0` through `pts[..n_pts]`
+        let mut mx = 0.0;
+        let mut my = 0.0;
+        for &(px, py) in &pts[..n_pts] {
+            mx += px;
+            my += py;
+        }
+        mx /= n_pts as f64;
+        my /= n_pts as f64;
+        let (mut sxx, mut syy, mut sxy) = (0.0, 0.0, 0.0);
+        for &(px, py) in &pts[..n_pts] {
+            let dx = px - mx;
+            let dy = py - my;
+            sxx += dx * dx;
+            syy += dy * dy;
+            sxy += dx * dy;
+        }
+        let theta = 0.5 * (2.0 * sxy).atan2(sxx - syy);
+        let lx = -theta.sin();
+        let ly = theta.cos();
+        lines[e] = [lx, ly, -(lx * mx + ly * my)];
+    }
+
+    // Intersect consecutive edge lines `(3,0), (0,1), (1,2), (2,3)` -> 4 refined corners
+    let mut refined = [(0.0_f64, 0.0_f64); 4];
+    let max_shift = (mod_px * 1.65).clamp(3.5, 8.5);
+    for c_idx in 0..4usize {
+        let l1 = lines[(c_idx + 3) & 3];
+        let l2 = lines[c_idx];
+        let det = l1[0] * l2[1] - l1[1] * l2[0];
+        if det.abs() < 1e-7 {
+            return f;
+        }
+        let ix = (l1[1] * l2[2] - l1[2] * l2[1]) / det;
+        let iy = (l1[2] * l2[0] - l1[0] * l2[2]) / det;
+        if !ix.is_finite()
+            || !iy.is_finite()
+            || (ix - seed_corners[c_idx].0).hypot(iy - seed_corners[c_idx].1) > max_shift
+        {
+            return f;
+        }
+        refined[c_idx] = (ix, iy);
+    }
+
+    let cx = 0.25 * (refined[0].0 + refined[1].0 + refined[2].0 + refined[3].0);
+    let cy = 0.25 * (refined[0].1 + refined[1].1 + refined[2].1 + refined[3].1);
+    let ccw = sort_corners_ccw(cx, cy, refined);
+    let perim = (ccw[1].0 - ccw[0].0).hypot(ccw[1].1 - ccw[0].1)
+        + (ccw[2].0 - ccw[1].0).hypot(ccw[2].1 - ccw[1].1)
+        + (ccw[3].0 - ccw[2].0).hypot(ccw[3].1 - ccw[2].1)
+        + (ccw[0].0 - ccw[3].0).hypot(ccw[0].1 - ccw[3].1);
+    let new_size = 0.25 * perim;
+    if !(f.size * 0.65..=f.size * 1.45).contains(&new_size) {
+        return f;
+    }
+    f.cx = cx;
+    f.cy = cy;
+    f.size = new_size;
+    f.corners = Some(ccw);
+    f
+}
 
 #[derive(Default)]
 pub struct PyramidArena {
@@ -62,26 +408,6 @@ pub struct PyramidArena {
     integral_u32: Vec<u32>,
 }
 
-#[inline]
-pub(crate) fn downsample_2x2_box(src: &[u8], dst: &mut [u8], width: usize, height: usize) {
-    let hw = width >> 1;
-    let hh = height >> 1;
-    for y in 0..hh {
-        let r0 = (y * 2) * width;
-        let r1 = r0 + width;
-        let out_off = y * hw;
-        for x in 0..hw {
-            let c = x * 2;
-            dst[out_off + x] = ((u16::from(src[r0 + c])
-                + u16::from(src[r0 + c + 1])
-                + u16::from(src[r1 + c])
-                + u16::from(src[r1 + c + 1])
-                + 2)
-                >> 2) as u8;
-        }
-    }
-}
-
 impl PyramidArena {
     /// Tier-0 fast 4-octave raw scale space (`L1 = 1/2x`, `L2 = 1/4x`, `L3 = 1/8x`) in `< 0.6ms`!
     /// Eliminates close-up macro finder hollowing (`boofcv/close`), RGB screen subpixel Moiré (`monitor`),
@@ -113,18 +439,24 @@ impl PyramidArena {
 
         if self.half_w >= 16 && self.half_h >= 16 {
             let hpix = self.half_w * self.half_h;
-            self.scratch_u8.resize(hpix, 0);
             self.raw_half.resize(hpix, 0);
             self.raw_bin_half.resize(hpix, 255);
             self.raw_thr_half.resize(hpix, 128.0);
-            downsample_2x2_box(gray_1x, &mut self.scratch_u8, width, height);
-            super::rescue::denoise_3x3(
-                &self.scratch_u8,
-                &mut self.scratch_u16,
-                &mut self.raw_half,
-                self.half_w,
-                self.half_h,
-            );
+            if hpix > 250_000 {
+                // `2x2` box downsample already suppressed noise variance by 4x (or 16x from 12MP sensor);
+                // skip redundant scalar `denoise_3x3` on large `L1` frames to save ~8ms in Wasm & preserve tight modules!
+                downsample_2x2_box(gray_1x, &mut self.raw_half, width, height);
+            } else {
+                self.scratch_u8.resize(hpix, 0);
+                downsample_2x2_box(gray_1x, &mut self.scratch_u8, width, height);
+                super::rescue::denoise_3x3(
+                    &self.scratch_u8,
+                    &mut self.scratch_u16,
+                    &mut self.raw_half,
+                    self.half_w,
+                    self.half_h,
+                );
+            }
             let h_side = self.half_w.min(self.half_h);
             let htile = if h_side < 360 {
                 8
@@ -587,4 +919,71 @@ impl PyramidArena {
 
 thread_local! {
     pub(crate) static PYRAMID: RefCell<PyramidArena> = RefCell::new(PyramidArena::default());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coarse_finder_refines_to_exact_subpixel_l0_quad() {
+        let (w, h) = (120usize, 120usize);
+        let mut img = vec![240u8; w * h];
+        // Draw a sharp 28x28 finder-like outer dark square at `[36..64, 40..68]`
+        for y in 40..68 {
+            for x in 36..64 {
+                img[y * w + x] = 20;
+            }
+        }
+        for y in 44..64 {
+            for x in 40..60 {
+                img[y * w + x] = 235;
+            }
+        }
+        for y in 48..60 {
+            for x in 44..56 {
+                img[y * w + x] = 20;
+            }
+        }
+
+        // Perturbed coarse L2 finder observation (+2px shift, no corners)
+        let coarse = FinderObs {
+            cx: 52.0,
+            cy: 56.0,
+            size: 26.0,
+            score: 0.85,
+            polarity: 0,
+            corners: None,
+            run_confirmed: true,
+        };
+        let refined = refine_coarse_finder_on_l0(coarse, &img, w, h);
+        assert!(refined.corners.is_some());
+        assert!((refined.cx - 49.5).abs() < 1.0, "cx={}", refined.cx);
+        assert!((refined.cy - 53.5).abs() < 1.0, "cy={}", refined.cy);
+        assert!((refined.size - 28.0).abs() < 1.5, "size={}", refined.size);
+    }
+
+    #[test]
+    fn sensor_scale_maps_12mp_to_2048_l0_and_translates_homography() {
+        let dummy = vec![128u8; 4032 * 4];
+        // Test coordinate arithmetic directly via synthetic scale
+        let view = ImageView {
+            data: &dummy,
+            width: 4032,
+            height: 3024,
+            row_stride: 4032,
+            format: qristal_hal::PixelFormat::Gray8,
+        };
+        let sc = SensorScale::from_view(view);
+        assert_eq!((sc.l0_w, sc.l0_h), (2016, 1512));
+        assert!(sc.has_higher_res_sensor());
+        let (sx, sy) = sc.map_l0_to_sensor(1007.5, 755.5);
+        assert!((sx - 2015.5).abs() < 1e-6);
+        assert!((sy - 1511.5).abs() < 1e-6);
+        let h_id = [1.0, 0.0, 10.0, 0.0, 1.0, 20.0, 0.0, 0.0, 1.0];
+        let h_roi = translate_and_scale_rect_to_roi(&h_id, 2.0, 2.0, 15.0, 30.0);
+        // (10 + 0.5) * 2 - 0.5 - 15 = 21 - 0.5 - 15 = 5.5
+        assert!((h_roi[2] - 5.5).abs() < 1e-6);
+        assert!((h_roi[5] - 10.5).abs() < 1e-6);
+    }
 }

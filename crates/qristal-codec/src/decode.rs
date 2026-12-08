@@ -194,12 +194,12 @@ fn rank_soft_format_candidates_oriented(grid: &SoftGrid, transposed: bool) -> Ve
             }
         }
 
-        // Valid if either copy satisfies `2*errors + erasures <= 6` OR strong soft ML correlation!
-        let valid_1 = 2 * err_1 + er_1 <= 6;
-        let valid_2 = 2 * err_2 + er_2 <= 6;
+        // ISO/IEC 18004 §7.9.2 BCH(15,5) (`d_min = 7`): strict bounded-distance uniqueness `2*errors + erasures <= 6`
+        let valid_1 = err_1 <= 3 && 2 * err_1 + er_1 <= 6;
+        let valid_2 = err_2 <= 3 && 2 * err_2 + er_2 <= 6;
         let best_score = sc_joint.max(sc_1 * 1.45).max(sc_2 * 1.45);
         let min_err = err_1.min(err_2);
-        if valid_1 || valid_2 || (min_err <= 4 && best_score >= 16.0) {
+        if valid_1 || valid_2 {
             let data = (FORMAT_WORDS[idx] >> 10) as u8;
             cands.push(DecodedFormat {
                 ec_level: EcLevel::from_format_bits(data >> 3),
@@ -645,7 +645,7 @@ pub fn decode_soft_grid(grid: &SoftGrid, allow_osd: bool) -> Option<DecodedQrPay
     // ISO/IEC 18004 §6.10 Mirror-Transpose Fallback: check transposed format plausibility in `< 0.2us`
     let t_cands = rank_soft_format_candidates_oriented(grid, true);
     if let Some(t_top) = t_cands.first() {
-        if t_top.hamming_errors <= 4 && t_top.score > 2.0 {
+        if t_top.hamming_errors <= 3 && t_top.score > 2.0 {
             let norm_top_sc = rank_soft_format_candidates_oriented(grid, false)
                 .first()
                 .map_or(0.0, |f| f.score);
