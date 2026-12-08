@@ -248,8 +248,8 @@ impl SpectralTiltState {
             self.merged_topo.extend_from_slice(&p.rec);
         }
 
-        let runs_count = super::finder_runs::RUNS
-            .with_borrow_mut(|r| r.scan_on(&self.binary, out_w, out_h));
+        let runs_count =
+            super::finder_runs::RUNS.with_borrow_mut(|r| r.scan_on(&self.binary, out_w, out_h));
 
         self.meta = [
             out_w as f64,
@@ -304,6 +304,10 @@ mod tests {
             2.0,
         );
         assert!(!meta_ptr.is_null());
-        assert!(st.meta[5] >= 1.0, "expected >=1 topological finder, got {}", st.meta[5]);
+        assert!(
+            st.meta[5] >= 1.0,
+            "expected >=1 topological finder, got {}",
+            st.meta[5]
+        );
     }
 }

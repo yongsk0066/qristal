@@ -1,4 +1,4 @@
-#![cfg_attr(not(feature = "std"), no_std)]
+//! Zero-dependency pure-Rust Unified Anytime QR vision engine (`qristal-vision`).
 
 extern crate alloc;
 
@@ -84,7 +84,11 @@ mod tests {
         let clock = StdClock::new();
 
         // 1. Standard planar UTF-8 QR + full diagnostic trace recording
-        let qr1 = encode_str("https://qristal.dev/pure-rust-v1 🚀", EncodeOptions::default()).unwrap();
+        let qr1 = encode_str(
+            "https://qristal.dev/pure-rust-v1 🚀",
+            EncodeOptions::default(),
+        )
+        .unwrap();
         let (w, h) = (260usize, 260usize);
         let mut img = vec![242u8; w * h];
         render_qr_onto(&mut img, w, h, &qr1, 32, 32, 5, 18, 242);
@@ -97,7 +101,10 @@ mod tests {
             &mut trace,
         );
         assert_eq!(res.symbols.len(), 1);
-        assert_eq!(res.symbols[0].payload.text, "https://qristal.dev/pure-rust-v1 🚀");
+        assert_eq!(
+            res.symbols[0].payload.text,
+            "https://qristal.dev/pure-rust-v1 🚀"
+        );
         let snap = trace.into_snapshot();
         assert!(snap.conditioned.is_some());
         assert!(!snap.finders.is_empty());
@@ -114,7 +121,10 @@ mod tests {
             &clock,
         );
         assert_eq!(res_inv.symbols.len(), 1);
-        assert_eq!(res_inv.symbols[0].payload.text, "https://qristal.dev/pure-rust-v1 🚀");
+        assert_eq!(
+            res_inv.symbols[0].payload.text,
+            "https://qristal.dev/pure-rust-v1 🚀"
+        );
 
         // 3. Exact 1.000 px/module `41x41` V5 bitmap (`#940.png` archetype!)
         let qr_v5 = encode_str(
@@ -224,7 +234,10 @@ mod tests {
             "expected k=2 glare QR to decode inside 42ms realtime budget (timings={:?})",
             res_rt.timings
         );
-        assert_eq!(res_rt.symbols[0].payload.text, "QRISTAL-V02-K2-GLARE-CLOSURE");
+        assert_eq!(
+            res_rt.symbols[0].payload.text,
+            "QRISTAL-V02-K2-GLARE-CLOSURE"
+        );
 
         // 2. Cluttered non-QR textured frame with `0` valid QRs MUST terminate near 42ms (`<= 50ms`) with 0 false positives!
         let (nw, nh) = (1280usize, 960usize);

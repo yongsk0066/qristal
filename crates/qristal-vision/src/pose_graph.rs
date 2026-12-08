@@ -12,9 +12,9 @@ use std::cell::RefCell;
 
 // Exact 32 ISO/IEC 18004 unmasked 15-bit BCH(15,5) format codewords (`data << 10 | bch`).
 const FORMAT_UNMASKED_WORDS: [u16; 32] = [
-    0x0000, 0x0537, 0x0a6e, 0x0f59, 0x11eb, 0x14dc, 0x1b85, 0x1eb2, 0x23d6, 0x26e1, 0x29b8,
-    0x2c8f, 0x323d, 0x370a, 0x3853, 0x3d64, 0x429b, 0x47ac, 0x48f5, 0x4dc2, 0x5370, 0x5647,
-    0x591e, 0x5c29, 0x614d, 0x647a, 0x6b23, 0x6e14, 0x70a6, 0x7591, 0x7ac8, 0x7fff,
+    0x0000, 0x0537, 0x0a6e, 0x0f59, 0x11eb, 0x14dc, 0x1b85, 0x1eb2, 0x23d6, 0x26e1, 0x29b8, 0x2c8f,
+    0x323d, 0x370a, 0x3853, 0x3d64, 0x429b, 0x47ac, 0x48f5, 0x4dc2, 0x5370, 0x5647, 0x591e, 0x5c29,
+    0x614d, 0x647a, 0x6b23, 0x6e14, 0x70a6, 0x7591, 0x7ac8, 0x7fff,
 ];
 const FORMAT_XOR_MASK: u16 = 0x5412;
 
@@ -133,8 +133,8 @@ fn projective_node_alignment(origin: &FinderNode, a: &FinderNode, b: &FinderNode
     let u = ((a.cx - origin.cx) / ul, (a.cy - origin.cy) / ul);
     let v = ((b.cx - origin.cx) / vl, (b.cy - origin.cy) / vl);
     let dot_abs = |p: (f64, f64), q: (f64, f64)| (p.0 * q.0 + p.1 * q.1).abs();
-    let origin_fit = (dot_abs(u, ao[0]) + dot_abs(v, ao[1]))
-        .max(dot_abs(u, ao[1]) + dot_abs(v, ao[0]));
+    let origin_fit =
+        (dot_abs(u, ao[0]) + dot_abs(v, ao[1])).max(dot_abs(u, ao[1]) + dot_abs(v, ao[0]));
     let a_fit = dot_abs(u, aa[0]).max(dot_abs(u, aa[1]));
     let b_fit = dot_abs(v, ab[0]).max(dot_abs(v, ab[1]));
     Some(origin_fit + a_fit + b_fit)
@@ -306,7 +306,10 @@ pub(crate) fn map_homography(m: &[f64; 9], x: f64, y: f64) -> Option<(f64, f64)>
         return None;
     }
     let inv_w = 1.0 / w;
-    Some(((m[0] * x + m[1] * y + m[2]) * inv_w, (m[3] * x + m[4] * y + m[5]) * inv_w))
+    Some((
+        (m[0] * x + m[1] * y + m[2]) * inv_w,
+        (m[3] * x + m[4] * y + m[5]) * inv_w,
+    ))
 }
 
 #[inline]
@@ -347,7 +350,8 @@ pub(crate) fn sort_corners_ccw(cx: f64, cy: f64, mut c: [(f64, f64); 4]) -> [(f6
 /// - Outer `7x7` ring `[0, 7] x [0, 7]`
 /// - Separator `5x5` inner ring `[1, 6] x [1, 6]`
 /// - Core `3x3` ring `[2, 5] x [2, 5]`
-/// Using 7-ray subpixel gradient-transition line fitting along all 4 sides!
+///
+/// Uses 7-ray subpixel gradient-transition line fitting along all 4 sides.
 fn refine_concentric_finder_12_corners(
     gray: &[u8],
     width: usize,
@@ -382,7 +386,14 @@ fn refine_concentric_finder_12_corners(
 
     // Fit 12 subpixel lines: for each ring boundary `b in {0.0, 1.0, 2.0, 5.0, 6.0, 7.0}`
     // along horizontal (`y = b`) and vertical (`x = b`), find subpixel maximum directional derivative!
-    let find_edge_point = |u_fixed: f64, v_fixed: f64, du: f64, dv: f64, want_dark_to_light: bool, span_lo: f64, span_hi: f64| -> Option<(f64, f64)> {
+    let find_edge_point = |u_fixed: f64,
+                           v_fixed: f64,
+                           du: f64,
+                           dv: f64,
+                           want_dark_to_light: bool,
+                           span_lo: f64,
+                           span_hi: f64|
+     -> Option<(f64, f64)> {
         let mut best_grad = 0.0_f64;
         let mut best_s = 0.0_f64;
         // Scan s in [-0.65 .. +0.65] modules at 0.0625-module steps
@@ -446,7 +457,10 @@ fn refine_concentric_finder_12_corners(
         if det.abs() < 1e-9 {
             return None;
         }
-        Some(((l1.1 * l2.2 - l1.2 * l2.1) / det, (l1.2 * l2.0 - l1.0 * l2.2) / det))
+        Some((
+            (l1.1 * l2.2 - l1.2 * l2.1) / det,
+            (l1.2 * l2.0 - l1.0 * l2.2) / det,
+        ))
     };
 
     let mut out_corrs: Vec<((f64, f64), (f64, f64))> = Vec::with_capacity(12);
@@ -530,7 +544,11 @@ fn score_pose_homography_bch(
     let mut dark_sum = 0.0;
     let mut light_sum = 0.0;
     let mut cnt = 0usize;
-    for (bit, ox, oy) in [(1u8, 0usize, 0usize), (2, qr_size - 7, 0), (4, 0, qr_size - 7)] {
+    for (bit, ox, oy) in [
+        (1u8, 0usize, 0usize),
+        (2, qr_size - 7, 0),
+        (4, 0, qr_size - 7),
+    ] {
         if (surviving_mask & bit) != 0 {
             let d = sample_mod(ox + 3, oy + 3)?;
             let l = sample_mod(ox + 1, oy + 1)?;
@@ -644,12 +662,18 @@ fn score_pose_homography_bch(
         let frac = (k as f64 / (qr_size as f64)).clamp(0.0, 1.0);
         let mid_qz = mid_tl + frac * (mid_far - mid_tl);
         for (rx, ry) in [
-            (content_offset + (k as f64 + 0.5) * module_pitch, content_offset - 1.2 * module_pitch),
+            (
+                content_offset + (k as f64 + 0.5) * module_pitch,
+                content_offset - 1.2 * module_pitch,
+            ),
             (
                 content_offset + (k as f64 + 0.5) * module_pitch,
                 content_offset + (qr_size as f64 + 1.2) * module_pitch,
             ),
-            (content_offset - 1.2 * module_pitch, content_offset + (k as f64 + 0.5) * module_pitch),
+            (
+                content_offset - 1.2 * module_pitch,
+                content_offset + (k as f64 + 0.5) * module_pitch,
+            ),
             (
                 content_offset + (qr_size as f64 + 1.2) * module_pitch,
                 content_offset + (k as f64 + 0.5) * module_pitch,
@@ -799,8 +823,10 @@ fn refine_extrapolated_homography(
     };
 
     // Determine which corner `(ox_min, oy_min)` the base correspondences are anchored near
-    let mean_mu = base_corrs_mod.iter().map(|c| c.1.0).sum::<f64>() / (base_corrs_mod.len() as f64);
-    let mean_mv = base_corrs_mod.iter().map(|c| c.1.1).sum::<f64>() / (base_corrs_mod.len() as f64);
+    let mean_mu =
+        base_corrs_mod.iter().map(|c| c.1 .0).sum::<f64>() / (base_corrs_mod.len() as f64);
+    let mean_mv =
+        base_corrs_mod.iter().map(|c| c.1 .1).sum::<f64>() / (base_corrs_mod.len() as f64);
     let anchored_right = mean_mu > (qr_size as f64) * 0.5;
     let anchored_bottom = mean_mv > (qr_size as f64) * 0.5;
 
@@ -815,163 +841,161 @@ fn refine_extrapolated_homography(
         (9..=(qr_size - 8)).collect()
     };
 
-    let lock_horiz_step = |k: usize,
-                           cur_inv: &[f64; 9],
-                           corrs_rect: &mut Vec<((f64, f64), (f64, f64))>| {
-        let dark_to_light = k % 2 == 1;
-        let kf = k as f64;
-        let mut best_g = 0.0_f64;
-        let mut best_u = kf;
-        for step in -8isize..=8isize {
-            let u = kf + (step as f64) * 0.07;
-            if let (Some(l_m), Some(l_p)) = (
-                sample_at_mod(cur_inv, u - 0.25, 6.5),
-                sample_at_mod(cur_inv, u + 0.25, 6.5),
-            ) {
-                let g = if dark_to_light { l_p - l_m } else { l_m - l_p };
-                if g > best_g {
-                    best_g = g;
-                    best_u = u;
+    let lock_horiz_step =
+        |k: usize, cur_inv: &[f64; 9], corrs_rect: &mut Vec<((f64, f64), (f64, f64))>| {
+            let dark_to_light = k % 2 == 1;
+            let kf = k as f64;
+            let mut best_g = 0.0_f64;
+            let mut best_u = kf;
+            for step in -8isize..=8isize {
+                let u = kf + (step as f64) * 0.07;
+                if let (Some(l_m), Some(l_p)) = (
+                    sample_at_mod(cur_inv, u - 0.25, 6.5),
+                    sample_at_mod(cur_inv, u + 0.25, 6.5),
+                ) {
+                    let g = if dark_to_light { l_p - l_m } else { l_m - l_p };
+                    if g > best_g {
+                        best_g = g;
+                        best_u = u;
+                    }
                 }
             }
-        }
-        if best_g >= 20.0 {
-            if let Some(img_pt) = map_homography(
-                cur_inv,
-                content_offset + best_u * module_pitch,
-                content_offset + 6.5 * module_pitch,
-            ) {
-                corrs_rect.push((
-                    img_pt,
-                    (
-                        content_offset + kf * module_pitch,
-                        content_offset + 6.5 * module_pitch,
-                    ),
-                ));
+            if best_g >= 20.0 {
+                if let Some(img_pt) = map_homography(
+                    cur_inv,
+                    content_offset + best_u * module_pitch,
+                    content_offset + 6.5 * module_pitch,
+                ) {
+                    corrs_rect.push((
+                        img_pt,
+                        (
+                            content_offset + kf * module_pitch,
+                            content_offset + 6.5 * module_pitch,
+                        ),
+                    ));
+                }
             }
-        }
-        // Transverse timing-strip edge lock at dark modules (`k % 2 == 0`): constrains `v` under 3D tilt!
-        if k % 2 == 0 {
-            let uc = kf + 0.5;
-            if let Some(l_in) = sample_at_mod(cur_inv, uc, 6.5) {
-                for (edge_v, out_v, sign) in [(6.0_f64, 5.35_f64, -1.0_f64), (7.0, 7.65, 1.0)] {
-                    if let Some(l_out) = sample_at_mod(cur_inv, uc, out_v) {
-                        if l_out - l_in >= 38.0 {
-                            let mut bg = 0.0_f64;
-                            let mut bv = edge_v;
-                            for st in -7isize..=7isize {
-                                let vv = edge_v + (st as f64) * 0.07;
-                                if let (Some(a), Some(b)) = (
-                                    sample_at_mod(cur_inv, uc, vv - 0.22 * sign),
-                                    sample_at_mod(cur_inv, uc, vv + 0.22 * sign),
-                                ) {
-                                    let g = b - a;
-                                    if g > bg {
-                                        bg = g;
-                                        bv = vv;
+            // Transverse timing-strip edge lock at dark modules (`k % 2 == 0`): constrains `v` under 3D tilt!
+            if k % 2 == 0 {
+                let uc = kf + 0.5;
+                if let Some(l_in) = sample_at_mod(cur_inv, uc, 6.5) {
+                    for (edge_v, out_v, sign) in [(6.0_f64, 5.35_f64, -1.0_f64), (7.0, 7.65, 1.0)] {
+                        if let Some(l_out) = sample_at_mod(cur_inv, uc, out_v) {
+                            if l_out - l_in >= 38.0 {
+                                let mut bg = 0.0_f64;
+                                let mut bv = edge_v;
+                                for st in -7isize..=7isize {
+                                    let vv = edge_v + (st as f64) * 0.07;
+                                    if let (Some(a), Some(b)) = (
+                                        sample_at_mod(cur_inv, uc, vv - 0.22 * sign),
+                                        sample_at_mod(cur_inv, uc, vv + 0.22 * sign),
+                                    ) {
+                                        let g = b - a;
+                                        if g > bg {
+                                            bg = g;
+                                            bv = vv;
+                                        }
                                     }
                                 }
-                            }
-                            if bg >= 22.0 {
-                                if let Some(img_pt) = map_homography(
-                                    cur_inv,
-                                    content_offset + uc * module_pitch,
-                                    content_offset + bv * module_pitch,
-                                ) {
-                                    corrs_rect.push((
-                                        img_pt,
-                                        (
-                                            content_offset + uc * module_pitch,
-                                            content_offset + edge_v * module_pitch,
-                                        ),
-                                    ));
+                                if bg >= 22.0 {
+                                    if let Some(img_pt) = map_homography(
+                                        cur_inv,
+                                        content_offset + uc * module_pitch,
+                                        content_offset + bv * module_pitch,
+                                    ) {
+                                        corrs_rect.push((
+                                            img_pt,
+                                            (
+                                                content_offset + uc * module_pitch,
+                                                content_offset + edge_v * module_pitch,
+                                            ),
+                                        ));
+                                    }
                                 }
                             }
                         }
                     }
                 }
             }
-        }
-    };
+        };
 
-    let lock_vert_step = |k: usize,
-                          cur_inv: &[f64; 9],
-                          corrs_rect: &mut Vec<((f64, f64), (f64, f64))>| {
-        let dark_to_light = k % 2 == 1;
-        let kf = k as f64;
-        let mut best_gv = 0.0_f64;
-        let mut best_v = kf;
-        for step in -8isize..=8isize {
-            let v = kf + (step as f64) * 0.07;
-            if let (Some(l_m), Some(l_p)) = (
-                sample_at_mod(cur_inv, 6.5, v - 0.25),
-                sample_at_mod(cur_inv, 6.5, v + 0.25),
-            ) {
-                let g = if dark_to_light { l_p - l_m } else { l_m - l_p };
-                if g > best_gv {
-                    best_gv = g;
-                    best_v = v;
+    let lock_vert_step =
+        |k: usize, cur_inv: &[f64; 9], corrs_rect: &mut Vec<((f64, f64), (f64, f64))>| {
+            let dark_to_light = k % 2 == 1;
+            let kf = k as f64;
+            let mut best_gv = 0.0_f64;
+            let mut best_v = kf;
+            for step in -8isize..=8isize {
+                let v = kf + (step as f64) * 0.07;
+                if let (Some(l_m), Some(l_p)) = (
+                    sample_at_mod(cur_inv, 6.5, v - 0.25),
+                    sample_at_mod(cur_inv, 6.5, v + 0.25),
+                ) {
+                    let g = if dark_to_light { l_p - l_m } else { l_m - l_p };
+                    if g > best_gv {
+                        best_gv = g;
+                        best_v = v;
+                    }
                 }
             }
-        }
-        if best_gv >= 20.0 {
-            if let Some(img_pt) = map_homography(
-                cur_inv,
-                content_offset + 6.5 * module_pitch,
-                content_offset + best_v * module_pitch,
-            ) {
-                corrs_rect.push((
-                    img_pt,
-                    (
-                        content_offset + 6.5 * module_pitch,
-                        content_offset + kf * module_pitch,
-                    ),
-                ));
+            if best_gv >= 20.0 {
+                if let Some(img_pt) = map_homography(
+                    cur_inv,
+                    content_offset + 6.5 * module_pitch,
+                    content_offset + best_v * module_pitch,
+                ) {
+                    corrs_rect.push((
+                        img_pt,
+                        (
+                            content_offset + 6.5 * module_pitch,
+                            content_offset + kf * module_pitch,
+                        ),
+                    ));
+                }
             }
-        }
-        // Transverse timing-strip edge lock at dark modules (`k % 2 == 0`): constrains `u` under 3D tilt!
-        if k % 2 == 0 {
-            let vc = kf + 0.5;
-            if let Some(l_in) = sample_at_mod(cur_inv, 6.5, vc) {
-                for (edge_u, out_u, sign) in [(6.0_f64, 5.35_f64, -1.0_f64), (7.0, 7.65, 1.0)] {
-                    if let Some(l_out) = sample_at_mod(cur_inv, out_u, vc) {
-                        if l_out - l_in >= 38.0 {
-                            let mut bg = 0.0_f64;
-                            let mut bu = edge_u;
-                            for st in -7isize..=7isize {
-                                let uu = edge_u + (st as f64) * 0.07;
-                                if let (Some(a), Some(b)) = (
-                                    sample_at_mod(cur_inv, uu - 0.22 * sign, vc),
-                                    sample_at_mod(cur_inv, uu + 0.22 * sign, vc),
-                                ) {
-                                    let g = b - a;
-                                    if g > bg {
-                                        bg = g;
-                                        bu = uu;
+            // Transverse timing-strip edge lock at dark modules (`k % 2 == 0`): constrains `u` under 3D tilt!
+            if k % 2 == 0 {
+                let vc = kf + 0.5;
+                if let Some(l_in) = sample_at_mod(cur_inv, 6.5, vc) {
+                    for (edge_u, out_u, sign) in [(6.0_f64, 5.35_f64, -1.0_f64), (7.0, 7.65, 1.0)] {
+                        if let Some(l_out) = sample_at_mod(cur_inv, out_u, vc) {
+                            if l_out - l_in >= 38.0 {
+                                let mut bg = 0.0_f64;
+                                let mut bu = edge_u;
+                                for st in -7isize..=7isize {
+                                    let uu = edge_u + (st as f64) * 0.07;
+                                    if let (Some(a), Some(b)) = (
+                                        sample_at_mod(cur_inv, uu - 0.22 * sign, vc),
+                                        sample_at_mod(cur_inv, uu + 0.22 * sign, vc),
+                                    ) {
+                                        let g = b - a;
+                                        if g > bg {
+                                            bg = g;
+                                            bu = uu;
+                                        }
                                     }
                                 }
-                            }
-                            if bg >= 22.0 {
-                                if let Some(img_pt) = map_homography(
-                                    cur_inv,
-                                    content_offset + bu * module_pitch,
-                                    content_offset + vc * module_pitch,
-                                ) {
-                                    corrs_rect.push((
-                                        img_pt,
-                                        (
-                                            content_offset + edge_u * module_pitch,
-                                            content_offset + vc * module_pitch,
-                                        ),
-                                    ));
+                                if bg >= 22.0 {
+                                    if let Some(img_pt) = map_homography(
+                                        cur_inv,
+                                        content_offset + bu * module_pitch,
+                                        content_offset + vc * module_pitch,
+                                    ) {
+                                        corrs_rect.push((
+                                            img_pt,
+                                            (
+                                                content_offset + edge_u * module_pitch,
+                                                content_offset + vc * module_pitch,
+                                            ),
+                                        ));
+                                    }
                                 }
                             }
                         }
                     }
                 }
             }
-        }
-    };
+        };
 
     if anchored_right && !anchored_bottom {
         for (idx, &k) in h_indices.iter().enumerate() {
@@ -1346,7 +1370,10 @@ fn detect_isolated_alignment_rings(
         let max_ray = ((cbw.max(cbh) * 3.6).ceil() as isize).max(6);
         let mut sep_hits = [0u32; 4];
         let mut ring_hits = [0u32; 4];
-        for (di, &(dx, dy)) in [(1isize, 0isize), (-1, 0), (0, 1), (0, -1)].iter().enumerate() {
+        for (di, &(dx, dy)) in [(1isize, 0isize), (-1, 0), (0, 1), (0, -1)]
+            .iter()
+            .enumerate()
+        {
             let mut state = 0u8; // 0 = in core, 1 = in white sep
             for step in 1..=max_ray {
                 let nx = sx + dx * step;
@@ -1562,7 +1589,9 @@ impl PoseGraphState {
                 && (n.cx - cx).hypot(n.cy - cy) < n.size.max(size) * 0.32
                 && (n.size - size).abs() < n.size.max(size) * 0.48
         }) {
-            if (has_quad && !existing.has_quad) || (has_quad == existing.has_quad && score > existing.score) {
+            if (has_quad && !existing.has_quad)
+                || (has_quad == existing.has_quad && score > existing.score)
+            {
                 existing.cx = cx;
                 existing.cy = cy;
                 existing.size = size;
@@ -1639,8 +1668,7 @@ impl PoseGraphState {
                 let cy = rec[1] * scale + offset;
                 let size = rec[2] * scale;
                 if let Some(ex) = self.nodes.iter_mut().find(|n| {
-                    n.polarity == polarity
-                        && (n.cx - cx).hypot(n.cy - cy) < n.size.max(size) * 0.32
+                    n.polarity == polarity && (n.cx - cx).hypot(n.cy - cy) < n.size.max(size) * 0.32
                 }) {
                     ex.score = (ex.score + 0.08).min(1.0);
                 } else if self.nodes.len() < 640 {
@@ -1703,15 +1731,10 @@ impl PoseGraphState {
         )
     }
 
-    /// Atomic Tiered Pose Extraction (`v6` Bounded Execution Quantum):
-    /// - `tier == 0`: 4-octave Raw (`L3=1/8x, L2=1/4x, L1=1/2x, L0=1x`) -> `Pass 1 (k = 3 cliques)` only (`< 2 ms`).
-    /// - `tier == 1`: Multi-octave Intrinsic Retinex (`L2..L0`) + Cepstrum Wiener-Deblur -> `Pass 1 (k = 3 cliques)` only (`< 4.5 ms`).
-    /// - `tier == 2`: Polarity-inverted + Deep `Pass 2 (k = 1 single-finder)` + `Pass 3 (k = 0 zero-finder)` lattice recovery.
-    /// - `tier == 3`: Full all-in-one (`tier 0 + 1 + 2`) for monolithic searches & unit tests.
-    /// - `tier == 4`: Pre-conditioned single-plane (`deblur.gray`) full `k in {3, 1, 0}` extraction without redundant Retinex rebuild.
-    #[allow(clippy::too_many_arguments)]
     /// Coarse-first `< 1.6 ms` `L3(1/8x) + L2(1/4x) + L1(1/2x)` pose graph extraction.
+    ///
     /// Does NOT require `bin_1x` (`L0` `2.76MP` binarization/CCL/Jordan contour tree skipped completely!).
+    #[allow(clippy::too_many_arguments)]
     pub fn extract_pose_graph_coarse(
         &mut self,
         gray_1x: &[u8],
@@ -1909,8 +1932,7 @@ impl PoseGraphState {
                             2.0,
                             0.5,
                         ));
-                        half_for_deblur =
-                            Some((pyr.raw_half.clone(), pyr.half_w, pyr.half_h));
+                        half_for_deblur = Some((pyr.raw_half.clone(), pyr.half_w, pyr.half_h));
                     }
                     pyr_planes.push((pyr.ret_bin_1x.clone(), width, height, 1.0, 0.0));
                     if pyr.hdr_bin_1x.len() == pixels {
@@ -1939,11 +1961,16 @@ impl PoseGraphState {
 
             for (p_bin, pw, ph, sc, off) in pyr_planes {
                 let run_topo = pw * ph <= 360_000
-                    || (self.nodes.iter().filter(|n| n.has_quad).count() < 2 && !self.nodes.is_empty());
+                    || (self.nodes.iter().filter(|n| n.has_quad).count() < 2
+                        && !self.nodes.is_empty());
                 self.harvest_binary_plane(&p_bin, pw, ph, sc, off, 0, run_topo);
             }
 
-            let norm_quads = self.nodes.iter().filter(|n| n.polarity == 0 && n.has_quad).count();
+            let norm_quads = self
+                .nodes
+                .iter()
+                .filter(|n| n.polarity == 0 && n.has_quad)
+                .count();
             if norm_quads < 3 && pixels <= 640 * 480 && thr_1x.len() >= pixels {
                 self.shifted_bin.resize(pixels, 255);
                 for delta in [-12.0_f32, 12.0_f32] {
@@ -2101,208 +2128,200 @@ impl PoseGraphState {
                 let ib = ((key >> 8) & 0xFF) as usize;
                 let ic = (key & 0xFF) as usize;
                 let idx_set = [pol_indices[ia], pol_indices[ib], pol_indices[ic]];
-                        let na = self.nodes[idx_set[0]];
-                        let nb = self.nodes[idx_set[1]];
-                        let nc = self.nodes[idx_set[2]];
-                        let quad_cnt = usize::from(na.has_quad)
-                            + usize::from(nb.has_quad)
-                            + usize::from(nc.has_quad);
-                        if quad_cnt < 2 && (na.score < 0.84 || nb.score < 0.84 || nc.score < 0.84) {
-                            continue;
-                        }
-                        let min_s = na.size.min(nb.size).min(nc.size);
-                        let max_s = na.size.max(nb.size).max(nc.size);
-                        if max_s > min_s * 3.8 {
-                            continue;
-                        }
-                        // Identify elbow (`TL`) via `PGL(3)` projective quad-edge incidence under steep 3D tilt,
-                        // falling back to vertex opposite longest Euclidean side when quad edges are absent/ambiguous.
-                        let d01 = (na.cx - nb.cx).hypot(na.cy - nb.cy);
-                        let d12 = (nb.cx - nc.cx).hypot(nb.cy - nc.cy);
-                        let d02 = (na.cx - nc.cx).hypot(na.cy - nc.cy);
-                        let mut pgl_fit = 0.0_f64;
-                        let (tl_k, p_k, q_k) = if let (Some(s0), Some(s1), Some(s2)) = (
-                            projective_node_alignment(&na, &nb, &nc),
-                            projective_node_alignment(&nb, &nc, &na),
-                            projective_node_alignment(&nc, &na, &nb),
-                        ) {
-                            let mut arr = [(s0, 0usize, 1usize, 2usize), (s1, 1, 2, 0), (s2, 2, 0, 1)];
-                            arr.sort_by(|x, y| y.0.total_cmp(&x.0));
-                            pgl_fit = arr[0].0;
-                            if arr[0].0 - arr[1].0 > 0.30 {
-                                (arr[0].1, arr[0].2, arr[0].3)
-                            } else if d12 >= d01 && d12 >= d02 {
-                                (0, 1, 2)
-                            } else if d02 >= d01 && d02 >= d12 {
-                                (1, 0, 2)
-                            } else {
-                                (2, 0, 1)
-                            }
-                        } else if d12 >= d01 && d12 >= d02 {
-                            (0, 1, 2)
-                        } else if d02 >= d01 && d02 >= d12 {
-                            (1, 0, 2)
-                        } else {
-                            (2, 0, 1)
-                        };
-                        let tl_idx = idx_set[tl_k];
-                        let p_idx = idx_set[p_k];
-                        let q_idx = idx_set[q_k];
-                        let tl = self.nodes[tl_idx];
-                        let p = self.nodes[p_idx];
-                        let q = self.nodes[q_idx];
+                let na = self.nodes[idx_set[0]];
+                let nb = self.nodes[idx_set[1]];
+                let nc = self.nodes[idx_set[2]];
+                let quad_cnt =
+                    usize::from(na.has_quad) + usize::from(nb.has_quad) + usize::from(nc.has_quad);
+                if quad_cnt < 2 && (na.score < 0.84 || nb.score < 0.84 || nc.score < 0.84) {
+                    continue;
+                }
+                let min_s = na.size.min(nb.size).min(nc.size);
+                let max_s = na.size.max(nb.size).max(nc.size);
+                if max_s > min_s * 3.8 {
+                    continue;
+                }
+                // Identify elbow (`TL`) via `PGL(3)` projective quad-edge incidence under steep 3D tilt,
+                // falling back to vertex opposite longest Euclidean side when quad edges are absent/ambiguous.
+                let d01 = (na.cx - nb.cx).hypot(na.cy - nb.cy);
+                let d12 = (nb.cx - nc.cx).hypot(nb.cy - nc.cy);
+                let d02 = (na.cx - nc.cx).hypot(na.cy - nc.cy);
+                let mut pgl_fit = 0.0_f64;
+                let (tl_k, p_k, q_k) = if let (Some(s0), Some(s1), Some(s2)) = (
+                    projective_node_alignment(&na, &nb, &nc),
+                    projective_node_alignment(&nb, &nc, &na),
+                    projective_node_alignment(&nc, &na, &nb),
+                ) {
+                    let mut arr = [(s0, 0usize, 1usize, 2usize), (s1, 1, 2, 0), (s2, 2, 0, 1)];
+                    arr.sort_by(|x, y| y.0.total_cmp(&x.0));
+                    pgl_fit = arr[0].0;
+                    if arr[0].0 - arr[1].0 > 0.30 {
+                        (arr[0].1, arr[0].2, arr[0].3)
+                    } else if d12 >= d01 && d12 >= d02 {
+                        (0, 1, 2)
+                    } else if d02 >= d01 && d02 >= d12 {
+                        (1, 0, 2)
+                    } else {
+                        (2, 0, 1)
+                    }
+                } else if d12 >= d01 && d12 >= d02 {
+                    (0, 1, 2)
+                } else if d02 >= d01 && d02 >= d12 {
+                    (1, 0, 2)
+                } else {
+                    (2, 0, 1)
+                };
+                let tl_idx = idx_set[tl_k];
+                let p_idx = idx_set[p_k];
+                let q_idx = idx_set[q_k];
+                let tl = self.nodes[tl_idx];
+                let p = self.nodes[p_idx];
+                let q = self.nodes[q_idx];
 
-                        // Positive cross product `(TR - TL) x (BL - TL) > 0` in screen coords
-                        let cross = (p.cx - tl.cx) * (q.cy - tl.cy) - (p.cy - tl.cy) * (q.cx - tl.cx);
-                        let (tr_idx, bl_idx, area2) = if cross >= 0.0 {
-                            (p_idx, q_idx, cross)
-                        } else {
-                            (q_idx, p_idx, -cross)
-                        };
-                        let tr = self.nodes[tr_idx];
-                        let bl = self.nodes[bl_idx];
-                        let ux = tr.cx - tl.cx;
-                        let uy = tr.cy - tl.cy;
-                        let vx = bl.cx - tl.cx;
-                        let vy = bl.cy - tl.cy;
-                        let u_len = ux.hypot(uy);
-                        let v_len = vx.hypot(vy);
-                        let avg_s = (tl.size + tr.size + bl.size) / 3.0;
-                        if u_len < avg_s * 1.25 || v_len < avg_s * 1.25 {
-                            continue;
-                        }
-                        let aspect = u_len / v_len;
-                        let max_aspect = if pgl_fit >= 3.25 { 6.2 } else { 4.5 };
-                        if !(1.0 / max_aspect..=max_aspect).contains(&aspect) {
-                            continue;
-                        }
-                        let sin_ang = area2 / (u_len * v_len);
-                        let min_sin = if pgl_fit >= 3.25 { 0.20 } else { 0.32 };
-                        if sin_ang < min_sin {
-                            continue;
-                        }
-                        let cos_ang = ((ux * vx + uy * vy) / (u_len * v_len)).abs();
-                        if m >= 48 && cos_ang > 0.55 {
-                            continue;
-                        }
-                        let mod_px = (avg_s / 7.0).max(1.0);
-                        let est_mods = 0.5 * (u_len + v_len) / mod_px + 7.0;
-                        if !(17.5..=185.0).contains(&est_mods) {
-                            continue;
-                        }
+                // Positive cross product `(TR - TL) x (BL - TL) > 0` in screen coords
+                let cross = (p.cx - tl.cx) * (q.cy - tl.cy) - (p.cy - tl.cy) * (q.cx - tl.cx);
+                let (tr_idx, bl_idx, area2) = if cross >= 0.0 {
+                    (p_idx, q_idx, cross)
+                } else {
+                    (q_idx, p_idx, -cross)
+                };
+                let tr = self.nodes[tr_idx];
+                let bl = self.nodes[bl_idx];
+                let ux = tr.cx - tl.cx;
+                let uy = tr.cy - tl.cy;
+                let vx = bl.cx - tl.cx;
+                let vy = bl.cy - tl.cy;
+                let u_len = ux.hypot(uy);
+                let v_len = vx.hypot(vy);
+                let avg_s = (tl.size + tr.size + bl.size) / 3.0;
+                if u_len < avg_s * 1.25 || v_len < avg_s * 1.25 {
+                    continue;
+                }
+                let aspect = u_len / v_len;
+                let max_aspect = if pgl_fit >= 3.25 { 6.2 } else { 4.5 };
+                if !(1.0 / max_aspect..=max_aspect).contains(&aspect) {
+                    continue;
+                }
+                let sin_ang = area2 / (u_len * v_len);
+                let min_sin = if pgl_fit >= 3.25 { 0.20 } else { 0.32 };
+                if sin_ang < min_sin {
+                    continue;
+                }
+                let cos_ang = ((ux * vx + uy * vy) / (u_len * v_len)).abs();
+                if m >= 48 && cos_ang > 0.55 {
+                    continue;
+                }
+                let mod_px = (avg_s / 7.0).max(1.0);
+                let est_mods = 0.5 * (u_len + v_len) / mod_px + 7.0;
+                if !(17.5..=185.0).contains(&est_mods) {
+                    continue;
+                }
 
-                        // Multi-QR Cross-Symbol Guard + Timing Transition Bonus:
-                        // Walk along both timing legs (`3` modules inward from `TL->TR` and `TL->BL`);
-                        // reject triples that cross wide blank inter-symbol background gaps!
-                        // When `tier == -1` (`CoarseOctavesL3L2L1`, before `L0` binarization), sample `cached_half_bin` (`0.5x`)!
-                        let (plane_bin, pb_w, pb_h, pb_sc): (&[u8], usize, usize, f64) = if pol == 0 {
-                            if bin_1x.len() >= pixels {
-                                (bin_1x, width, height, 1.0)
-                            } else if !self.cached_half_bin.is_empty()
-                                && self.cached_half_bin.len()
-                                    >= self.cached_half_w * self.cached_half_h
-                            {
-                                (
-                                    self.cached_half_bin.as_slice(),
-                                    self.cached_half_w,
-                                    self.cached_half_h,
-                                    0.5,
-                                )
-                            } else {
-                                (&[], 0, 0, 1.0)
+                // Multi-QR Cross-Symbol Guard + Timing Transition Bonus:
+                // Walk along both timing legs (`3` modules inward from `TL->TR` and `TL->BL`);
+                // reject triples that cross wide blank inter-symbol background gaps!
+                // When `tier == -1` (`CoarseOctavesL3L2L1`, before `L0` binarization), sample `cached_half_bin` (`0.5x`)!
+                let (plane_bin, pb_w, pb_h, pb_sc): (&[u8], usize, usize, f64) = if pol == 0 {
+                    if bin_1x.len() >= pixels {
+                        (bin_1x, width, height, 1.0)
+                    } else if !self.cached_half_bin.is_empty()
+                        && self.cached_half_bin.len() >= self.cached_half_w * self.cached_half_h
+                    {
+                        (
+                            self.cached_half_bin.as_slice(),
+                            self.cached_half_w,
+                            self.cached_half_h,
+                            0.5,
+                        )
+                    } else {
+                        (&[], 0, 0, 1.0)
+                    }
+                } else if self.inv_bin.len() >= pixels {
+                    (self.inv_bin.as_slice(), width, height, 1.0)
+                } else {
+                    (&[], 0, 0, 1.0)
+                };
+                let mut timing_bonus = 0.0_f64;
+                let mut gap_violation = false;
+                if pb_w > 0 && plane_bin.len() >= pb_w * pb_h && mod_px * pb_sc >= 1.1 {
+                    for (dx, dy, len, ix, iy) in [
+                        (ux / u_len, uy / u_len, u_len, vx / v_len, vy / v_len),
+                        (vx / v_len, vy / v_len, v_len, ux / u_len, uy / u_len),
+                    ] {
+                        let t0 = 4.2 * mod_px;
+                        let t1 = len - 4.2 * mod_px;
+                        if t1 <= t0 + 2.0 * mod_px {
+                            continue;
+                        }
+                        let steps = ((t1 - t0).round() as usize).clamp(12, 48);
+                        let mut trans = 0usize;
+                        let mut max_run = 0usize;
+                        let mut cur_run = 0usize;
+                        let mut prev = 127u8;
+                        for s in 0..=steps {
+                            let t = t0 + (t1 - t0) * ((s as f64) / (steps as f64));
+                            let sx =
+                                ((tl.cx + dx * t + ix * 3.0 * mod_px) * pb_sc).round() as isize;
+                            let sy =
+                                ((tl.cy + dy * t + iy * 3.0 * mod_px) * pb_sc).round() as isize;
+                            if sx < 0 || sy < 0 || sx >= pb_w as isize || sy >= pb_h as isize {
+                                break;
                             }
-                        } else if self.inv_bin.len() >= pixels {
-                            (self.inv_bin.as_slice(), width, height, 1.0)
-                        } else {
-                            (&[], 0, 0, 1.0)
-                        };
-                        let mut timing_bonus = 0.0_f64;
-                        let mut gap_violation = false;
-                        if pb_w > 0 && plane_bin.len() >= pb_w * pb_h && mod_px * pb_sc >= 1.1 {
-                            for (dx, dy, len, ix, iy) in [
-                                (ux / u_len, uy / u_len, u_len, vx / v_len, vy / v_len),
-                                (vx / v_len, vy / v_len, v_len, ux / u_len, uy / u_len),
-                            ] {
-                                let t0 = 4.2 * mod_px;
-                                let t1 = len - 4.2 * mod_px;
-                                if t1 <= t0 + 2.0 * mod_px {
-                                    continue;
-                                }
-                                let steps = ((t1 - t0).round() as usize).clamp(12, 48);
-                                let mut trans = 0usize;
-                                let mut max_run = 0usize;
-                                let mut cur_run = 0usize;
-                                let mut prev = 127u8;
-                                for s in 0..=steps {
-                                    let t = t0 + (t1 - t0) * ((s as f64) / (steps as f64));
-                                    let sx =
-                                        ((tl.cx + dx * t + ix * 3.0 * mod_px) * pb_sc).round() as isize;
-                                    let sy =
-                                        ((tl.cy + dy * t + iy * 3.0 * mod_px) * pb_sc).round() as isize;
-                                    if sx < 0
-                                        || sy < 0
-                                        || sx >= pb_w as isize
-                                        || sy >= pb_h as isize
-                                    {
-                                        break;
-                                    }
-                                    let b = plane_bin[(sy as usize) * pb_w + (sx as usize)];
-                                    if prev != 127 {
-                                        if b != prev {
-                                            trans += 1;
-                                            cur_run = 1;
-                                        } else {
-                                            cur_run += 1;
-                                            max_run = max_run.max(cur_run);
-                                        }
-                                    } else {
-                                        cur_run = 1;
-                                    }
-                                    prev = b;
-                                }
-                                let step_px = (t1 - t0) / (steps as f64);
-                                let max_run_mods = (max_run as f64 * step_px) / mod_px;
-                                if !single_mode && max_run_mods > 7.5 {
-                                    gap_violation = true;
-                                }
-                                let exp_trans = ((t1 - t0) / mod_px).max(4.0);
-                                let ratio = (trans as f64) / exp_trans;
-                                timing_bonus += if (0.42..=1.65).contains(&ratio) {
-                                    0.30
+                            let b = plane_bin[(sy as usize) * pb_w + (sx as usize)];
+                            if prev != 127 {
+                                if b != prev {
+                                    trans += 1;
+                                    cur_run = 1;
                                 } else {
-                                    -0.18
-                                };
+                                    cur_run += 1;
+                                    max_run = max_run.max(cur_run);
+                                }
+                            } else {
+                                cur_run = 1;
                             }
+                            prev = b;
                         }
-                        if gap_violation {
-                            continue;
+                        let step_px = (t1 - t0) / (steps as f64);
+                        let max_run_mods = (max_run as f64 * step_px) / mod_px;
+                        if !single_mode && max_run_mods > 7.5 {
+                            gap_violation = true;
                         }
-
-                        let size_pen = (max_s / min_s - 1.0) * 0.35;
-                        let aspect_pen = (u_len.max(v_len) / u_len.min(v_len) - 1.0) * 0.25;
-                        let quad_bonus = 0.15
-                            * (usize::from(tl.has_quad)
-                                + usize::from(tr.has_quad)
-                                + usize::from(bl.has_quad)) as f64;
-                        let compact_pen = if !single_mode {
-                            0.015 * (est_mods - 21.0).max(0.0)
+                        let exp_trans = ((t1 - t0) / mod_px).max(4.0);
+                        let ratio = (trans as f64) / exp_trans;
+                        timing_bonus += if (0.42..=1.65).contains(&ratio) {
+                            0.30
                         } else {
-                            0.0
+                            -0.18
                         };
-                        let score = (tl.score + tr.score + bl.score)
-                            + quad_bonus
-                            + timing_bonus
-                            - cos_ang * 0.9
-                            - size_pen
-                            - aspect_pen
-                            - compact_pen;
-                        trios.push(TrioCand {
-                            tl: tl_idx,
-                            tr: tr_idx,
-                            bl: bl_idx,
-                            polarity: pol,
-                            score,
-                        });
+                    }
+                }
+                if gap_violation {
+                    continue;
+                }
+
+                let size_pen = (max_s / min_s - 1.0) * 0.35;
+                let aspect_pen = (u_len.max(v_len) / u_len.min(v_len) - 1.0) * 0.25;
+                let quad_bonus = 0.15
+                    * (usize::from(tl.has_quad)
+                        + usize::from(tr.has_quad)
+                        + usize::from(bl.has_quad)) as f64;
+                let compact_pen = if !single_mode {
+                    0.015 * (est_mods - 21.0).max(0.0)
+                } else {
+                    0.0
+                };
+                let score = (tl.score + tr.score + bl.score) + quad_bonus + timing_bonus
+                    - cos_ang * 0.9
+                    - size_pen
+                    - aspect_pen
+                    - compact_pen;
+                trios.push(TrioCand {
+                    tl: tl_idx,
+                    tr: tr_idx,
+                    bl: bl_idx,
+                    polarity: pol,
+                    score,
+                });
             }
         }
 
@@ -2347,7 +2366,9 @@ impl PoseGraphState {
                 let mut ring_verified = 0usize;
                 for f in [tl, tr, bl] {
                     let m = (f.size / 7.0).max(1.0);
-                    let Some(core) = sample_gray_bilinear(gray_1x, width, height, f.cx, f.cy, t.polarity) else {
+                    let Some(core) =
+                        sample_gray_bilinear(gray_1x, width, height, f.cx, f.cy, t.polarity)
+                    else {
                         continue;
                     };
                     let mut sep_sum = 0.0_f64;
@@ -2483,10 +2504,7 @@ impl PoseGraphState {
                     .map(|oi| self.nodes[oi]);
                 let ccw = sort_corners_ccw(f.cx, f.cy, f.corners);
                 let mod_est = (f.size / 7.0).max(1.5);
-                let eval_planes: [&[u8]; 2] = [
-                    gray_1x,
-                    ret_gray_opt.unwrap_or(gray_1x),
-                ];
+                let eval_planes: [&[u8]; 2] = [gray_1x, ret_gray_opt.unwrap_or(gray_1x)];
                 let num_planes = if ret_gray_opt.is_some() { 2 } else { 1 };
 
                 for rot in 0..4usize {
@@ -2547,7 +2565,8 @@ impl PoseGraphState {
 
                                 let mut pair_bonus = 0.0_f64;
                                 if let Some(of) = other_quad {
-                                    if let Some((orx, ory)) = map_homography(&init_t, of.cx, of.cy) {
+                                    if let Some((orx, ory)) = map_homography(&init_t, of.cx, of.cy)
+                                    {
                                         let omu = (orx - offset) / pitch;
                                         let omv = (ory - offset) / pitch;
                                         let nf = qr_size as f64;
@@ -2568,15 +2587,8 @@ impl PoseGraphState {
                                 }
 
                                 let pre_ok = score_pose_homography_bch(
-                                    plane_gray,
-                                    width,
-                                    height,
-                                    f.polarity,
-                                    &init_inv,
-                                    qr_size,
-                                    offset,
-                                    pitch,
-                                    role_bit,
+                                    plane_gray, width, height, f.polarity, &init_inv, qr_size,
+                                    offset, pitch, role_bit,
                                 );
                                 let refined_t = refine_extrapolated_homography(
                                     &shifted_mod,
@@ -2593,15 +2605,8 @@ impl PoseGraphState {
                                     continue;
                                 };
                                 let post_eval = score_pose_homography_bch(
-                                    plane_gray,
-                                    width,
-                                    height,
-                                    f.polarity,
-                                    &ref_inv,
-                                    qr_size,
-                                    offset,
-                                    pitch,
-                                    role_bit,
+                                    plane_gray, width, height, f.polarity, &ref_inv, qr_size,
+                                    offset, pitch, role_bit,
                                 );
 
                                 let chosen = match (pre_ok, post_eval) {
@@ -2612,7 +2617,9 @@ impl PoseGraphState {
                                             Some((s0 + pair_bonus, b0, init_t))
                                         }
                                     }
-                                    (None, Some((s1, b1))) => Some((s1 + pair_bonus, b1, refined_t)),
+                                    (None, Some((s1, b1))) => {
+                                        Some((s1 + pair_bonus, b1, refined_t))
+                                    }
                                     (Some((s0, b0)), None) => Some((s0 + pair_bonus, b0, init_t)),
                                     (None, None) => None,
                                 };
@@ -2696,337 +2703,328 @@ impl PoseGraphState {
                 }
 
                 for &(ax, ay, mod_est, sep_quad) in aln_rings.iter().take(12) {
-                // Build candidate 1-module basis pairs:
-                // (A) From Bragg reciprocal lattice `(e1, e2)` (plus orthogonalized `(e1, e1_perp)` if `e2` locked a diagonal harmonic!)
-                // (B) From the sealed `3x3` white-ring corners (`span = 3.0` modules!)
-                let mut bases: Vec<((f64, f64), (f64, f64))> = Vec::with_capacity(3);
-                let mut q_u = (
-                    ((sep_quad[1].0 - sep_quad[0].0) + (sep_quad[2].0 - sep_quad[3].0)) / 6.0,
-                    ((sep_quad[1].1 - sep_quad[0].1) + (sep_quad[2].1 - sep_quad[3].1)) / 6.0,
-                );
-                let mut q_v = (
-                    ((sep_quad[3].0 - sep_quad[0].0) + (sep_quad[2].0 - sep_quad[1].0)) / 6.0,
-                    ((sep_quad[3].1 - sep_quad[0].1) + (sep_quad[2].1 - sep_quad[1].1)) / 6.0,
-                );
-                if q_u.0 * q_v.1 - q_u.1 * q_v.0 < 0.0 {
-                    std::mem::swap(&mut q_u, &mut q_v);
-                }
-                if q_u.0.hypot(q_u.1) >= 1.5 && q_v.0.hypot(q_v.1) >= 1.5 {
-                    bases.push((q_u, q_v));
-                }
-                if cep.lattice_confidence >= 2.0 {
-                    let mut e1 = cep.lattice_e1;
-                    let mut e2 = cep.lattice_e2;
-                    let mut len1 = e1.0.hypot(e1.1);
-                    let mut len2 = e2.0.hypot(e2.1);
-                    if len1 > mod_est * 1.65 {
-                        e1 = (e1.0 * 0.5, e1.1 * 0.5);
-                        len1 *= 0.5;
+                    // Build candidate 1-module basis pairs:
+                    // (A) From Bragg reciprocal lattice `(e1, e2)` (plus orthogonalized `(e1, e1_perp)` if `e2` locked a diagonal harmonic!)
+                    // (B) From the sealed `3x3` white-ring corners (`span = 3.0` modules!)
+                    let mut bases: Vec<((f64, f64), (f64, f64))> = Vec::with_capacity(3);
+                    let mut q_u = (
+                        ((sep_quad[1].0 - sep_quad[0].0) + (sep_quad[2].0 - sep_quad[3].0)) / 6.0,
+                        ((sep_quad[1].1 - sep_quad[0].1) + (sep_quad[2].1 - sep_quad[3].1)) / 6.0,
+                    );
+                    let mut q_v = (
+                        ((sep_quad[3].0 - sep_quad[0].0) + (sep_quad[2].0 - sep_quad[1].0)) / 6.0,
+                        ((sep_quad[3].1 - sep_quad[0].1) + (sep_quad[2].1 - sep_quad[1].1)) / 6.0,
+                    );
+                    if q_u.0 * q_v.1 - q_u.1 * q_v.0 < 0.0 {
+                        std::mem::swap(&mut q_u, &mut q_v);
                     }
-                    if len2 > mod_est * 1.65 {
-                        e2 = (e2.0 * 0.5, e2.1 * 0.5);
-                        len2 *= 0.5;
+                    if q_u.0.hypot(q_u.1) >= 1.5 && q_v.0.hypot(q_v.1) >= 1.5 {
+                        bases.push((q_u, q_v));
                     }
-                    if e1.0.hypot(e1.1) >= 1.5 {
-                        let e1_perp = (-e1.1, e1.0);
-                        let dot_cos = if len1 > 1e-6 && len2 > 1e-6 {
-                            ((e1.0 * e2.0 + e1.1 * e2.1) / (len1 * len2)).abs()
-                        } else {
-                            1.0
-                        };
-                        if dot_cos > 0.28 || (len2 - len1).abs() > 0.28 * len1 {
-                            bases.insert(0, (e1, e1_perp));
+                    if cep.lattice_confidence >= 2.0 {
+                        let mut e1 = cep.lattice_e1;
+                        let mut e2 = cep.lattice_e2;
+                        let mut len1 = e1.0.hypot(e1.1);
+                        let mut len2 = e2.0.hypot(e2.1);
+                        if len1 > mod_est * 1.65 {
+                            e1 = (e1.0 * 0.5, e1.1 * 0.5);
+                            len1 *= 0.5;
                         }
-                    }
-                    if e1.0 * e2.1 - e1.1 * e2.0 < 0.0 {
-                        std::mem::swap(&mut e1, &mut e2);
-                    }
-                    if e1.0.hypot(e1.1) >= 1.5 && e2.0.hypot(e2.1) >= 1.5 {
-                        bases.insert(0, (e1, e2));
-                    }
-                }
-
-                for &(b1, b2) in &bases {
-                    for rot in 0..4usize {
-                        let (ux, uy, vx, vy) = match rot {
-                            0 => (b1.0, b1.1, b2.0, b2.1),
-                            1 => (-b2.0, -b2.1, b1.0, b1.1),
-                            2 => (-b1.0, -b1.1, -b2.0, -b2.1),
-                            _ => (b2.0, b2.1, -b1.0, -b1.1),
-                        };
-
-                        // Refine 8 sub-pixel concentric edges (`0.5` dark->light, `1.5` light->dark) around `(ax, ay)`
-                        // AND calibrate the exact local Jacobian scale `(s_u, s_v)` at `(ax, ay)` so global `128x128` FFT
-                        // Bragg vectors (measured at QR center) match local foreshortened pitch at bottom-right `(ac, ac)`!
-                        let mut local_aln: Vec<((f64, f64), (f64, f64))> =
-                            Vec::with_capacity(13);
-                        local_aln.push(((ax, ay), (0.0, 0.0)));
-                        let mut sum_su = 0.0_f64;
-                        let mut cnt_su = 0usize;
-                        let mut sum_sv = 0.0_f64;
-                        let mut cnt_sv = 0usize;
-                        for &(du, dv) in &[
-                            (1.0_f64, 0.0_f64),
-                            (0.0, 1.0),
-                            (-1.0, 0.0),
-                            (0.0, -1.0),
-                        ] {
-                            let mut prev_t = 0.0_f64;
-                            for &(tr, d2l) in &[(0.5_f64, true), (1.5_f64, false)] {
-                                let lo = (prev_t + 0.25).max(tr * 0.45);
-                                let hi = tr * 1.65;
-                                let mut bt = tr;
-                                let mut bg = 0.0_f64;
-                                let mut step = 0usize;
-                                while step <= 20 {
-                                    let t = lo + (hi - lo) * (step as f64 / 20.0);
-                                    let tm = t - 0.18;
-                                    let tp = t + 0.18;
-                                    if let (Some(l1), Some(l2)) = (
-                                        sample_gray_bilinear(
-                                            p_gray,
-                                            width,
-                                            height,
-                                            ax + tm * (du * ux + dv * vx),
-                                            ay + tm * (du * uy + dv * vy),
-                                            0,
-                                        ),
-                                        sample_gray_bilinear(
-                                            p_gray,
-                                            width,
-                                            height,
-                                            ax + tp * (du * ux + dv * vx),
-                                            ay + tp * (du * uy + dv * vy),
-                                            0,
-                                        ),
-                                    ) {
-                                        let g = if d2l { l2 - l1 } else { l1 - l2 };
-                                        if g > bg {
-                                            bg = g;
-                                            bt = t;
-                                        }
-                                    }
-                                    step += 1;
-                                }
-                                if bg >= 22.0 {
-                                    local_aln.push((
-                                        (
-                                            ax + bt * (du * ux + dv * vx),
-                                            ay + bt * (du * uy + dv * vy),
-                                        ),
-                                        (tr * du, tr * dv),
-                                    ));
-                                    if tr > 1.0 {
-                                        if du != 0.0 {
-                                            sum_su += bt / tr;
-                                            cnt_su += 1;
-                                        } else {
-                                            sum_sv += bt / tr;
-                                            cnt_sv += 1;
-                                        }
-                                    }
-                                    prev_t = bt;
-                                } else {
-                                    break;
-                                }
-                            }
+                        if len2 > mod_est * 1.65 {
+                            e2 = (e2.0 * 0.5, e2.1 * 0.5);
+                            len2 *= 0.5;
                         }
-                        let su_cal = if cnt_su > 0 {
-                            (sum_su / (cnt_su as f64)).clamp(0.75, 1.35)
-                        } else {
-                            1.0
-                        };
-                        let sv_cal = if cnt_sv > 0 {
-                            (sum_sv / (cnt_sv as f64)).clamp(0.75, 1.35)
-                        } else {
-                            1.0
-                        };
-                        let (ux, uy) = (ux * su_cal, uy * su_cal);
-                        let (vx, vy) = (vx * sv_cal, vy * sv_cal);
-                        // Also add cyclic-sorted `3x3` white-ring corners at `(+-1.5, +-1.5)` so DLT is non-collinear!
-                        let det_uv = (ux * vy - uy * vx).max(1e-6);
-                        let mut cyc: Vec<((f64, f64), f64)> = sep_quad
-                            .iter()
-                            .map(|&pt| {
-                                let dx = pt.0 - ax;
-                                let dy = pt.1 - ay;
-                                let lu = (vy * dx - vx * dy) / det_uv;
-                                let lv = (-uy * dx + ux * dy) / det_uv;
-                                (pt, lv.atan2(lu))
-                            })
-                            .collect();
-                        cyc.sort_by(|a, b| a.1.total_cmp(&b.1));
-                        for (idx_c, &(pt, _)) in cyc.iter().enumerate() {
-                            let (cu, cv) = match idx_c {
-                                0 => (-1.5, -1.5),
-                                1 => (1.5, -1.5),
-                                2 => (1.5, 1.5),
-                                _ => (-1.5, 1.5),
+                        if e1.0.hypot(e1.1) >= 1.5 {
+                            let e1_perp = (-e1.1, e1.0);
+                            let dot_cos = if len1 > 1e-6 && len2 > 1e-6 {
+                                ((e1.0 * e2.0 + e1.1 * e2.1) / (len1 * len2)).abs()
+                            } else {
+                                1.0
                             };
-                            local_aln.push((pt, (cu, cv)));
+                            if dot_cos > 0.28 || (len2 - len1).abs() > 0.28 * len1 {
+                                bases.insert(0, (e1, e1_perp));
+                            }
                         }
-                        if local_aln.len() < 7 {
-                            continue;
+                        if e1.0 * e2.1 - e1.1 * e2.0 < 0.0 {
+                            std::mem::swap(&mut e1, &mut e2);
                         }
+                        if e1.0.hypot(e1.1) >= 1.5 && e2.0.hypot(e2.1) >= 1.5 {
+                            bases.insert(0, (e1, e2));
+                        }
+                    }
 
-                        for ver in 2..=8usize {
-                            let qr_size = 17 + 4 * ver;
-                            let ac = (qr_size - 7) as f64 + 0.5;
-                            let pitch = resolve_rectified_pitch(qr_size, 2);
-                            let offset = 2.0 * pitch;
-                            let out_size = ((qr_size + 4) as f64) * pitch;
+                    for &(b1, b2) in &bases {
+                        for rot in 0..4usize {
+                            let (ux, uy, vx, vy) = match rot {
+                                0 => (b1.0, b1.1, b2.0, b2.1),
+                                1 => (-b2.0, -b2.1, b1.0, b1.1),
+                                2 => (-b1.0, -b1.1, -b2.0, -b2.1),
+                                _ => (b2.0, b2.1, -b1.0, -b1.1),
+                            };
 
-                            let mut shifted_mod: Vec<((f64, f64), (f64, f64))> = local_aln
-                                .iter()
-                                .map(|&(img_pt, (lu, lv))| (img_pt, (ac + lu, ac + lv)))
-                                .collect();
-                            // Exact 2-DoF projective tangent-space foreshortening lock `(g_u, g_v)` in `PGL(3, R)`:
-                            // Any homography passing through `(ax, ay)` with local tangent basis `(u, v)` at `(ac, ac)`
-                            // has `x(du, dv) = ax + (ux*du + vx*dv) / (1 + gu*du + gv*dv)`!
-                            // Sweep a `9 x 9` physical perspective dome (`|gu|, |gv| <= 0.008` / module) to align
-                            // the alternating timing cross (`row 6`, `col 6`) under 3D pitch/yaw before subpixel DLT!
-                            let mut best_gu = 0.0_f64;
-                            let mut best_gv = 0.0_f64;
-                            let mut best_dang = 0.0_f64;
-                            let mut best_timing_corr = f64::NEG_INFINITY;
-                            for &dang in &[0.0_f64, -0.042, 0.042, -0.084, 0.084] {
-                                let (sa, ca) = dang.sin_cos();
-                                let rux = ux * ca - uy * sa;
-                                let ruy = ux * sa + uy * ca;
-                                let rvx = vx * ca - vy * sa;
-                                let rvy = vx * sa + vy * ca;
-                                for gi in -9isize..=9isize {
-                                    let gu = (gi as f64) * 0.0014;
-                                    for gj in -9isize..=9isize {
-                                        let gv = (gj as f64) * 0.0014;
-                                        let proj_pt = |mu: f64, mv: f64| -> Option<(f64, f64)> {
-                                            let du = mu - ac;
-                                            let dv = mv - ac;
-                                            let denom = 1.0 + gu * du + gv * dv;
-                                            if denom <= 0.28 {
-                                                return None;
-                                            }
-                                            let inv_d = 1.0 / denom;
-                                            Some((
-                                                ax + (rux * du + rvx * dv) * inv_d,
-                                                ay + (ruy * du + rvy * dv) * inv_d,
-                                            ))
-                                        };
-                                        let mut corr = 0.0_f64;
-                                        let mut cnt = 0usize;
-                                        for k in 8..=(qr_size - 9) {
-                                            let sgn = if k % 2 == 0 { -1.0_f64 } else { 1.0_f64 };
-                                            let kf = (k as f64) + 0.5;
-                                            if let Some((px, py)) = proj_pt(kf, 6.5) {
-                                                if let Some(lum) =
-                                                    sample_gray_bilinear(p_gray, width, height, px, py, 0)
-                                                {
-                                                    corr += sgn * lum;
-                                                    cnt += 1;
-                                                }
-                                            }
-                                            if let Some((px, py)) = proj_pt(6.5, kf) {
-                                                if let Some(lum) =
-                                                    sample_gray_bilinear(p_gray, width, height, px, py, 0)
-                                                {
-                                                    corr += sgn * lum;
-                                                    cnt += 1;
-                                                }
+                            // Refine 8 sub-pixel concentric edges (`0.5` dark->light, `1.5` light->dark) around `(ax, ay)`
+                            // AND calibrate the exact local Jacobian scale `(s_u, s_v)` at `(ax, ay)` so global `128x128` FFT
+                            // Bragg vectors (measured at QR center) match local foreshortened pitch at bottom-right `(ac, ac)`!
+                            let mut local_aln: Vec<((f64, f64), (f64, f64))> =
+                                Vec::with_capacity(13);
+                            local_aln.push(((ax, ay), (0.0, 0.0)));
+                            let mut sum_su = 0.0_f64;
+                            let mut cnt_su = 0usize;
+                            let mut sum_sv = 0.0_f64;
+                            let mut cnt_sv = 0usize;
+                            for &(du, dv) in
+                                &[(1.0_f64, 0.0_f64), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0)]
+                            {
+                                let mut prev_t = 0.0_f64;
+                                for &(tr, d2l) in &[(0.5_f64, true), (1.5_f64, false)] {
+                                    let lo = (prev_t + 0.25).max(tr * 0.45);
+                                    let hi = tr * 1.65;
+                                    let mut bt = tr;
+                                    let mut bg = 0.0_f64;
+                                    let mut step = 0usize;
+                                    while step <= 20 {
+                                        let t = lo + (hi - lo) * (step as f64 / 20.0);
+                                        let tm = t - 0.18;
+                                        let tp = t + 0.18;
+                                        if let (Some(l1), Some(l2)) = (
+                                            sample_gray_bilinear(
+                                                p_gray,
+                                                width,
+                                                height,
+                                                ax + tm * (du * ux + dv * vx),
+                                                ay + tm * (du * uy + dv * vy),
+                                                0,
+                                            ),
+                                            sample_gray_bilinear(
+                                                p_gray,
+                                                width,
+                                                height,
+                                                ax + tp * (du * ux + dv * vx),
+                                                ay + tp * (du * uy + dv * vy),
+                                                0,
+                                            ),
+                                        ) {
+                                            let g = if d2l { l2 - l1 } else { l1 - l2 };
+                                            if g > bg {
+                                                bg = g;
+                                                bt = t;
                                             }
                                         }
-                                        if cnt >= 12 {
-                                            let mean_corr = corr / (cnt as f64);
-                                            if mean_corr > best_timing_corr {
-                                                best_timing_corr = mean_corr;
-                                                best_gu = gu;
-                                                best_gv = gv;
-                                                best_dang = dang;
+                                        step += 1;
+                                    }
+                                    if bg >= 22.0 {
+                                        local_aln.push((
+                                            (
+                                                ax + bt * (du * ux + dv * vx),
+                                                ay + bt * (du * uy + dv * vy),
+                                            ),
+                                            (tr * du, tr * dv),
+                                        ));
+                                        if tr > 1.0 {
+                                            if du != 0.0 {
+                                                sum_su += bt / tr;
+                                                cnt_su += 1;
+                                            } else {
+                                                sum_sv += bt / tr;
+                                                cnt_sv += 1;
                                             }
                                         }
+                                        prev_t = bt;
+                                    } else {
+                                        break;
                                     }
                                 }
                             }
-                            if best_timing_corr < 11.0 {
-                                continue;
-                            }
-                            let (bsa, bca) = best_dang.sin_cos();
-                            let bux = ux * bca - uy * bsa;
-                            let buy = ux * bsa + uy * bca;
-                            let bvx = vx * bca - vy * bsa;
-                            let bvy = vx * bsa + vy * bca;
-                            let proj_seed = |mu: f64, mv: f64| -> (f64, f64) {
-                                let du = mu - ac;
-                                let dv = mv - ac;
-                                let inv_d = 1.0 / (1.0 + best_gu * du + best_gv * dv).max(0.28);
-                                (
-                                    ax + (bux * du + bvx * dv) * inv_d,
-                                    ay + (buy * du + bvy * dv) * inv_d,
-                                )
+                            let su_cal = if cnt_su > 0 {
+                                (sum_su / (cnt_su as f64)).clamp(0.75, 1.35)
+                            } else {
+                                1.0
                             };
-                            let seed_pts = [
-                                (proj_seed(6.5, ac), (6.5, ac)),
-                                (proj_seed(ac, 6.5), (ac, 6.5)),
-                                (proj_seed(6.5, 6.5), (6.5, 6.5)),
-                                (proj_seed(0.5, ac), (0.5, ac)),
-                                (proj_seed(ac, 0.5), (ac, 0.5)),
-                            ];
-                            let mut init_corrs: Vec<((f64, f64), (f64, f64))> = shifted_mod
+                            let sv_cal = if cnt_sv > 0 {
+                                (sum_sv / (cnt_sv as f64)).clamp(0.75, 1.35)
+                            } else {
+                                1.0
+                            };
+                            let (ux, uy) = (ux * su_cal, uy * su_cal);
+                            let (vx, vy) = (vx * sv_cal, vy * sv_cal);
+                            // Also add cyclic-sorted `3x3` white-ring corners at `(+-1.5, +-1.5)` so DLT is non-collinear!
+                            let det_uv = (ux * vy - uy * vx).max(1e-6);
+                            let mut cyc: Vec<((f64, f64), f64)> = sep_quad
                                 .iter()
-                                .chain(seed_pts.iter())
-                                .map(|&(img_pt, (mu, mv))| {
-                                    (img_pt, (offset + mu * pitch, offset + mv * pitch))
+                                .map(|&pt| {
+                                    let dx = pt.0 - ax;
+                                    let dy = pt.1 - ay;
+                                    let lu = (vy * dx - vx * dy) / det_uv;
+                                    let lv = (-uy * dx + ux * dy) / det_uv;
+                                    (pt, lv.atan2(lu))
                                 })
                                 .collect();
-                            let Some(init_t) = compute_dlt_homography(&init_corrs) else {
+                            cyc.sort_by(|a, b| a.1.total_cmp(&b.1));
+                            for (idx_c, &(pt, _)) in cyc.iter().enumerate() {
+                                let (cu, cv) = match idx_c {
+                                    0 => (-1.5, -1.5),
+                                    1 => (1.5, -1.5),
+                                    2 => (1.5, 1.5),
+                                    _ => (-1.5, 1.5),
+                                };
+                                local_aln.push((pt, (cu, cv)));
+                            }
+                            if local_aln.len() < 7 {
                                 continue;
-                            };
-                            init_corrs.clear();
-                            // Keep 3 timing-frame anchors in `shifted_mod` so `refine_extrapolated_homography`
-                            // stays non-degenerate across 24+ modules (`V5` 3D tilt)!
-                            shifted_mod.push((proj_seed(6.5, ac), (6.5, ac)));
-                            shifted_mod.push((proj_seed(ac, 6.5), (ac, 6.5)));
-                            shifted_mod.push((proj_seed(6.5, 6.5), (6.5, 6.5)));
-                            let refined_t = refine_extrapolated_homography(
-                                &shifted_mod,
-                                &init_t,
-                                p_gray,
-                                width,
-                                height,
-                                0,
-                                qr_size,
-                                offset,
-                                pitch,
-                            );
-                            shifted_mod.clear();
-                            let Some(ref_inv) = invert_3x3(&refined_t) else {
-                                continue;
-                            };
-                            if let Some((sc, bch_cost)) = score_pose_homography_bch(
-                                p_gray,
-                                width,
-                                height,
-                                0,
-                                &ref_inv,
-                                qr_size,
-                                offset,
-                                pitch,
-                                0,
-                            ) {
-                                zero_cands.push((
-                                    sc,
-                                    bch_cost,
-                                    ver,
-                                    refined_t,
-                                    out_size,
-                                    pitch,
+                            }
+
+                            for ver in 2..=8usize {
+                                let qr_size = 17 + 4 * ver;
+                                let ac = (qr_size - 7) as f64 + 0.5;
+                                let pitch = resolve_rectified_pitch(qr_size, 2);
+                                let offset = 2.0 * pitch;
+                                let out_size = ((qr_size + 4) as f64) * pitch;
+
+                                let mut shifted_mod: Vec<((f64, f64), (f64, f64))> = local_aln
+                                    .iter()
+                                    .map(|&(img_pt, (lu, lv))| (img_pt, (ac + lu, ac + lv)))
+                                    .collect();
+                                // Exact 2-DoF projective tangent-space foreshortening lock `(g_u, g_v)` in `PGL(3, R)`:
+                                // Any homography passing through `(ax, ay)` with local tangent basis `(u, v)` at `(ac, ac)`
+                                // has `x(du, dv) = ax + (ux*du + vx*dv) / (1 + gu*du + gv*dv)`!
+                                // Sweep a `9 x 9` physical perspective dome (`|gu|, |gv| <= 0.008` / module) to align
+                                // the alternating timing cross (`row 6`, `col 6`) under 3D pitch/yaw before subpixel DLT!
+                                let mut best_gu = 0.0_f64;
+                                let mut best_gv = 0.0_f64;
+                                let mut best_dang = 0.0_f64;
+                                let mut best_timing_corr = f64::NEG_INFINITY;
+                                for &dang in &[0.0_f64, -0.042, 0.042, -0.084, 0.084] {
+                                    let (sa, ca) = dang.sin_cos();
+                                    let rux = ux * ca - uy * sa;
+                                    let ruy = ux * sa + uy * ca;
+                                    let rvx = vx * ca - vy * sa;
+                                    let rvy = vx * sa + vy * ca;
+                                    for gi in -9isize..=9isize {
+                                        let gu = (gi as f64) * 0.0014;
+                                        for gj in -9isize..=9isize {
+                                            let gv = (gj as f64) * 0.0014;
+                                            let proj_pt =
+                                                |mu: f64, mv: f64| -> Option<(f64, f64)> {
+                                                    let du = mu - ac;
+                                                    let dv = mv - ac;
+                                                    let denom = 1.0 + gu * du + gv * dv;
+                                                    if denom <= 0.28 {
+                                                        return None;
+                                                    }
+                                                    let inv_d = 1.0 / denom;
+                                                    Some((
+                                                        ax + (rux * du + rvx * dv) * inv_d,
+                                                        ay + (ruy * du + rvy * dv) * inv_d,
+                                                    ))
+                                                };
+                                            let mut corr = 0.0_f64;
+                                            let mut cnt = 0usize;
+                                            for k in 8..=(qr_size - 9) {
+                                                let sgn =
+                                                    if k % 2 == 0 { -1.0_f64 } else { 1.0_f64 };
+                                                let kf = (k as f64) + 0.5;
+                                                if let Some((px, py)) = proj_pt(kf, 6.5) {
+                                                    if let Some(lum) = sample_gray_bilinear(
+                                                        p_gray, width, height, px, py, 0,
+                                                    ) {
+                                                        corr += sgn * lum;
+                                                        cnt += 1;
+                                                    }
+                                                }
+                                                if let Some((px, py)) = proj_pt(6.5, kf) {
+                                                    if let Some(lum) = sample_gray_bilinear(
+                                                        p_gray, width, height, px, py, 0,
+                                                    ) {
+                                                        corr += sgn * lum;
+                                                        cnt += 1;
+                                                    }
+                                                }
+                                            }
+                                            if cnt >= 12 {
+                                                let mean_corr = corr / (cnt as f64);
+                                                if mean_corr > best_timing_corr {
+                                                    best_timing_corr = mean_corr;
+                                                    best_gu = gu;
+                                                    best_gv = gv;
+                                                    best_dang = dang;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if best_timing_corr < 11.0 {
+                                    continue;
+                                }
+                                let (bsa, bca) = best_dang.sin_cos();
+                                let bux = ux * bca - uy * bsa;
+                                let buy = ux * bsa + uy * bca;
+                                let bvx = vx * bca - vy * bsa;
+                                let bvy = vx * bsa + vy * bca;
+                                let proj_seed = |mu: f64, mv: f64| -> (f64, f64) {
+                                    let du = mu - ac;
+                                    let dv = mv - ac;
+                                    let inv_d = 1.0 / (1.0 + best_gu * du + best_gv * dv).max(0.28);
+                                    (
+                                        ax + (bux * du + bvx * dv) * inv_d,
+                                        ay + (buy * du + bvy * dv) * inv_d,
+                                    )
+                                };
+                                let seed_pts = [
+                                    (proj_seed(6.5, ac), (6.5, ac)),
+                                    (proj_seed(ac, 6.5), (ac, 6.5)),
+                                    (proj_seed(6.5, 6.5), (6.5, 6.5)),
+                                    (proj_seed(0.5, ac), (0.5, ac)),
+                                    (proj_seed(ac, 0.5), (ac, 0.5)),
+                                ];
+                                let mut init_corrs: Vec<((f64, f64), (f64, f64))> = shifted_mod
+                                    .iter()
+                                    .chain(seed_pts.iter())
+                                    .map(|&(img_pt, (mu, mv))| {
+                                        (img_pt, (offset + mu * pitch, offset + mv * pitch))
+                                    })
+                                    .collect();
+                                let Some(init_t) = compute_dlt_homography(&init_corrs) else {
+                                    continue;
+                                };
+                                init_corrs.clear();
+                                // Keep 3 timing-frame anchors in `shifted_mod` so `refine_extrapolated_homography`
+                                // stays non-degenerate across 24+ modules (`V5` 3D tilt)!
+                                shifted_mod.push((proj_seed(6.5, ac), (6.5, ac)));
+                                shifted_mod.push((proj_seed(ac, 6.5), (ac, 6.5)));
+                                shifted_mod.push((proj_seed(6.5, 6.5), (6.5, 6.5)));
+                                let refined_t = refine_extrapolated_homography(
+                                    &shifted_mod,
+                                    &init_t,
+                                    p_gray,
+                                    width,
+                                    height,
+                                    0,
+                                    qr_size,
                                     offset,
-                                    (ax, ay, mod_est * 5.0),
-                                ));
+                                    pitch,
+                                );
+                                shifted_mod.clear();
+                                let Some(ref_inv) = invert_3x3(&refined_t) else {
+                                    continue;
+                                };
+                                if let Some((sc, bch_cost)) = score_pose_homography_bch(
+                                    p_gray, width, height, 0, &ref_inv, qr_size, offset, pitch, 0,
+                                ) {
+                                    zero_cands.push((
+                                        sc,
+                                        bch_cost,
+                                        ver,
+                                        refined_t,
+                                        out_size,
+                                        pitch,
+                                        offset,
+                                        (ax, ay, mod_est * 5.0),
+                                    ));
+                                }
                             }
                         }
                     }
                 }
-            }
             }
 
             zero_cands.sort_by(|a, b| b.0.total_cmp(&a.0));
@@ -3080,8 +3078,8 @@ mod tests {
         let masked_m0 = FORMAT_UNMASKED_WORDS[0b00_000] ^ FORMAT_XOR_MASK;
         let raw_unmasked = masked_m0 ^ FORMAT_XOR_MASK;
         // Flip 2 bits + erase 2 bits (`2*2 + 2 = 6 <= 6`)
-        let corrupted = raw_unmasked ^ 0b0000_0100_0001_000;
-        let known = 0x7fff ^ 0b0100_0000_0000_001;
+        let corrupted = raw_unmasked ^ 0b000_0010_0000_1000;
+        let known = 0x7fff ^ 0b010_0000_0000_0001;
         let dec = decode_bch15_5_with_erasures(corrupted, known);
         assert_eq!(dec, Some((0, 6)));
     }
@@ -3142,14 +3140,38 @@ mod tests {
         // Write valid masked BCH(15,5) format word (`format_id = 5`) into BOTH Copy 1 and Copy 2!
         let masked_fmt = FORMAT_UNMASKED_WORDS[5] ^ FORMAT_XOR_MASK;
         let loc1: [(usize, usize); 15] = [
-            (0, 8), (1, 8), (2, 8), (3, 8), (4, 8), (5, 8), (7, 8), (8, 8),
-            (8, 7), (8, 5), (8, 4), (8, 3), (8, 2), (8, 1), (8, 0),
+            (0, 8),
+            (1, 8),
+            (2, 8),
+            (3, 8),
+            (4, 8),
+            (5, 8),
+            (7, 8),
+            (8, 8),
+            (8, 7),
+            (8, 5),
+            (8, 4),
+            (8, 3),
+            (8, 2),
+            (8, 1),
+            (8, 0),
         ];
         let loc2: [(usize, usize); 15] = [
-            (8, qr_size - 1), (8, qr_size - 2), (8, qr_size - 3), (8, qr_size - 4),
-            (8, qr_size - 5), (8, qr_size - 6), (8, qr_size - 7), (qr_size - 8, 8),
-            (qr_size - 7, 8), (qr_size - 6, 8), (qr_size - 5, 8), (qr_size - 4, 8),
-            (qr_size - 3, 8), (qr_size - 2, 8), (qr_size - 1, 8),
+            (8, qr_size - 1),
+            (8, qr_size - 2),
+            (8, qr_size - 3),
+            (8, qr_size - 4),
+            (8, qr_size - 5),
+            (8, qr_size - 6),
+            (8, qr_size - 7),
+            (qr_size - 8, 8),
+            (qr_size - 7, 8),
+            (qr_size - 6, 8),
+            (qr_size - 5, 8),
+            (qr_size - 4, 8),
+            (qr_size - 3, 8),
+            (qr_size - 2, 8),
+            (qr_size - 1, 8),
         ];
         for (i, &(c, r)) in loc1.iter().enumerate() {
             grid[r * qr_size + c] = ((masked_fmt >> (14 - i)) & 1) == 1;
@@ -3190,11 +3212,20 @@ mod tests {
         }
 
         let rings = detect_isolated_alignment_rings(&bin, dim, dim);
-        assert!(!rings.is_empty(), "Sealed 3x3 white alignment ring should be detected");
+        assert!(
+            !rings.is_empty(),
+            "Sealed 3x3 white alignment ring should be detected"
+        );
 
         let mut state = PoseGraphState::default();
         let emitted = state.extract_pose_graph(&gray, &bin, &thr, dim, dim, 1, 1, true);
-        assert!(emitted >= 1, "k=0 Pass 3 should recover V3 pose with all 3 finders obliterated!");
-        assert_eq!(state.hypotheses[3] as usize, 3, "Recovered version should be V3 (29x29)");
+        assert!(
+            emitted >= 1,
+            "k=0 Pass 3 should recover V3 pose with all 3 finders obliterated!"
+        );
+        assert_eq!(
+            state.hypotheses[3] as usize, 3,
+            "Recovered version should be V3 (29x29)"
+        );
     }
 }

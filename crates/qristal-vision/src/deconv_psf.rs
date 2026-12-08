@@ -491,10 +491,7 @@ pub fn deconvolve_quadrant_shallow_dof(
     if quad_alpha[3] == 0.0 && (quad_alpha[1] > 0.0 || quad_alpha[2] > 0.0) {
         quad_alpha[3] = 0.5 * (quad_alpha[1] + quad_alpha[2]);
     }
-    let min_a = quad_alpha
-        .iter()
-        .copied()
-        .fold(1.0_f32, f32::min);
+    let min_a = quad_alpha.iter().copied().fold(1.0_f32, f32::min);
     if max_a < 0.06 || (max_a - min_a) < 0.04 {
         return false;
     }
@@ -511,10 +508,8 @@ pub fn deconvolve_quadrant_shallow_dof(
                     + v * ((1.0 - u) * quad_alpha[2] + u * quad_alpha[3]);
                 let inv_c = 1.0 / (1.0 - 4.0 * a).max(0.24);
                 let idx = r * qr_size + c;
-                let neigh = x_est[idx - qr_size]
-                    + x_est[idx + qr_size]
-                    + x_est[idx - 1]
-                    + x_est[idx + 1];
+                let neigh =
+                    x_est[idx - qr_size] + x_est[idx + qr_size] + x_est[idx - 1] + x_est[idx + 1];
                 let target = (norm_obs[idx] - a * neigh) * inv_c;
                 next[idx] = (0.35 * x_est[idx] + 0.65 * target).clamp(-2.2, 2.2);
             }
@@ -545,12 +540,8 @@ mod tests {
         }
 
         // Convolve with a severe 4-tap oblique motion blur (`~3.6` modules — causes massive bit flips!)
-        let taps: &[(isize, isize, f32)] = &[
-            (-1, -1, 0.22),
-            (0, 0, 0.28),
-            (1, 0, 0.28),
-            (2, 1, 0.22),
-        ];
+        let taps: &[(isize, isize, f32)] =
+            &[(-1, -1, 0.22), (0, 0, 0.28), (1, 0, 0.28), (2, 1, 0.22)];
         let mut blurred = vec![0.0_f32; qr_size * qr_size];
         let mut raw_bit_errs = 0usize;
         for r in 0..qr_size {
@@ -559,7 +550,8 @@ mod tests {
                 for &(dr, dc, w) in taps {
                     let nr = r as isize + dr;
                     let nc = c as isize + dc;
-                    let v = if nr < 0 || nc < 0 || nr >= qr_size as isize || nc >= qr_size as isize {
+                    let v = if nr < 0 || nc < 0 || nr >= qr_size as isize || nc >= qr_size as isize
+                    {
                         1.0
                     } else {
                         truth[(nr as usize) * qr_size + (nc as usize)]
@@ -574,10 +566,17 @@ mod tests {
                 }
             }
         }
-        assert!(raw_bit_errs >= 80, "expected heavy motion-blur bit flips, got {raw_bit_errs}");
+        assert!(
+            raw_bit_errs >= 80,
+            "expected heavy motion-blur bit flips, got {raw_bit_errs}"
+        );
 
         let mut deconv = vec![0.0_f32; qr_size * qr_size];
-        assert!(deconvolve_nonblind_template_admm(&blurred, qr_size, &mut deconv));
+        assert!(deconvolve_nonblind_template_admm(
+            &blurred,
+            qr_size,
+            &mut deconv
+        ));
 
         let mut after_errs = 0usize;
         for r in 0..qr_size {

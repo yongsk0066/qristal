@@ -257,10 +257,8 @@ pub fn extract_soft_version_info(grid: &SoftGrid) -> Option<(Version, u8, f32)> 
         }
         let min_e = e1.min(e2);
         let sc = (sc1 + sc2).max(sc1 * 1.5).max(sc2 * 1.5);
-        if min_e <= 3 && sc > 12.0 {
-            if best.is_none_or(|(_, _, b_sc)| sc > b_sc) {
-                best = Some((ver, min_e, sc));
-            }
+        if min_e <= 3 && sc > 12.0 && best.is_none_or(|(_, _, b_sc)| sc > b_sc) {
+            best = Some((ver, min_e, sc));
         }
     }
     best

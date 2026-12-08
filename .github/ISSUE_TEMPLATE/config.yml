@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Security Vulnerability Report
+    url: https://github.com/yongsk0066/qristal/security/advisories/new
+    about: Privately report memory-safety, FFI, or DoS vulnerabilities

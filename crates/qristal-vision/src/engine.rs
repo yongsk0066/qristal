@@ -331,7 +331,8 @@ impl VisionEngine {
         if width.min(height) <= 192 && budget.can_afford_us(150) {
             if let Some((dec, hom, soft)) = try_exact_integer_pixel_qr(&self.gray, width, height) {
                 budget.record_evaluation();
-                let hit = build_planar_hit_details(dec, &hom, soft, sensor_scale, "integer-pixel-1x");
+                let hit =
+                    build_planar_hit_details(dec, &hom, soft, sensor_scale, "integer-pixel-1x");
                 if push_distinct_hit(
                     hit,
                     max_syms,
@@ -375,8 +376,11 @@ impl VisionEngine {
         // `>= 640px` frames (both Single-QR and Multi-QR!), decoding `rotations`, `close`, `monitor`, `shadows`,
         // and large multi-QR symbols in `< 6ms` inside `42ms` realtime before `L0` binarization even runs!
         if width.max(height) >= 640 {
-            self.scheduler
-                .push_channel_for_pixels(SensorChannel::CoarseOctavesL3L2L1, 0.96, pixels);
+            self.scheduler.push_channel_for_pixels(
+                SensorChannel::CoarseOctavesL3L2L1,
+                0.96,
+                pixels,
+            );
             self.scheduler
                 .push_channel_for_pixels(SensorChannel::FineL0Raw, 0.64, pixels);
         } else {
@@ -402,8 +406,11 @@ impl VisionEngine {
             },
             pixels,
         );
-        self.scheduler
-            .push_channel_for_pixels(SensorChannel::OccludedPoseGraphK2K1K0, 0.43, pixels);
+        self.scheduler.push_channel_for_pixels(
+            SensorChannel::OccludedPoseGraphK2K1K0,
+            0.43,
+            pixels,
+        );
 
         if width.max(height) >= 640 || sensor_scale.has_higher_res_sensor() {
             let sal_prior = if sensor_scale.has_higher_res_sensor() && max_syms > 1 {
@@ -422,8 +429,11 @@ impl VisionEngine {
         self.scheduler
             .push_channel_for_pixels(SensorChannel::MorphDotMatrix, 0.30, pixels);
         if width.max(height) <= 420 {
-            self.scheduler
-                .push_channel_for_pixels(SensorChannel::SubNyquist2xUpsample, 0.38, pixels);
+            self.scheduler.push_channel_for_pixels(
+                SensorChannel::SubNyquist2xUpsample,
+                0.38,
+                pixels,
+            );
         }
 
         let mut raw_l0_finders: Vec<FinderObs> = Vec::new();
@@ -472,21 +482,20 @@ impl VisionEngine {
                     continue;
                 } else if let Some(single_task) = batch.into_iter().next() {
                     let t_w0 = clock.now_us();
-                    let outcome = if let Some(plane_slice) =
-                        self.plane_slice(single_task.plane, pixels)
-                    {
-                        evaluate_hypothesis_rung(
-                            single_task,
-                            plane_slice,
-                            view,
-                            sensor_scale,
-                            width,
-                            height,
-                            &budget,
-                        )
-                    } else {
-                        RungStepOutcome::Pruned
-                    };
+                    let outcome =
+                        if let Some(plane_slice) = self.plane_slice(single_task.plane, pixels) {
+                            evaluate_hypothesis_rung(
+                                single_task,
+                                plane_slice,
+                                view,
+                                sensor_scale,
+                                width,
+                                height,
+                                &budget,
+                            )
+                        } else {
+                            RungStepOutcome::Pruned
+                        };
                     timings.warp_us += clock.now_us().saturating_sub(t_w0);
                     if self.ingest_rung_outcome(
                         outcome,
@@ -662,8 +671,13 @@ impl VisionEngine {
 
         self.inv_bin.resize(pixels, 255);
         self.inv_thr.resize(pixels, 128.0);
-        self.grid
-            .apply(&self.inv_gray, width, tile, &mut self.inv_bin, &mut self.inv_thr);
+        self.grid.apply(
+            &self.inv_gray,
+            width,
+            tile,
+            &mut self.inv_bin,
+            &mut self.inv_thr,
+        );
     }
 
     fn ensure_retinex_and_hdr(&mut self, width: usize, height: usize, gen: u64) {
@@ -726,7 +740,11 @@ impl VisionEngine {
     ) -> Option<HitDetails> {
         let pixels = width * height;
         let single_mode = max_syms == 1;
-        let max_cliques = if single_mode { 5 } else { (max_syms + 8).max(8) };
+        let max_cliques = if single_mode {
+            5
+        } else {
+            (max_syms + 8).max(8)
+        };
 
         match ch {
             SensorChannel::CoarseOctavesL3L2L1 => {
@@ -757,13 +775,8 @@ impl VisionEngine {
                     );
                 }
                 if single_mode && coarse_finders.len() >= 2 {
-                    let two_coarse = propose_two_finder_poses(
-                        coarse_finders,
-                        &self.gray,
-                        width,
-                        height,
-                        3,
-                    );
+                    let two_coarse =
+                        propose_two_finder_poses(coarse_finders, &self.gray, width, height, 3);
                     for (idx, tp) in two_coarse.into_iter().enumerate() {
                         let ht = HypothesisTask::new(
                             HypothesisKind::TwoFinder(tp),
@@ -898,17 +911,15 @@ impl VisionEngine {
                     Vec::new()
                 });
                 for hf in inv_half_cands {
-                    if !inv_cands.iter().any(|e| {
-                        (e.cx - hf.cx).hypot(e.cy - hf.cy) < e.size.max(hf.size) * 0.35
-                    }) {
+                    if !inv_cands
+                        .iter()
+                        .any(|e| (e.cx - hf.cx).hypot(e.cy - hf.cy) < e.size.max(hf.size) * 0.35)
+                    {
                         inv_cands.push(hf);
                     }
                 }
                 if trace.is_enabled() && !inv_cands.is_empty() {
-                    trace.on_finders(
-                        "inverted-l0l1",
-                        &finders_to_trace(&inv_cands, sensor_scale),
-                    );
+                    trace.on_finders("inverted-l0l1", &finders_to_trace(&inv_cands, sensor_scale));
                 }
                 // On multi-QR scenes (`!single_mode`), avoid combinatorial `O(M^3)` inter-QR white-gap
                 // inverted triangles; `POSE_GRAPH` Tier 2 handles multi-QR inverted packing with gap guards!
@@ -1125,9 +1136,10 @@ impl VisionEngine {
                 }
                 let mut combined_norm = raw_l0_finders.clone();
                 for cf in coarse_finders.iter().copied() {
-                    if !combined_norm.iter().any(|e| {
-                        (e.cx - cf.cx).hypot(e.cy - cf.cy) < e.size.max(cf.size) * 0.35
-                    }) {
+                    if !combined_norm
+                        .iter()
+                        .any(|e| (e.cx - cf.cx).hypot(e.cy - cf.cy) < e.size.max(cf.size) * 0.35)
+                    {
                         combined_norm.push(cf);
                     }
                 }
@@ -1395,8 +1407,7 @@ impl VisionEngine {
                         let _ = p.ensure_raw_octaves(&self.gray, width, height, gen);
                         let hpix = p.half_w * p.half_h;
                         if p.half_w >= 32 && p.half_h >= 32 && p.raw_half.len() == hpix {
-                            let r_half =
-                                (p.ret_half.len() == hpix).then(|| p.ret_half.clone());
+                            let r_half = (p.ret_half.len() == hpix).then(|| p.ret_half.clone());
                             Some((p.raw_half.clone(), r_half, p.half_w, p.half_h))
                         } else {
                             None
@@ -1565,10 +1576,8 @@ impl VisionEngine {
         let (crop_gray, cw, ch, ox_sensor, oy_sensor, to_l0_x, to_l0_y) =
             if sensor_scale.has_higher_res_sensor() {
                 let (sx0_f, sy0_f) = sensor_scale.map_l0_to_sensor(rx0_l0 as f64, ry0_l0 as f64);
-                let (sx1_f, sy1_f) = sensor_scale.map_l0_to_sensor(
-                    (rx0_l0 + rw_l0) as f64,
-                    (ry0_l0 + rh_l0) as f64,
-                );
+                let (sx1_f, sy1_f) =
+                    sensor_scale.map_l0_to_sensor((rx0_l0 + rw_l0) as f64, (ry0_l0 + rh_l0) as f64);
                 let sx0 = (sx0_f.floor().max(0.0) as usize).min(view.width - 2);
                 let sy0 = (sy0_f.floor().max(0.0) as usize).min(view.height - 2);
                 let sx1 = (sx1_f.ceil().max(0.0) as usize).clamp(sx0 + 16, view.width);
@@ -1625,8 +1634,7 @@ impl VisionEngine {
         self.grid
             .apply(&crop_gray, cw, 8, &mut crop_bin, &mut crop_thr);
         let cands = harvest_single_plane_finders(&crop_bin, cw, ch, 0);
-        let poses =
-            select_top_three_finder_poses_with_frame(&cands, Some((&crop_gray, cw, ch)), 3);
+        let poses = select_top_three_finder_poses_with_frame(&cands, Some((&crop_gray, cw, ch)), 3);
 
         for (idx, pose) in poses.into_iter().enumerate() {
             if !budget.can_afford_us(400) {
@@ -1642,13 +1650,7 @@ impl VisionEngine {
             );
             loop {
                 match evaluate_hypothesis_rung(
-                    task,
-                    &crop_gray,
-                    crop_view,
-                    id_scale,
-                    cw,
-                    ch,
-                    budget,
+                    task, &crop_gray, crop_view, id_scale, cw, ch, budget,
                 ) {
                     RungStepOutcome::Decoded(mut hit) => {
                         remap_crop_hit_coordinates(
@@ -1813,14 +1815,7 @@ fn warp_homography_with_sensor_upgrade(
                 rx0 as f64,
                 ry0 as f64,
             );
-            if warp_bicubic_into(
-                roi_scratch,
-                rw,
-                rh,
-                &roi_r2i,
-                hom.geom.output_size,
-                warped,
-            ) {
+            if warp_bicubic_into(roi_scratch, rw, rh, &roi_r2i, hom.geom.output_size, warped) {
                 return true;
             }
         }
@@ -2055,8 +2050,9 @@ fn eval_rung0_seed_probe(
                 };
             }
 
-            let is_macro_dust =
-                pose.avg_finder_px >= (width.min(height) as f64) * 0.24 && q_cnt < 3 && struct_r < 0.50;
+            let is_macro_dust = pose.avg_finder_px >= (width.min(height) as f64) * 0.24
+                && q_cnt < 3
+                && struct_r < 0.50;
             if is_macro_dust {
                 return RungStepOutcome::Pruned;
             }
@@ -2139,8 +2135,7 @@ fn eval_rung0_seed_probe(
             task.best_struct_ratio = struct_r;
             task.best_corner_ratio = corner_r;
             task.rung = HypothesisRung::Rung1ProjectiveAndAlign;
-            task.hit_prob =
-                compute_posterior_hit_prob(struct_r, corner_r, false, false).max(0.42);
+            task.hit_prob = compute_posterior_hit_prob(struct_r, corner_r, false, false).max(0.42);
             RungStepOutcome::Promote(task)
         }
 
@@ -2158,7 +2153,14 @@ fn eval_rung0_seed_probe(
             };
             let mut warped = Vec::new();
             let mut struct_r = 0.0_f64;
-            if warp_bicubic_into(gray, width, height, &rect_to_img, geom.output_size, &mut warped) {
+            if warp_bicubic_into(
+                gray,
+                width,
+                height,
+                &rect_to_img,
+                geom.output_size,
+                &mut warped,
+            ) {
                 if let Some(out) =
                     evaluate_rectified_samplers(&warped, geom, true, false, true, budget)
                 {
@@ -2250,7 +2252,11 @@ fn eval_rung1_projective_and_align(
             if pose.est_version != primary_ver && !golay_locked {
                 cand_versions.push(pose.est_version);
             }
-            let deltas: &[i16] = if golay_locked { &[-1, 1] } else { &[1, -1, 2, -2] };
+            let deltas: &[i16] = if golay_locked {
+                &[-1, 1]
+            } else {
+                &[1, -1, 2, -2]
+            };
             for &dv in deltas {
                 let vn = (primary_ver.0 as i16 + dv).clamp(1, 40) as u8;
                 let v = Version(vn);
@@ -2315,9 +2321,9 @@ fn eval_rung1_projective_and_align(
                         }
                     }
 
-                    if let Some(out) = evaluate_rectified_samplers(
-                        &warped, hom.geom, true, false, false, budget,
-                    ) {
+                    if let Some(out) =
+                        evaluate_rectified_samplers(&warped, hom.geom, true, false, false, budget)
+                    {
                         let ratio = out.struct_matches as f64 / (out.struct_max.max(1) as f64);
                         let cf_ratio = out.soft.corner_finder_match_ratio(0.2);
                         if ratio >= 0.56 && cf_ratio >= 0.66 && !task.recorded_eval {
@@ -2669,14 +2675,9 @@ fn eval_rung1_projective_and_align(
                     continue;
                 };
                 if warp_bicubic_into(gray, width, height, &rect_to_img, output_size, &mut warped) {
-                    if let Some(out) = evaluate_rectified_samplers(
-                        &warped,
-                        cur_geom,
-                        false,
-                        vi == 0,
-                        true,
-                        budget,
-                    ) {
+                    if let Some(out) =
+                        evaluate_rectified_samplers(&warped, cur_geom, false, vi == 0, true, budget)
+                    {
                         let ratio = out.struct_matches as f64 / (out.struct_max.max(1) as f64);
                         if ratio >= 0.44 && !task.recorded_eval {
                             budget.record_evaluation();
@@ -2788,8 +2789,8 @@ fn eval_rung2_unified_mesh_hinge_deblur(
     let (three_opt, two_opt, para_hom_opt) = match &task.kind {
         HypothesisKind::ThreeFinder(p) => {
             let pq = compute_uncollapsed_para_quad(p);
-            let p4_diff = (best_hom.source_quad[2].0 - pq[2].0)
-                .hypot(best_hom.source_quad[2].1 - pq[2].1);
+            let p4_diff =
+                (best_hom.source_quad[2].0 - pq[2].0).hypot(best_hom.source_quad[2].1 - pq[2].1);
             let ph = if p4_diff > 2.2 * src_mod_px {
                 build_planar_homography(p, best_hom.version, Some(pq), task.best_align_corr)
             } else {
@@ -2830,9 +2831,14 @@ fn eval_rung2_unified_mesh_hinge_deblur(
             col_ver
         };
         if let Some(r_hom) = build_planar_homography(p, ver_r, Some(col_quad), None) {
-            if let Some(rad_coords) =
-                build_pure_radial_barrel_grid(p, &r_hom, col_k1, task.best_align_corr, width, height)
-            {
+            if let Some(rad_coords) = build_pure_radial_barrel_grid(
+                p,
+                &r_hom,
+                col_k1,
+                task.best_align_corr,
+                width,
+                height,
+            ) {
                 if warp_mesh_with_sensor_upgrade(
                     &r_hom,
                     &rad_coords,
@@ -2847,14 +2853,9 @@ fn eval_rung2_unified_mesh_hinge_deblur(
                     &mut grid_scratch,
                     &mut warped,
                 ) {
-                    if let Some(out) = evaluate_rectified_samplers(
-                        &warped,
-                        r_hom.geom,
-                        false,
-                        true,
-                        false,
-                        budget,
-                    ) {
+                    if let Some(out) =
+                        evaluate_rectified_samplers(&warped, r_hom.geom, false, true, false, budget)
+                    {
                         let ratio = out.struct_matches as f64 / (out.struct_max.max(1) as f64);
                         if let Some(dec) = out.payload {
                             return RungStepOutcome::Decoded(build_mesh_hit_details(
@@ -2886,15 +2887,9 @@ fn eval_rung2_unified_mesh_hinge_deblur(
         if m_idx > 0 && !budget.has_time_budget() {
             break;
         }
-        if let Some(umesh) = build_unified_landmark_mesh(
-            three_opt,
-            two_opt,
-            &m_hom,
-            rad_seed,
-            gray,
-            width,
-            height,
-        ) {
+        if let Some(umesh) =
+            build_unified_landmark_mesh(three_opt, two_opt, &m_hom, rad_seed, gray, width, height)
+        {
             if umesh.br_alignment.is_some() && task.best_align_corr.is_none() {
                 task.best_align_corr = umesh.br_alignment;
             }
@@ -2959,14 +2954,9 @@ fn eval_rung2_unified_mesh_hinge_deblur(
                 if !budget.has_time_budget() {
                     break;
                 }
-                if let Some(tps_coords) = build_biharmonic_tps_grid(
-                    p,
-                    &t_hom,
-                    task.best_align_corr,
-                    gray,
-                    width,
-                    height,
-                ) {
+                if let Some(tps_coords) =
+                    build_biharmonic_tps_grid(p, &t_hom, task.best_align_corr, gray, width, height)
+                {
                     if warp_mesh_with_sensor_upgrade(
                         &t_hom,
                         &tps_coords,
@@ -2982,12 +2972,7 @@ fn eval_rung2_unified_mesh_hinge_deblur(
                         &mut warped,
                     ) {
                         if let Some(out) = evaluate_rectified_samplers(
-                            &warped,
-                            t_hom.geom,
-                            false,
-                            true,
-                            false,
-                            budget,
+                            &warped, t_hom.geom, false, true, false, budget,
                         ) {
                             let ratio = out.struct_matches as f64 / (out.struct_max.max(1) as f64);
                             if let Some(dec) = out.payload {
@@ -3253,7 +3238,12 @@ fn eval_rung3_phase_field_and_cylinder(
     let p4_diff = (best_hom.source_quad[2].0 - para_quad[2].0)
         .hypot(best_hom.source_quad[2].1 - para_quad[2].1);
     let para_hom_opt = if p4_diff > 2.2 * src_mod_px {
-        build_planar_homography(pose, best_hom.version, Some(para_quad), task.best_align_corr)
+        build_planar_homography(
+            pose,
+            best_hom.version,
+            Some(para_quad),
+            task.best_align_corr,
+        )
     } else {
         None
     };
@@ -3731,8 +3721,7 @@ fn try_2x_upsample(
         aux_thr.resize(upix, 128.0);
         grid.apply(&up_gray, uw, 8, aux_bin, aux_thr);
         let cands = harvest_single_plane_finders(aux_bin, uw, uh, 0);
-        let poses =
-            select_top_three_finder_poses_with_frame(&cands, Some((&up_gray, uw, uh)), 3);
+        let poses = select_top_three_finder_poses_with_frame(&cands, Some((&up_gray, uw, uh)), 3);
 
         for (idx, pose) in poses.into_iter().enumerate() {
             let mut task = HypothesisTask::new(
@@ -3744,9 +3733,7 @@ fn try_2x_upsample(
                 0.76,
             );
             loop {
-                match evaluate_hypothesis_rung(
-                    task, &up_gray, up_view, up_scale, uw, uh, budget,
-                ) {
+                match evaluate_hypothesis_rung(task, &up_gray, up_view, up_scale, uw, uh, budget) {
                     RungStepOutcome::Decoded(mut hit) => {
                         for i in 0..4 {
                             let lx = hit.l0_corners[i].x * inv_s;
@@ -4139,8 +4126,7 @@ fn build_mesh_hit_details(
     });
     if sensor_scale.has_higher_res_sensor() && !control_coords.is_empty() {
         for pair in control_coords.chunks_exact_mut(2) {
-            let (sx, sy) =
-                sensor_scale.map_l0_to_sensor(f64::from(pair[0]), f64::from(pair[1]));
+            let (sx, sy) = sensor_scale.map_l0_to_sensor(f64::from(pair[0]), f64::from(pair[1]));
             pair[0] = sx as f32;
             pair[1] = sy as f32;
         }

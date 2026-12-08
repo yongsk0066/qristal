@@ -4,7 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "no_std ISO/IEC 18004 Model 2 QR encoder, soft OSD-2 Reed-Solomon decoder, and MDL charset automaton"
+repository.workspace = true
+documentation.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "#![no_std] ISO/IEC 18004 Model 2 QR encoder, soft OSD-2 Reed-Solomon decoder, and MDL charset automaton"
 
 [features]
 default = ["decode", "encode"]
@@ -14,3 +18,6 @@ encode = []
 
 [dependencies]
 qristal-trace = { path = "../qristal-trace", default-features = false }
+
+[lints]
+workspace = true

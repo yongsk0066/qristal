@@ -94,8 +94,8 @@ pub const TOTAL_CODEWORDS: [usize; 40] = [
 ];
 
 pub const REMAINDER_BITS: [u8; 40] = [
-    0, 7, 7, 7, 7, 7, 0, 0, 0, 0, 0, 0, 0, 3, 3, 3, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 3, 3, 3, 3,
-    3, 3, 3, 0, 0, 0, 0, 0, 0,
+    0, 7, 7, 7, 7, 7, 0, 0, 0, 0, 0, 0, 0, 3, 3, 3, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 3, 3, 3, 3, 3,
+    3, 3, 0, 0, 0, 0, 0, 0,
 ];
 
 const BLOCK_COUNT: [[u8; 40]; 4] = [
@@ -333,16 +333,11 @@ pub const fn format_copy2_coord(size: usize, bit_index: usize) -> (usize, usize)
 pub fn is_function_module(version: Version, row: usize, col: usize) -> bool {
     let size = version.matrix_size();
     // 1. Three 7x7 finders + 1-module separators (`8x8` corners)
-    if (row < 8 && col < 8)
-        || (row < 8 && col + 8 >= size)
-        || (row + 8 >= size && col < 8)
-    {
+    if (row < 8 && col < 8) || (row < 8 && col + 8 >= size) || (row + 8 >= size && col < 8) {
         return true;
     }
     // 2. Format info strips + Dark module `(size - 8, 8)`
-    if (row == 8 && (col < 9 || col + 8 >= size))
-        || (col == 8 && (row < 9 || row + 8 >= size))
-    {
+    if (row == 8 && (col < 9 || col + 8 >= size)) || (col == 8 && (row < 9 || row + 8 >= size)) {
         return true;
     }
     // 3. Timing patterns
@@ -362,9 +357,8 @@ pub fn is_function_module(version: Version, row: usize, col: usize) -> bool {
         let cy = usize::from(cy_u8);
         for &cx_u8 in centers {
             let cx = usize::from(cx_u8);
-            let overlaps_finder = (cy <= 8 && cx <= 8)
-                || (cy <= 8 && cx + 9 >= size)
-                || (cy + 9 >= size && cx <= 8);
+            let overlaps_finder =
+                (cy <= 8 && cx <= 8) || (cy <= 8 && cx + 9 >= size) || (cy + 9 >= size && cx <= 8);
             if !overlaps_finder && row.abs_diff(cy) <= 2 && col.abs_diff(cx) <= 2 {
                 return true;
             }
@@ -382,7 +376,11 @@ pub fn fixed_function_bit(version: Version, row: usize, col: usize) -> Option<u8
         if row == 7 || col == 7 {
             return Some(0);
         }
-        let dark = row == 0 || row == 6 || col == 0 || col == 6 || ((2..=4).contains(&row) && (2..=4).contains(&col));
+        let dark = row == 0
+            || row == 6
+            || col == 0
+            || col == 6
+            || ((2..=4).contains(&row) && (2..=4).contains(&col));
         return Some(u8::from(dark));
     }
     if row < 8 && col + 8 >= size {
@@ -390,7 +388,11 @@ pub fn fixed_function_bit(version: Version, row: usize, col: usize) -> Option<u8
         if row == 7 || col + 8 == size {
             return Some(0);
         }
-        let dark = row == 0 || row == 6 || lc == 0 || lc == 6 || ((2..=4).contains(&row) && (2..=4).contains(&lc));
+        let dark = row == 0
+            || row == 6
+            || lc == 0
+            || lc == 6
+            || ((2..=4).contains(&row) && (2..=4).contains(&lc));
         return Some(u8::from(dark));
     }
     if row + 8 >= size && col < 8 {
@@ -398,7 +400,11 @@ pub fn fixed_function_bit(version: Version, row: usize, col: usize) -> Option<u8
             return Some(0);
         }
         let lr = row + 7 - (size - 1);
-        let dark = lr == 0 || lr == 6 || col == 0 || col == 6 || ((2..=4).contains(&lr) && (2..=4).contains(&col));
+        let dark = lr == 0
+            || lr == 6
+            || col == 0
+            || col == 6
+            || ((2..=4).contains(&lr) && (2..=4).contains(&col));
         return Some(u8::from(dark));
     }
     // Dark module
@@ -411,9 +417,8 @@ pub fn fixed_function_bit(version: Version, row: usize, col: usize) -> Option<u8
         let cy = usize::from(cy_u8);
         for &cx_u8 in centers {
             let cx = usize::from(cx_u8);
-            let overlaps_finder = (cy <= 8 && cx <= 8)
-                || (cy <= 8 && cx + 9 >= size)
-                || (cy + 9 >= size && cx <= 8);
+            let overlaps_finder =
+                (cy <= 8 && cx <= 8) || (cy <= 8 && cx + 9 >= size) || (cy + 9 >= size && cx <= 8);
             if !overlaps_finder && row.abs_diff(cy) <= 2 && col.abs_diff(cx) <= 2 {
                 let d = row.abs_diff(cy).max(col.abs_diff(cx));
                 return Some(u8::from(d == 0 || d == 2));
@@ -502,9 +507,9 @@ pub const fn character_count_bits(mode_nibble: u8, version: Version) -> usize {
         2
     };
     match mode_nibble {
-        0b0001 => [10, 12, 14][tier], // Numeric
-        0b0010 => [9, 11, 13][tier],  // Alphanumeric
-        0b0100 => [8, 16, 16][tier],  // Byte
+        0b0001 => [10, 12, 14][tier],         // Numeric
+        0b0010 => [9, 11, 13][tier],          // Alphanumeric
+        0b0100 => [8, 16, 16][tier],          // Byte
         0b1000 | 0b1101 => [8, 10, 12][tier], // Kanji / Hanzi
         _ => 0,
     }

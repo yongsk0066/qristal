@@ -1,0 +1,39 @@
+name: Bug Report
+description: Report a decode failure, crash, latency regression, or FFI/Wasm integration issue
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: target
+    attributes:
+      label: Target Platform / Package
+      options:
+        - Rust (qristal-vision / qristal-codec)
+        - Web / Node.js (@qristal/web Wasm SIMD128)
+        - C99 FFI (qristal-ffi / qristal.h)
+        - Native CLI (qristal-cli)
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, CPU architecture, Rust/Node/Browser version
+      placeholder: "macOS 15 arm64 / rustc 1.85 / Chrome 134"
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the unexpected behavior (e.g., missed QR image, latency overshoot, build error). If reporting a missed QR image, attach the unresized original frame if possible.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal Reproduction
+      description: Commands or code snippet (`deadline_ms`, `max_symbols`, image dimensions).
+      render: shell
+    validations:
+      required: true

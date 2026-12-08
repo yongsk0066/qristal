@@ -294,8 +294,7 @@ impl RunScanner {
                     }
                     let e = s - start;
                     if start_color == 0 && a > 0 && matches_ratio(a, b, c, d, e) {
-                        let c_step =
-                            ((s - e - d) as f64 - ((c + 1) as f64) * 0.5).round() as isize;
+                        let c_step = ((s - e - d) as f64 - ((c + 1) as f64) * 0.5).round() as isize;
                         let ux_i = (x0 as isize) + c_step;
                         let uy_i = (y0 as isize) + c_step;
                         if ux_i >= 1

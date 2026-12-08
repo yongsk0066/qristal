@@ -1,6 +1,6 @@
-use alloc::string::String;
 use crate::eci_sbcs_table::eci_sbcs_lookup;
 use crate::jis_table::SHIFT_JIS_BMP_TABLE;
+use alloc::string::String;
 
 #[inline]
 fn lead_index(lead: u8) -> Option<usize> {
@@ -84,7 +84,7 @@ pub fn decode_kanji_13bit(value: u16) -> Option<char> {
 /// Encodes a Unicode `char` into a 13-bit ISO/IEC 18004 Kanji mode (`0b1000`) value if representable.
 pub fn encode_kanji_13bit(ch: char) -> Option<u16> {
     let cp = ch as u32;
-    if cp < 128 || cp > 0xFFFF {
+    if !(128..=0xFFFF).contains(&cp) {
         return None;
     }
     let target = cp as u16;
@@ -184,9 +184,7 @@ pub fn infer_non_eci_shift_jis(u8_bytes: &[u8]) -> Option<String> {
 
         if ((0x81..=0x9F).contains(&b) || (0xE0..=0xEF).contains(&b)) && i + 1 < u8_bytes.len() {
             let trail = u8_bytes[i + 1];
-            if decode_shift_jis_pair(b, trail).is_none() {
-                return None;
-            }
+            decode_shift_jis_pair(b, trail)?;
             high_entities += 1;
             if (0x81..=0x9F).contains(&b) {
                 let is_hiragana = b == 0x82 && (0x9F..=0xF1).contains(&trail);
@@ -269,7 +267,11 @@ pub fn decode_byte_segment(bytes: &[u8], eci: Option<u32>) -> Option<(String, &'
             if bytes.len() % 2 != 0 {
                 return None;
             }
-            let start = if bytes.starts_with(&[0xFE, 0xFF]) { 2 } else { 0 };
+            let start = if bytes.starts_with(&[0xFE, 0xFF]) {
+                2
+            } else {
+                0
+            };
             let iter = bytes[start..]
                 .chunks_exact(2)
                 .map(|c| u16::from_be_bytes([c[0], c[1]]));

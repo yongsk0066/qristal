@@ -1,12 +1,14 @@
 use std::cell::RefCell;
 
 use qristal_codec::{encode_bytes, encode_str, EcLevel, EncodeOptions, EncodedQr, Version};
-use qristal_hal::{BudgetPolicy, ImageView};
 #[cfg(target_arch = "wasm32")]
 use qristal_hal::MonotonicClock;
 #[cfg(not(target_arch = "wasm32"))]
 use qristal_hal::StdClock;
-use qristal_trace::{DecodeTraceSnapshot, NullTraceSink, RecordingTraceSink, RsBlockTrace, SegmentTrace};
+use qristal_hal::{BudgetPolicy, ImageView};
+use qristal_trace::{
+    DecodeTraceSnapshot, NullTraceSink, RecordingTraceSink, RsBlockTrace, SegmentTrace,
+};
 use qristal_vision::{DecodeConfig, VisionDecodeResult, VisionEngine};
 
 #[cfg(target_arch = "wasm32")]
@@ -380,11 +382,7 @@ pub extern "C" fn qristal_prepare_gray(width: usize, height: usize) -> *mut u8 {
 ///
 /// Returns byte length of serialized `QRS1` wire buffer at `qristal_result_ptr()`.
 #[no_mangle]
-pub extern "C" fn qristal_decode(
-    deadline_ms: u32,
-    max_symbols: u32,
-    with_trace: u32,
-) -> usize {
+pub extern "C" fn qristal_decode(deadline_ms: u32, max_symbols: u32, with_trace: u32) -> usize {
     ARENA.with_borrow_mut(|a| {
         let (w, h) = (a.frame_w, a.frame_h);
         let view_opt = if a.is_gray_input {

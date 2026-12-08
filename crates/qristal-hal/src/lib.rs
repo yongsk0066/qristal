@@ -50,12 +50,24 @@ impl<'a> ImageView<'a> {
 
     #[inline]
     pub fn rgba8(data: &'a [u8], width: usize, height: usize) -> Option<Self> {
-        Self::with_stride(data, width, height, width.checked_mul(4)?, PixelFormat::Rgba8)
+        Self::with_stride(
+            data,
+            width,
+            height,
+            width.checked_mul(4)?,
+            PixelFormat::Rgba8,
+        )
     }
 
     #[inline]
     pub fn bgra8(data: &'a [u8], width: usize, height: usize) -> Option<Self> {
-        Self::with_stride(data, width, height, width.checked_mul(4)?, PixelFormat::Bgra8)
+        Self::with_stride(
+            data,
+            width,
+            height,
+            width.checked_mul(4)?,
+            PixelFormat::Bgra8,
+        )
     }
 
     #[inline]
@@ -273,16 +285,14 @@ pub fn extract_luma_and_histogram(view: ImageView<'_>, dst_gray: &mut [u8], hist
         }
         PixelFormat::Rgba8 => {
             for y in 0..view.height {
-                let row =
-                    &view.data[(y * view.row_stride)..(y * view.row_stride + view.width * 4)];
+                let row = &view.data[(y * view.row_stride)..(y * view.row_stride + view.width * 4)];
                 let dst = &mut dst_gray[(y * view.width)..((y + 1) * view.width)];
                 dispatch_rgba_row::<false>(row, dst, hist);
             }
         }
         PixelFormat::Bgra8 => {
             for y in 0..view.height {
-                let row =
-                    &view.data[(y * view.row_stride)..(y * view.row_stride + view.width * 4)];
+                let row = &view.data[(y * view.row_stride)..(y * view.row_stride + view.width * 4)];
                 let dst = &mut dst_gray[(y * view.width)..((y + 1) * view.width)];
                 dispatch_rgba_row::<true>(row, dst, hist);
             }
@@ -766,7 +776,11 @@ impl ParallelPool for SequentialPool {
         R: Send,
         F: Fn(usize, &T) -> R + Sync,
     {
-        items.iter().enumerate().map(|(i, item)| f(i, item)).collect()
+        items
+            .iter()
+            .enumerate()
+            .map(|(i, item)| f(i, item))
+            .collect()
     }
 }
 
@@ -858,8 +872,10 @@ mod tests {
             }
         }
 
-        let v_rgba = ImageView::with_stride(&rgba, width, height, stride, PixelFormat::Rgba8).unwrap();
-        let v_bgra = ImageView::with_stride(&bgra, width, height, stride, PixelFormat::Bgra8).unwrap();
+        let v_rgba =
+            ImageView::with_stride(&rgba, width, height, stride, PixelFormat::Rgba8).unwrap();
+        let v_bgra =
+            ImageView::with_stride(&bgra, width, height, stride, PixelFormat::Bgra8).unwrap();
 
         let mut g1 = alloc::vec![0u8; width * height];
         let mut g2 = alloc::vec![0u8; width * height];
@@ -891,8 +907,8 @@ mod tests {
         downsample_2x2_box(&src, &mut dst, 8, 8);
         assert_eq!(
             dst[0],
-            ((u16::from(src[0]) + u16::from(src[1]) + u16::from(src[8]) + u16::from(src[9]) + 2) >> 2)
-                as u8
+            ((u16::from(src[0]) + u16::from(src[1]) + u16::from(src[8]) + u16::from(src[9]) + 2)
+                >> 2) as u8
         );
         let orig = src.clone();
         let mut inv = src;

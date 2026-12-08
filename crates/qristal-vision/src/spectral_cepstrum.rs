@@ -252,11 +252,15 @@ impl SpectralCepstrumState {
         let lam_min = (0.5 * (tr - disc)).max(1e-6);
         let grad_atten = lam_max / lam_min;
         // Major eigenvector angle = `0.5 * atan2(2*jxy, df)`; minor (blurred) axis is `+ pi/2`!
-        let est_blur_angle =
-            (0.5 * (2.0 * jxy).atan2(df) + core::f64::consts::FRAC_PI_2).rem_euclid(core::f64::consts::PI);
+        let est_blur_angle = (0.5 * (2.0 * jxy).atan2(df) + core::f64::consts::FRAC_PI_2)
+            .rem_euclid(core::f64::consts::PI);
 
         if grad_atten >= 1.55 {
-            let cep_step = if roi_w.min(roi_h) > 380.0 { 2.0_f32 } else { 1.0_f32 };
+            let cep_step = if roi_w.min(roi_h) > 380.0 {
+                2.0_f32
+            } else {
+                1.0_f32
+            };
             let cx = 0.5 * (x0 + x1) as f32;
             let cy = 0.5 * (y0 + y1) as f32;
             let half_span = 0.5 * (N as f32 - 1.0) * cep_step;
@@ -600,11 +604,15 @@ impl SpectralCepstrumState {
         let mut hi_m = 0.0_f32;
         let mut max_step_m = 0.0_f32;
         for r in 0..N {
-            let sy = (cy_m - half_m + r as f32).round().clamp(0.0, (height - 1) as f32) as usize;
+            let sy = (cy_m - half_m + r as f32)
+                .round()
+                .clamp(0.0, (height - 1) as f32) as usize;
             let row = &gray[sy * width..(sy + 1) * width];
             let mut prev_v = 0.0_f32;
             for c in 0..N {
-                let sx = (cx_m - half_m + c as f32).round().clamp(0.0, (width - 1) as f32) as usize;
+                let sx = (cx_m - half_m + c as f32)
+                    .round()
+                    .clamp(0.0, (width - 1) as f32) as usize;
                 let v = f32::from(row[sx]);
                 lo_m = lo_m.min(v);
                 hi_m = hi_m.max(v);
@@ -799,8 +807,16 @@ impl SpectralCepstrumState {
             let s_off = (y0 + r) * width + x0;
             crop[r * rw..(r + 1) * rw].copy_from_slice(&src[s_off..s_off + rw]);
         }
-        let eff_motion = if has_motion { rep.motion_length_px } else { 0.0 };
-        let eff_defocus = if has_defocus { rep.defocus_radius_px } else { 0.0 };
+        let eff_motion = if has_motion {
+            rep.motion_length_px
+        } else {
+            0.0
+        };
+        let eff_defocus = if has_defocus {
+            rep.defocus_radius_px
+        } else {
+            0.0
+        };
         let _ = self.wiener_deblur_capped(
             &crop,
             rw,
@@ -951,8 +967,8 @@ impl SpectralCepstrumState {
         let max_r = (fft_n as isize) / 2 - 2;
         self.psf_im.assign_len_zero(total);
         for i in 0..total {
-            self.psf_im[i] = self.deblur_re[i] * self.deblur_re[i]
-                + self.deblur_im[i] * self.deblur_im[i];
+            self.psf_im[i] =
+                self.deblur_re[i] * self.deblur_re[i] + self.deblur_im[i] * self.deblur_im[i];
         }
         let pow_wrap = |ux: isize, vy: isize, pow_buf: &[f32]| -> f32 {
             let x = ux.rem_euclid(fft_n as isize) as usize;
@@ -1146,10 +1162,12 @@ mod tests {
                 let mut acc = 0.0;
                 for t in 0..taps {
                     let s = (t as f64) / ((taps - 1) as f64) - 0.5;
-                    let sx = (x as f64 + s * true_len * ux).round().clamp(0.0, (w - 1) as f64)
-                        as usize;
-                    let sy = (y as f64 + s * true_len * uy).round().clamp(0.0, (h - 1) as f64)
-                        as usize;
+                    let sx = (x as f64 + s * true_len * ux)
+                        .round()
+                        .clamp(0.0, (w - 1) as f64) as usize;
+                    let sy = (y as f64 + s * true_len * uy)
+                        .round()
+                        .clamp(0.0, (h - 1) as f64) as usize;
                     acc += f64::from(sharp[sy * w + sx]);
                 }
                 blurred[y * w + x] = (acc / (taps as f64)).round() as u8;
@@ -1162,9 +1180,7 @@ mod tests {
             "expected ~12px motion blur, got {:.2}px",
             rep_blur.motion_length_px
         );
-        let ang_err_deg = (rep_blur.motion_angle_rad - true_ang)
-            .abs()
-            .to_degrees();
+        let ang_err_deg = (rep_blur.motion_angle_rad - true_ang).abs().to_degrees();
         assert!(
             ang_err_deg <= 6.0,
             "expected ~25 deg motion angle, got {:.2} deg",

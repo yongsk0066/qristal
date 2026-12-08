@@ -1,180 +1,95 @@
 # qristal
 
-**Zero-weight, `#![no_std]` Pure-Rust ISO/IEC 18004 QR Vision & Soft-Decision Algebraic Codec Engine.**
+[![CI](https://github.com/yongsk0066/qristal/actions/workflows/ci.yml/badge.svg)](https://github.com/yongsk0066/qristal/actions/workflows/ci.yml)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
+[![Rust: 1.82+](https://img.shields.io/badge/rust-1.82%2B-orange.svg)](Cargo.toml)
+[![Dependencies: 0](https://img.shields.io/badge/dependencies-0%20crates%20%7C%200%20ML%20weights-brightgreen.svg)](Cargo.toml)
+[![Targets](https://img.shields.io/badge/targets-NEON%20%7C%20AVX2%20%7C%20Wasm%20SIMD128%20%7C%20C99%20FFI-6e5494.svg)](docs/INTEGRATION.md)
 
-`qristal` is a 100% standalone, zero-dependency Rust computer-vision and algebraic error-correction workspace (`0` external crates across all 7 workspace crates, `0 B` neural network weights) engineered to run identically across **Multi-Core Native (`aarch64-neon` / `x86_64-avx2`)**, **C99 FFI (`cdylib` / `staticlib`)**, and **WebAssembly (`wasm32-simd128` + `@qristal/web` ESM SDK)**.
+**Zero-dependency, zero-weight Pure-Rust ISO/IEC 18004 QR Vision & Soft-Decision Algebraic Codec Engine.**
 
-It fuses a **4-Pillar Unified Anytime Architecture**—bottom-up dyadic sensor scale-space (`SensorPyramid`), best-first marginal-utility hypothesis scheduling (`AnytimeScheduler`, zero `fast_mode` branches), unified camera-space multi-alignment & $C^0$ planar hinge homology (`LandmarkCorrespondenceGraph`), and $65 \times 65$ quadrature phase-locked surface PDEs—with calibrated soft-decision $\text{GF}(2^8)$ Reed-Solomon decoding (`BM/GMD` + `GrayChaseII` + Binary-Image `OSD-2`) and a Minimum Description Length (MDL) character-set automaton.
-
----
-
-## Highlights (`v0.2.0`)
-
-- **Zero External Dependencies, Zero ML Weights**: `Cargo.toml` pulls **0 external crates**. Compiles cleanly to `#![no_std] + alloc` cores, standalone `1.2 MB` native binaries/libraries, and a single `wasm32-unknown-unknown` SIMD128 binary (`~348 KB` gzip).
-- **92.3% Real-World Camera Accuracy (`649 / 703`) at `0.0%` FPR (`0 / 374`)**: On a 1,374-image evaluation corpus spanning 4 third-party camera datasets (`BoofCV V2` up to `4032x3024` `12.2 MP`, `ZXing-C++`, `OpenCV`, `rqrr`) and 21 synthetic optical-limit axes, `qristal v0.2` surpasses **Apple Vision CoreML/ANE (`90.3%`)**, **YOLOv8s-seg + ZXing (`81.8%`)**, **ZXing-C++ v3.2.1 Full (`81.7%`)**, **Tencent WeChat CNN+SR (`75.7%`)**, and **`rqrr` (`52.2%`)** while maintaining **`0 / 353 (0.0%)`** strict non-QR false positives (and `0 / 374` across all negatives).
-- **Unified Anytime Deadline Contract**: A single unified codepath scales smoothly from `16 ms` (60 fps) and `42 ms` (24 fps realtime camera) to exhaustive offline recovery without `fast_mode` feature cutoffs, powered by a strict monotonic microsecond budgeter (`BudgetTracker::can_afford_us`).
-- **Extreme Geometric & Photometric Recovery**:
-  - **Partial / Missing Finders (`k ∈ {3, 2, 1, 0}`)**: Local single-finder Golay(18,6) version locking (`V7..V40`), off-diagonal shoulder DLT + camera-space alignment closure (`8/8` on destroyed-finder sweep), and Bragg spectral-lattice `k = 0` recovery (`3/4` when all 3 finders are destroyed).
-  - **Non-Rigid Surfaces & Sharp Folds**: Closed-form 3-DoF $C^0$ Planar Perspective Homology for paper creases composed orthogonally with $33 \times 33$ hierarchical multigrid alignment meshes (`V1..V40`) and $65 \times 65$ anisotropic Geman-McClure phase-locked surface fields.
-  - **Pose-Local Spectral Deblurring**: `<= 256x256` ROI `(Linear-Motion sinc × Circular-Defocus J1)` OTF Wiener restoration + screen-Moiré notch filtering (`< 0.9 ms` per candidate).
-  - **Soft-Decision Algebraic RS**: MSE-gated 5-tap PSF dealiasing module LLRs feeding Berlekamp-Massey/Forney, Generalized Minimum Distance (GMD) erasures, Gray-code Chase-II, and Gaussian-elimination `OSD-2`.
+[**Architecture**](docs/ARCHITECTURE.md) · [**Benchmarks (`1,374` Images)**](docs/BENCHMARKS.md) · [**Integration Guide**](docs/INTEGRATION.md) · [**Web SDK (`@qristal/web`)**](packages/web/README.md) · [**Changelog**](CHANGELOG.md) · [**Contributing**](CONTRIBUTING.md)
 
 ---
 
-## Architecture Overview
+`qristal` is a standalone computer-vision and algebraic error-correction workspace written in **100% pure Rust (`0` third-party crates, `0 B` neural-network weights)**. It runs the exact same Unified Anytime kernel across **Multi-Core Native (`aarch64-neon` / `x86_64-avx2`)**, **C99 FFI (`cdylib` / `staticlib`)**, **`#![no_std] + alloc` codec/HAL cores**, and **WebAssembly (`wasm32-simd128` + `@qristal/web` ESM SDK)**.
 
-```text
-  Host Frame: Zero-Copy Strided ImageView<'a> (Gray8 | Rgba8 | Bgra8 | Nv12Y, up to 12.2 MP)
-                                      │
-                                      ▼
-  ┌───────────────────────────────────────────────────────────────────────────────────────┐
-  │ Pillar I: SensorPyramid<'a> & Lazy Channel Bank (qristal-vision/arena_pyramid.rs)     │
-  │  • Streaming SIMD 2x2 dyadic cascade: L_sensor (12.2MP) -> L0 -> L1 -> L2 -> L3       │
-  │  • On-demand channels: Inverted | GL(2) Tilt | Dual-Tone HDR/Retinex | 5dB Ring | Dot │
-  │  • Pose-local <=256x256 (Motion sinc x Defocus J1) OTF Wiener + Moire Notch (<0.9 ms) │
-  └───────────────────────────────────┬───────────────────────────────────────────────────┘
-                                      │ Coarse-first L3..L1 + L0 Pose Cliques (k in 3..0)
-                                      ▼
-  ┌───────────────────────────────────────────────────────────────────────────────────────┐
-  │ Pillar II: AnytimeScheduler — Max-Utility Priority Queue (scheduler.rs / engine.rs)   │
-  │  • Priority = P_hit(posterior) / E[cost_us(next_rung)]   (Zero `fast_mode` branches)  │
-  │  • Strict monotonic wall-clock invariant: BudgetTracker::can_afford_us(est_us)        │
-  └─────────┬───────────────────┬──────────────────────┬────────────────────────┬─────────┘
-            ▼                   ▼                      ▼                        ▼
-     ┌─────────────┐     ┌──────────────┐      ┌───────────────┐        ┌───────────────┐
-     │   Rung 0    │     │    Rung 1    │      │    Rung 2     │        │    Rung 3     │
-     │  (~0.2 ms)  │────▶│  (~2.2 ms)   │─────▶│  (~4.5 ms)    │───────▶│  (~9.0 ms)    │
-     │ Seed DLT +  │     │ Camera-Space │      │ V1..V40 Multi │        │ 65x65 Itoh    │
-     │ Local Golay │     │ Alignments + │      │ Alignment Mesh│        │ Phase-Locked  │
-     │ + 5-Tap LLR │     │ Subpx Edge + │      │ + C0 Hinge +  │        │ Surface PDE + │
-     │ + BM/GMD RS │     │ GrayChase-II │      │ Deblur + OSD2 │        │ SO(2) Cylinder│
-     └──────┬──────┘     └──────┬───────┘      └───────┬───────┘        └───────┬───────┘
-            └───────────────────┴──────────┬───────────┴────────────────────────┘
-                                           ▼
-  ┌───────────────────────────────────────────────────────────────────────────────────────┐
-  │ Pillar III & IV + Algebraic Codec (qristal-codec)                                     │
-  │  • Strict ISO/IEC 18004 §7.9.2 BCH(15,5) (d_min=7) & Golay(18,6) header verification  │
-  │  • GF(2^8) Soft-Decision RS + Embedded JIS X 0208 Kanji + MDL Charset Automaton       │
-  │  • Polygon-IoU Multi-Symbol Deduplication Registry (1..128+ concurrent QR symbols)    │
-  └───────────────────────────────────────────────────────────────────────────────────────┘
+## Why `qristal`?
+
+Existing QR engines force a trade-off between **classical geometric speed** and **heavy neural-network robustness**:
+
+- **Classical scanners** (`ZXing-C++`, `OpenCV`, `rqrr`, `jsQR`) decode clean planar codes in milliseconds, but break down when 1–3 finder patterns are destroyed by glare/tearing, when paper is sharply creased or crumpled on curved bottles, or when soft specular glints exceed hard-decision Reed-Solomon bounds (`t`).
+- **Machine-learning scanners** (`Apple Vision CoreML/ANE`, `YOLOv8s-seg`, `WeChat CNN+SR`) ship `1–24 MB` of model weights (or lock into proprietary OS frameworks), incur high inference latency or raw detector false-positive boxes, and still delegate decoding to hard-decision planar samplers.
+
+`qristal` unifies **projective/differential geometry, spectral OTF restoration, and soft-decision $\text{GF}(2^8)$ algebraic coding** behind a single **4-Rung Anytime Marginal-Utility Scheduler**:
+
+- **92.3% Real-World Camera Accuracy (`649 / 703`) at `0.0%` FPR (`0 / 374`)**: Surpasses **Apple Vision CoreML/ANE (`90.3%`)**, **YOLOv8s-seg + ZXing (`81.8%`)**, **ZXing-C++ v3.2.1 Full (`81.7%`)**, **WeChat CNN+SR (`75.7%`)**, and **`rqrr` (`52.2%`)** on a 1,374-image corpus (unresized `12.2 MP` `4032x3024` camera photos + 21-axis optical-limit sweeps).
+- **Continuous Anytime Scaling (`16 ms` · `42 ms` · Offline)**: Zero `fast_mode` branches. Easy frames exit at `Rung 0` in **`~3.5 ms`** (`Suite A P50 = 11.2 ms`); hard frames promote promising hypotheses up to $C^0$ hinge homology, pose-local Wiener deblurring, `65x65` phase-locked surface PDEs, and `OSD-2` soft Reed-Solomon strictly within `BudgetTracker::can_afford_us`.
+- **Zero Supply-Chain & Deployment Friction**: `0` external Rust crates, `0` npm runtime dependencies, `~348 KB` gzipped single-file `.wasm`, and a single-header C99 ABI (`include/qristal.h`).
+
+---
+
+## Architecture at a Glance
+
+```mermaid
+flowchart TD
+    IN["Host Frame: Zero-Copy Strided ImageView&lt;'a&gt; (Gray8 | Rgba8 | Bgra8 | Nv12Y, up to 12.2 MP)"]
+    BUD["BudgetTracker (Monotonic Microsecond Gate: 16ms | 42ms | Exhaustive Offline)"]
+
+    subgraph P1["Pillar I: SensorPyramid &amp; Lazy Channel Bank (arena_pyramid.rs)"]
+        DYAD["Streaming SIMD 2x2 Dyadic Cascade: L_sensor (12.2MP) → L0 (≤2048px) → L1 → L2 → L3"]
+        CHAN["On-Demand Channels: Inverted | GL(2) Tilt | Q8 Log-Retinex HDR | 5dB Ring | Dot-Matrix"]
+        OTF["Pose-Local ≤256x256 (Motion sinc × Defocus J1) OTF Wiener + Moiré Notch (&lt;0.9 ms)"]
+        DYAD --> CHAN
+        DYAD --> OTF
+    end
+
+    subgraph P2["Pillar II: AnytimeScheduler (scheduler.rs / engine.rs)"]
+        PQ["Max-Utility Priority Queue: Utility = P_hit(posterior) / E[cost_us(next_rung)]"]
+    end
+
+    subgraph P34["Pillars III &amp; IV: 4-Rung Geometric-Algebraic Cascade (landmark_mesh.rs / qristal-codec)"]
+        R0["Rung 0 (~0.2 ms): Seed DLT + Single-Finder Local Golay(18,6) + 5-Tap LLR + BM/GMD RS"]
+        R1["Rung 1 (~2.2 ms): Camera-Space Multi-Alignments + Subpixel Edge Projection + GrayChase-II"]
+        R2["Rung 2 (~4.5 ms): V1..V40 Multigrid Mesh + C0 Planar Hinge Homology + Local OTF Deblur + OSD-2"]
+        R3["Rung 3 (~9.0 ms): 65x65 Quadrature Itoh Phase-Locked Surface PDE + SO(2) Cylinder"]
+        R0 --> R1 --> R2 --> R3
+    end
+
+    OUT["Strict BCH(15,5) / Golay(18,6) + GF(2^8) RS Verified Payload + MDL Charset + Polygon-IoU Registry"]
+
+    IN --> DYAD
+    BUD --> PQ
+    DYAD -->|"Coarse-First L3..L1 + L0 Pose Cliques (k ∈ 3..0)"| PQ
+    CHAN --> PQ
+    PQ <--> R0 & R1 & R2 & R3
+    R2 <--> OTF
+    R2 <-->|"Direct Strided Sub-Nyquist ROI"| IN
+    R0 & R1 & R2 & R3 --> OUT
 ```
+
+> Deep mathematical derivations and algorithmic invariants are documented in [**`docs/ARCHITECTURE.md`**](docs/ARCHITECTURE.md).
 
 ---
 
 ## Workspace Crates & Packages
 
-| Crate / Package | Environment | Role |
+| Crate / Package | Environment | Responsibility |
 | :--- | :---: | :--- |
-| `crates/qristal-trace` | `#![no_std]` | Zero-cost generic `TraceSink` (`NullTraceSink` compiles away to `0` instructions; `RecordingTraceSink` captures full multi-stage visual telemetry). |
-| `crates/qristal-hal` | `#![no_std]` + optional `std` | Zero-copy strided `ImageView`, multi-ISA SIMD kernels (`aarch64-neon`, `wasm32-simd128`, `x86_64-avx2`, scalar fallback), `NativeWorkStealingPool`, and `BudgetTracker`. |
-| `crates/qristal-codec` | `#![no_std]` | Full ISO/IEC 18004 Model 2 encoder (`V1..V40`, 8-mask penalty optimizer), strict BCH/Golay decoders, `GF(2^8)` `BM/GMD/Chase-II/OSD-2` Reed-Solomon, JIS X 0208 table, and MDL charset decoder. |
-| `crates/qristal-vision` | `#![no_std]` | `SensorPyramid`, `AnytimeScheduler`, `PoseGraphState` (`CCL` + 5-Run + Jordan `TOPO`), `LandmarkCorrespondenceGraph`, $C^0$ Hinge Homology, 257-phase Lanczos-3 non-rigid warper, and `SurfaceField` PDE. |
-| `crates/qristal-wasm` | `wasm32-unknown-unknown` | Zero-dependency resident linear-memory arena & compact binary wire protocol for single-call Wasm execution. |
-| `crates/qristal-ffi` | C99 `cdylib` / `staticlib` | Stable C ABI (`include/qristal.h`) for C/C++, Swift, Kotlin/JNI, Python, Go, and desktop/server applications. |
-| `crates/qristal-cli` | Native `std` CLI | Standalone multi-core scanner (`scan`), QR generator (`encode` to PGM/SVG), and zero-overhead binary batch benchmark runner (`bench-pack`). |
-| `packages/web` (`@qristal/web`) | TypeScript ESM | Zero-dependency Web/Node SDK wrapping `qristal_wasm.wasm` with single-call `decodeRgba` / `decodeGray`, `encodeText`, Web Worker helpers, and optional WebGPU pre-pass. |
+| [`crates/qristal-trace`](crates/qristal-trace) | `#![no_std]` | Zero-cost generic `TraceSink` (`NullTraceSink` compiles away to `0` instructions; `RecordingTraceSink` captures full multi-stage visual telemetry). |
+| [`crates/qristal-hal`](crates/qristal-hal) | `#![no_std]` + optional `std` | Zero-copy strided `ImageView`, multi-ISA SIMD kernels (`aarch64-neon`, `wasm32-simd128`, `x86_64-avx2`, scalar), `NativeWorkStealingPool`, and `BudgetTracker`. |
+| [`crates/qristal-codec`](crates/qristal-codec) | `#![no_std]` | Full ISO/IEC 18004 Model 2 encoder (`V1..V40`, 8-mask penalty optimizer), strict BCH/Golay decoders, `GF(2^8)` `BM/GMD/Chase-II/OSD-2` Reed-Solomon, JIS X 0208 & ECI tables, and MDL charset automaton. |
+| [`crates/qristal-vision`](crates/qristal-vision) | Pure-Rust `std` | `SensorPyramid`, `AnytimeScheduler`, `PoseGraphState` (`CCL` + 5-Run + Jordan `TOPO`), `LandmarkCorrespondenceGraph`, $C^0$ Hinge Homology, 257-phase Lanczos-3 warper, and `SurfaceField` PDE. |
+| [`crates/qristal-wasm`](crates/qristal-wasm) | `wasm32-unknown-unknown` | Zero-dependency resident linear-memory arena and `QRS1` binary wire bridge for single-call Wasm execution. |
+| [`crates/qristal-ffi`](crates/qristal-ffi) | C99 `cdylib` / `staticlib` | Stable C ABI ([`include/qristal.h`](crates/qristal-ffi/include/qristal.h)) for C/C++, Swift, Kotlin/JNI, Python, Go, and native apps. |
+| [`crates/qristal-cli`](crates/qristal-cli) | Native `std` CLI | Multi-core scanner (`qristal scan`), QR generator (`qristal encode` to PGM/SVG/terminal), and binary batch runner (`qristal bench-pack`). |
+| [`packages/web`](packages/web) (`@qristal/web`) | TypeScript ESM | Zero-dependency Web/Node.js SDK wrapping `qristal_wasm.wasm` with `decodeRgba` / `decodeGray`, `encode`, and optional WebGPU pre-pass. |
 
 ---
 
-## Build & Test
+## Verified Benchmark Summary (`1,374` Images)
 
-Requires **Rust 1.78+** (zero system libraries required).
-
-```bash
-# 1. Run the full workspace test suite (42 unit & integration tests across codec, hal, vision, ffi, wasm)
-cargo test --release --workspace
-
-# 2. Build native CLI (`target/release/qristal`) and C99 FFI libraries (`libqristal_ffi.{dylib,so,dll,a}`)
-cargo build --release -p qristal-cli -p qristal-ffi
-
-# 3. Build WebAssembly SIMD128 module (`~982 KB` raw / `~348 KB` gzip) for `@qristal/web`
-rustup target add wasm32-unknown-unknown
-RUSTFLAGS="-C target-feature=+simd128" \
-  cargo build --profile wasm-release --target wasm32-unknown-unknown -p qristal-wasm
-cp target/wasm32-unknown-unknown/wasm-release/qristal_wasm.wasm packages/web/wasm/qristal_wasm.wasm
-```
-
----
-
-## Quick Start
-
-### 1. Rust (`qristal-vision` & `qristal-codec`)
-
-```rust
-use qristal_codec::{encode_str, EcLevel, EncodeOptions};
-use qristal_hal::{BudgetPolicy, ImageView, PixelFormat, StdClock};
-use qristal_vision::{DecodeConfig, VisionEngine};
-
-// Encode a QR symbol (automatic minimal version & optimal ISO mask)
-let qr = encode_str("https://github.com/yongsk0066/qristal", EncodeOptions::new(EcLevel::M)).unwrap();
-
-// Decode from any zero-copy strided Gray8 / Rgba8 / Bgra8 frame
-let mut engine = VisionEngine::new();
-let view = ImageView::with_stride(&gray_pixels, width, height, width, PixelFormat::Gray8).unwrap();
-let cfg = DecodeConfig {
-    budget: BudgetPolicy::realtime_42ms(), // or BudgetPolicy::exhaustive_offline()
-    max_symbols: 8,
-    allow_landmark_fast_path: true,
-};
-let result = engine.decode(view, &cfg, &StdClock::new());
-for sym in &result.symbols {
-    println!("V{}-{:?}: {}", sym.payload.version.0, sym.payload.ec_level, sym.payload.text);
-}
-```
-
-### 2. Web / Node.js (`@qristal/web`)
-
-```ts
-import { QristalWebEngine } from '@qristal/web';
-
-const engine = await QristalWebEngine.create();
-
-// Single Wasm boundary call — supports unresized 12.2 MP photos & 24/60 fps camera frames
-const out = engine.decodeRgba(imageData.data, imageData.width, imageData.height, {
-  deadlineMs: 42,   // 0 = exhaustive offline, 42 = 24 fps realtime budget
-  maxSymbols: 1,    // up to 128 for dense multi-QR walls
-});
-
-for (const sym of out.symbols) {
-  console.log(sym.text, sym.corners);
-}
-```
-
-### 3. Native CLI (`qristal`)
-
-```bash
-# Generate an SVG or Netpbm PGM QR code
-./target/release/qristal encode "Hello, qristal!" --ec Q --out qr.svg
-
-# Scan a PGM/PPM frame (exhaustive offline or strict 42 ms realtime budget)
-./target/release/qristal scan frame.ppm --deadline-ms 42 --max-symbols 16 --json
-```
-
-### 4. C99 FFI (`crates/qristal-ffi/include/qristal.h`)
-
-```c
-#include "qristal.h"
-
-QristalEngine* eng = qristal_engine_create();
-QristalDecodeResult* res = qristal_decode_image(
-    eng, rgba_ptr, width, height, width * 4,
-    QRISTAL_PIXEL_RGBA8, /*deadline_ms=*/42, /*max_symbols=*/4
-);
-for (size_t i = 0; i < res->symbol_count; ++i) {
-    printf("Decoded [V%u]: %s\n", res->symbols[i].version, res->symbols[i].text_utf8);
-}
-qristal_decode_result_free(res);
-qristal_engine_destroy(eng);
-```
-
----
-
-## Verified Benchmark (`1,374` Images: `860` Public Real-Camera + `514` Optical-Limit & Adversarial)
-
-Evaluated sequentially on Apple Silicon macOS across:
-- **Suite A (`399` images)**: `ZXing-C++`, `OpenCV`, `BoofCV decoding`, and `rqrr` ground-truth suites (`229` single-QR incl. `12` ZXing `!` hard cases, `13` multi-QR, `157` real-world & cross-symbology negatives).
-- **Suite B (`461` photos / `1,153` QR instances)**: **BoofCV Real-World QR Benchmark V2** across 14 physical categories (`nominal`, `glare`, `curved`, `rotations`, `blurred`, `close`, `damaged`, `bright_spots`, `brightness`, `pathological`, `monitor`, `noncompliant`, `shadows`, `lots` up to unresized `4032x3024` `12.2 MP`).
-- **Suite C (`514` images)**: 21-axis optical-physics simulator (`297` cliff positives across `80°` tilt, sub-Nyquist resolution, Poisson shot noise, barrel/cylinder warp, destroyed finders, $C^0$ paper creases, motion/defocus blur, and specular glints + `217` adversarial near-QR negatives).
+Evaluated across **860 independent public real-camera images** (`BoofCV V2` 14 physical categories up to unresized `12.2 MP` `4032x3024`, `ZXing-C++`, `OpenCV`, `rqrr`) and **514 synthetic optical-limit & adversarial negative images** (21 physical sweep axes). See [**`docs/BENCHMARKS.md`**](docs/BENCHMARKS.md) for the complete 14-category and 21-axis breakdown.
 
 | Engine (Paradigm & Weights) | All Real-World Photos (`N=703`) | Suite A Exact (`N=229`) | ZXing `!` Hard (`N=12`) | BoofCV V2 Photos (`N=461`) | BoofCV Multi-QR Instances (`1,153`) | Suite C Physics (`297` / `283` theory) | Non-QR FPR (`N=353`) | Overall `P50` / `P95` (ms) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -194,6 +109,119 @@ Evaluated sequentially on Apple Silicon macOS across:
 
 ---
 
+## Build & Verify
+
+Requires **Rust 1.82+** (zero system libraries required).
+
+```bash
+# 1. Run all 42 unit & integration tests across codec, hal, vision, ffi, and wasm
+cargo test --release --workspace
+
+# 2. Verify #![no_std] core compilation
+cargo check -p qristal-trace -p qristal-hal -p qristal-codec --no-default-features
+
+# 3. Build native CLI (`target/release/qristal`) and C99 FFI libraries (`libqristal_ffi.{dylib,so,dll,a}`)
+cargo build --release -p qristal-cli -p qristal-ffi
+
+# 4. Build WebAssembly SIMD128 binary (`~982 KB` raw / `~348 KB` gzip) for `@qristal/web`
+rustup target add wasm32-unknown-unknown
+RUSTFLAGS="-C target-feature=+simd128" \
+  cargo build --profile wasm-release --target wasm32-unknown-unknown -p qristal-wasm
+cp target/wasm32-unknown-unknown/wasm-release/qristal_wasm.wasm packages/web/wasm/qristal_wasm.wasm
+```
+
+---
+
+## Quick Start
+
+### 1. Rust (`qristal-vision` & `qristal-codec`)
+
+```rust
+use qristal_codec::{encode_str, EcLevel, EncodeOptions};
+use qristal_hal::{BudgetPolicy, ImageView, PixelFormat, StdClock};
+use qristal_vision::{DecodeConfig, VisionEngine};
+
+// Encode an ISO/IEC 18004 Model 2 QR symbol (auto minimal version & optimal 8-mask penalty)
+let qr = encode_str("https://github.com/yongsk0066/qristal", EncodeOptions::new(EcLevel::M)).unwrap();
+
+// Decode from any zero-copy strided Gray8 / Rgba8 / Bgra8 / Nv12Y frame
+let mut engine = VisionEngine::new();
+let view = ImageView::with_stride(&gray_pixels, width, height, width, PixelFormat::Gray8).unwrap();
+let cfg = DecodeConfig {
+    budget: BudgetPolicy::realtime_42ms(), // or BudgetPolicy::exhaustive_offline()
+    max_symbols: 8,
+    allow_landmark_fast_path: true,
+};
+let result = engine.decode(view, &cfg, &StdClock::new());
+for sym in &result.symbols {
+    println!("V{}-{:?}: {}", sym.payload.version.0, sym.payload.ec_level, sym.payload.text);
+}
+```
+
+### 2. Web & Node.js (`@qristal/web`)
+
+```ts
+import { QristalWebEngine } from '@qristal/web';
+
+const engine = await QristalWebEngine.create();
+
+// Single Wasm boundary call — supports unresized 12.2 MP photos & 24/60 fps camera streams
+const out = engine.decodeRgba(imageData.data, imageData.width, imageData.height, {
+  deadlineMs: 42,   // 0 = exhaustive offline, 42 = 24 fps realtime camera budget
+  maxSymbols: 1,    // up to 128 for dense multi-QR walls
+});
+
+for (const sym of out.symbols) {
+  console.log(sym.text, sym.corners);
+}
+```
+
+### 3. Native CLI (`qristal`)
+
+```bash
+# Render to terminal Unicode half-blocks, SVG, or Netpbm PGM
+./target/release/qristal encode "Hello, qristal!" --ec Q --out qr.svg
+
+# Scan a PGM/PPM frame with JSON output and optional realtime budget
+./target/release/qristal scan frame.ppm --deadline-ms 42 --max-symbols 16 --json
+```
+
+### 4. C99 FFI (`include/qristal.h`)
+
+```c
+#include "qristal.h"
+
+QristalEngine* eng = qristal_engine_create();
+QristalDecodeResult* res = qristal_decode_image(
+    eng, rgba_ptr, width, height, width * 4,
+    QRISTAL_PIXEL_RGBA8, /*deadline_ms=*/42, /*max_symbols=*/4
+);
+for (size_t i = 0; i < res->symbol_count; ++i) {
+    printf("Decoded [V%u]: %s\n", res->symbols[i].version, res->symbols[i].text_utf8);
+}
+qristal_decode_result_free(res);
+qristal_engine_destroy(eng);
+```
+
+> Complete Web Worker camera recipes, Python/Swift/C++ FFI bindings, and `#![no_std]` embedded clock hooks are provided in [**`docs/INTEGRATION.md`**](docs/INTEGRATION.md).
+
+---
+
+## Documentation
+
+- [**`docs/ARCHITECTURE.md`**](docs/ARCHITECTURE.md) — Mathematical & systems specification of the 4-Pillar Unified Anytime Engine, $C^0$ Hinge Homology, $65 \times 65$ Phase-Locked Surface PDE, and Soft-Decision `OSD-2` Reed-Solomon codec.
+- [**`docs/BENCHMARKS.md`**](docs/BENCHMARKS.md) — Full `1,374`-image evaluation protocol, BoofCV V2 14-category breakdown, and 21-axis optical-physics cliff results.
+- [**`docs/INTEGRATION.md`**](docs/INTEGRATION.md) — Multi-platform integration guide for Rust, Browser/Web Worker/WebGPU, C99/C++/Python/Swift FFI, and CLI batch packs.
+- [**`packages/web/README.md`**](packages/web/README.md) — `@qristal/web` TypeScript API reference and binary wire format.
+- [**`CONTRIBUTING.md`**](CONTRIBUTING.md) · [**`SECURITY.md`**](SECURITY.md) · [**`CHANGELOG.md`**](CHANGELOG.md)
+
+---
+
 ## License
 
-Licensed under either of **Apache License, Version 2.0** or **MIT License** at your option.
+Dual-licensed under either of:
+
+- **Apache License, Version 2.0** ([`LICENSE-APACHE`](LICENSE-APACHE) or <http://www.apache.org/licenses/LICENSE-2.0>)
+- **MIT License** ([`LICENSE-MIT`](LICENSE-MIT) or <http://opensource.org/licenses/MIT>)
+
+at your option.

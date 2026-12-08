@@ -4,8 +4,15 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "Zero-cost diagnostic stage trace contracts for the qristal QR engine"
+repository.workspace = true
+documentation.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Zero-cost #![no_std] diagnostic stage trace contracts for the qristal QR engine"
 
 [features]
 default = []
 std = []
+
+[lints]
+workspace = true

@@ -95,8 +95,10 @@ impl NonRigidWarp {
                 let dy = v - (iy as f32);
                 let r0 = iy * width + ix;
                 let r1 = r0 + width;
-                let top = f32::from(gray[r0]) + (f32::from(gray[r0 + 1]) - f32::from(gray[r0])) * dx;
-                let bot = f32::from(gray[r1]) + (f32::from(gray[r1 + 1]) - f32::from(gray[r1])) * dx;
+                let top =
+                    f32::from(gray[r0]) + (f32::from(gray[r0 + 1]) - f32::from(gray[r0])) * dx;
+                let bot =
+                    f32::from(gray[r1]) + (f32::from(gray[r1 + 1]) - f32::from(gray[r1])) * dx;
                 *dst = (top + (bot - top) * dy + 0.5).clamp(0.0, 255.0) as u8;
             }
         }
@@ -114,10 +116,7 @@ impl NonRigidWarp {
         inv: &[f64; 9],
         side: usize,
     ) -> *const u8 {
-        if !(1..=MAX_SIDE).contains(&side)
-            || width < 2
-            || height < 2
-            || gray.len() < width * height
+        if !(1..=MAX_SIDE).contains(&side) || width < 2 || height < 2 || gray.len() < width * height
         {
             return std::ptr::null();
         }

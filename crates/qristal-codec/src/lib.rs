@@ -4,10 +4,12 @@ extern crate alloc;
 
 pub mod charset;
 pub mod decode;
+#[rustfmt::skip]
 mod eci_sbcs_table;
 #[cfg(feature = "encode")]
 pub mod encode;
 pub mod gf_rs;
+#[rustfmt::skip]
 mod jis_table;
 pub mod tables;
 
@@ -43,7 +45,11 @@ mod tests {
             ("0123456789012345", EcLevel::L, None),
             ("HTTPS://QRISTAL.DEV/API-V1", EcLevel::Q, None),
             ("안녕하세요 qristal 순수 Rust 엔진 🚀", EcLevel::H, None),
-            ("VERSION-40-GOLAY-AND-MULTI-BLOCK-TEST", EcLevel::M, Version::new(40)),
+            (
+                "VERSION-40-GOLAY-AND-MULTI-BLOCK-TEST",
+                EcLevel::M,
+                Version::new(40),
+            ),
         ];
         for (msg, ec, ver) in cases {
             let enc = encode_str(
@@ -64,7 +70,9 @@ mod tests {
             assert_eq!(dec.mask, enc.mask);
 
             // Verify Analysis-by-Synthesis exact matrix re-projection
-            let synth = synthesize_exact_matrix(&dec.data_codewords, dec.version, dec.ec_level, dec.mask).unwrap();
+            let synth =
+                synthesize_exact_matrix(&dec.data_codewords, dec.version, dec.ec_level, dec.mask)
+                    .unwrap();
             assert_eq!(synth, enc.modules);
         }
     }
@@ -121,7 +129,8 @@ mod tests {
             grid.llr[idx] = if grid.llr[idx] < 0.0 { 0.7 } else { -0.7 };
         }
 
-        let dec = decode_soft_grid(&grid, true).expect("OSD-2 should recover 26 byte errors on t=8");
+        let dec =
+            decode_soft_grid(&grid, true).expect("OSD-2 should recover 26 byte errors on t=8");
         assert_eq!(dec.text, "OSD2-BEYOND-BOUND");
         assert_eq!(dec.rs_blocks[0].method, "binary-osd2");
         assert_eq!(dec.total_rs_errors_corrected, 26);
@@ -137,7 +146,11 @@ mod tests {
 
     #[test]
     fn mirrored_transposed_grid_decodes_cleanly() {
-        let enc = encode_str("https://qristal.dev/mirror-symmetry", EncodeOptions::default()).unwrap();
+        let enc = encode_str(
+            "https://qristal.dev/mirror-symmetry",
+            EncodeOptions::default(),
+        )
+        .unwrap();
         let grid = grid_from_encoded(&enc);
         let n = grid.size;
         let mut t_llr = alloc::vec![0.0_f32; n * n];
@@ -148,7 +161,8 @@ mod tests {
         }
         let mirrored = SoftGrid::new(n, t_llr).unwrap();
         assert!(probe_format_plausibility(&mirrored));
-        let dec = decode_soft_grid(&mirrored, true).expect("mirrored QR should decode via §6.10 transpose");
+        let dec = decode_soft_grid(&mirrored, true)
+            .expect("mirrored QR should decode via §6.10 transpose");
         assert_eq!(dec.text, "https://qristal.dev/mirror-symmetry");
     }
 }

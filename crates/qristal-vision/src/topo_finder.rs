@@ -40,13 +40,11 @@ fn cross2(o: Pt, a: Pt, b: Pt) -> f64 {
     (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x)
 }
 
-fn convex_hull(points: &mut Vec<Pt>) -> Vec<Pt> {
+fn convex_hull(points: &mut [Pt]) -> Vec<Pt> {
     if points.len() <= 3 {
-        return points.clone();
+        return points.to_vec();
     }
-    points.sort_by(|a, b| {
-        a.x.total_cmp(&b.x).then_with(|| a.y.total_cmp(&b.y))
-    });
+    points.sort_by(|a, b| a.x.total_cmp(&b.x).then_with(|| a.y.total_cmp(&b.y)));
     let mut lower: Vec<Pt> = Vec::with_capacity(points.len());
     for &p in points.iter() {
         while lower.len() >= 2 && cross2(lower[lower.len() - 2], lower[lower.len() - 1], p) <= 0.0 {
@@ -365,7 +363,10 @@ impl TopoState {
         let mut sheet_counts: Vec<(usize, usize)> = Vec::new();
         for c in &best_by_ring {
             if c.white_sheet_id > 0 {
-                if let Some(slot) = sheet_counts.iter_mut().find(|(id, _)| *id == c.white_sheet_id) {
+                if let Some(slot) = sheet_counts
+                    .iter_mut()
+                    .find(|(id, _)| *id == c.white_sheet_id)
+                {
                     slot.1 += 1;
                 } else {
                     sheet_counts.push((c.white_sheet_id, 1));
@@ -420,10 +421,22 @@ impl TopoState {
             }
 
             let mut corners = [
-                Pt { x: min_x[rid] as f64, y: min_y[rid] as f64 },
-                Pt { x: max_x[rid] as f64, y: min_y[rid] as f64 },
-                Pt { x: max_x[rid] as f64, y: max_y[rid] as f64 },
-                Pt { x: min_x[rid] as f64, y: max_y[rid] as f64 },
+                Pt {
+                    x: min_x[rid] as f64,
+                    y: min_y[rid] as f64,
+                },
+                Pt {
+                    x: max_x[rid] as f64,
+                    y: min_y[rid] as f64,
+                },
+                Pt {
+                    x: max_x[rid] as f64,
+                    y: max_y[rid] as f64,
+                },
+                Pt {
+                    x: min_x[rid] as f64,
+                    y: max_y[rid] as f64,
+                },
             ];
             let hull = convex_hull(&mut boundary);
             if let Some(quad) = reduce_hull_to_quad(hull) {

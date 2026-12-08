@@ -14,7 +14,17 @@ members = [
 version = "0.2.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
-rust-version = "1.78"
+rust-version = "1.82"
+repository = "https://github.com/yongsk0066/qristal"
+documentation = "https://github.com/yongsk0066/qristal/tree/main/docs"
+keywords = ["qrcode", "qr", "computer-vision", "reed-solomon", "wasm"]
+categories = ["computer-vision", "encoding", "multimedia::images", "no-std", "wasm"]
+
+[workspace.lints.clippy]
+needless_range_loop = "allow"
+too_many_arguments = "allow"
+type_complexity = "allow"
+large_enum_variant = "allow"
 
 [profile.release]
 opt-level = 3

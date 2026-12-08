@@ -479,7 +479,12 @@ impl PyramidArena {
                 self.raw_quart.resize(qpix, 0);
                 self.raw_bin_quart.resize(qpix, 255);
                 self.raw_thr_quart.resize(qpix, 128.0);
-                downsample_2x2_box(&self.raw_half, &mut self.scratch_u8, self.half_w, self.half_h);
+                downsample_2x2_box(
+                    &self.raw_half,
+                    &mut self.scratch_u8,
+                    self.half_w,
+                    self.half_h,
+                );
                 super::rescue::denoise_3x3(
                     &self.scratch_u8,
                     &mut self.scratch_u16,
@@ -645,7 +650,12 @@ impl PyramidArena {
                 self.ret_quart.resize(qpix, 0);
                 self.ret_bin_quart.resize(qpix, 255);
                 self.ret_thr_quart.resize(qpix, 128.0);
-                downsample_2x2_box(&self.ret_half, &mut self.ret_quart, self.half_w, self.half_h);
+                downsample_2x2_box(
+                    &self.ret_half,
+                    &mut self.ret_quart,
+                    self.half_w,
+                    self.half_h,
+                );
                 self.grid.apply(
                     &self.ret_quart,
                     self.quart_w,
@@ -885,9 +895,9 @@ impl PyramidArena {
                     if sc <= best_sc {
                         continue;
                     }
-                    let too_close = chosen.iter().any(|&(px, py, _)| {
-                        px.abs_diff(cx) <= 4 && py.abs_diff(cy) <= 4
-                    });
+                    let too_close = chosen
+                        .iter()
+                        .any(|&(px, py, _)| px.abs_diff(cx) <= 4 && py.abs_diff(cy) <= 4);
                     if !too_close {
                         best_sc = sc;
                         best_xy = Some((cx, cy));

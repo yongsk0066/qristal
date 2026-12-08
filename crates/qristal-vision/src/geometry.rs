@@ -113,9 +113,10 @@ pub fn combine_finder_evidence(
         if rw < 5.0 {
             continue;
         }
-        if let Some(ex) = cands.iter_mut().find(|e| {
-            (e.cx - rx).hypot(e.cy - ry) < e.size.max(rw) * 0.38
-        }) {
+        if let Some(ex) = cands
+            .iter_mut()
+            .find(|e| (e.cx - rx).hypot(e.cy - ry) < e.size.max(rw) * 0.38)
+        {
             ex.run_confirmed = true;
             ex.score = (ex.score + 0.12).min(1.0);
         } else {
@@ -216,7 +217,11 @@ pub fn estimate_pose_modules(tl: &FinderObs, tr: &FinderObs, bl: &FinderObs) -> 
                 return s;
             }
         }
-        if f.size >= 1.5 { f.size } else { avg_s }
+        if f.size >= 1.5 {
+            f.size
+        } else {
+            avg_s
+        }
     };
 
     let mod_u = (u_len * 7.0) / (side(tl, true) * side(tr, true)).sqrt().max(1.0);
@@ -346,7 +351,10 @@ pub fn rank_three_finder_poses(
         };
 
         let mod_u = (u_len * 7.0) / (dir_side(&tl, true) * dir_side(&tr, true)).sqrt().max(1.0);
-        let mod_v = (v_len * 7.0) / (dir_side(&tl, false) * dir_side(&bl, false)).sqrt().max(1.0);
+        let mod_v = (v_len * 7.0)
+            / (dir_side(&tl, false) * dir_side(&bl, false))
+                .sqrt()
+                .max(1.0);
         let est_mods = 0.5 * (mod_u + mod_v) + 7.0;
         // Reject impossible tiny-dust/Moiré spans (`> 190` modules exceeds ISO V40 `177x177`!)
         if !(16.5..=190.0).contains(&est_mods) || mod_u > 195.0 || mod_v > 195.0 {
@@ -369,9 +377,8 @@ pub fn rank_three_finder_poses(
             let mid_ref = 0.5 * (dark_ref + light_ref);
             let sgn = if contrast >= 0.0 { 1.0 } else { -1.0 };
             let abs_c = contrast.abs().max(8.0);
-            let norm_l = |val: f64| -> f64 {
-                (0.5 + ((val - mid_ref) * sgn) / abs_c).clamp(-0.25, 1.25)
-            };
+            let norm_l =
+                |val: f64| -> f64 { (0.5 + ((val - mid_ref) * sgn) / abs_c).clamp(-0.25, 1.25) };
 
             // Outward `-5.0` module quiet-zone strips along both legs
             let qz_fv = 5.0 / mod_v.max(14.0);
@@ -551,13 +558,11 @@ pub fn select_top_three_finder_poses_with_frame(
                 } else {
                     cos_a * 0.75
                 };
-                let sc = (pose.tl.score + pose.tr.score + pose.bl.score)
-                    + q_bonus
-                    + r_bonus
-                    + s0 * 0.22
-                    - ortho_pen
-                    - (max_s / min_s - 1.0) * 0.28
-                    - (aspect - 1.0) * 0.18;
+                let sc =
+                    (pose.tl.score + pose.tr.score + pose.bl.score) + q_bonus + r_bonus + s0 * 0.22
+                        - ortho_pen
+                        - (max_s / min_s - 1.0) * 0.28
+                        - (aspect - 1.0) * 0.18;
                 scored.push((sc, pose, alt_pose, margin));
             }
         }
@@ -578,7 +583,10 @@ pub fn select_top_three_finder_poses_with_frame(
     out
 }
 
-pub fn select_top_three_finder_poses(cands: &[FinderObs], max_poses: usize) -> Vec<ThreeFinderPose> {
+pub fn select_top_three_finder_poses(
+    cands: &[FinderObs],
+    max_poses: usize,
+) -> Vec<ThreeFinderPose> {
     select_top_three_finder_poses_with_frame(cands, None, max_poses)
 }
 
@@ -869,9 +877,7 @@ pub fn measure_rectified_version(rectified: &[u8], geom: RectifiedGeom) -> Optio
     };
 
     match (count_line(true), count_line(false)) {
-        (Some(mh), Some(mv)) if (mh - mv).abs() <= 5.0 => {
-            Some(closest_qr_version(0.5 * (mh + mv)))
-        }
+        (Some(mh), Some(mv)) if (mh - mv).abs() <= 5.0 => Some(closest_qr_version(0.5 * (mh + mv))),
         _ => None,
     }
 }
@@ -953,7 +959,10 @@ fn collect_subpixel_edge_points(
     if el < 2.0 {
         return;
     }
-    let mid = (0.5 * (edge_start.0 + edge_end.0), 0.5 * (edge_start.1 + edge_end.1));
+    let mid = (
+        0.5 * (edge_start.0 + edge_end.0),
+        0.5 * (edge_start.1 + edge_end.1),
+    );
     let mut nx = -ey / el;
     let mut ny = ex / el;
     if nx * (finder_center.0 - mid.0) + ny * (finder_center.1 - mid.1) < 0.0 {
@@ -1153,8 +1162,8 @@ pub fn is_valid_candidate_quad(
     }
     let para_area = (top.0 * left.1 - top.1 * left.0).abs();
     let diag = (p4.0 - p1.0, p4.1 - p1.1);
-    let quad_area = 0.5
-        * ((top.0 * diag.1 - top.1 * diag.0).abs() + (diag.0 * left.1 - diag.1 * left.0).abs());
+    let quad_area =
+        0.5 * ((top.0 * diag.1 - top.1 * diag.0).abs() + (diag.0 * left.1 - diag.1 * left.0).abs());
     quad_area >= 0.22 * para_area && quad_area <= 3.2 * para_area
 }
 
@@ -1308,15 +1317,21 @@ pub fn refine_outer_quad_by_projection_with_budget(
     };
 
     let p1 = accept_anchor(
-        top_line.zip(left_line).and_then(|(t, l)| intersect_lines_2d(t, l)),
+        top_line
+            .zip(left_line)
+            .and_then(|(t, l)| intersect_lines_2d(t, l)),
         init_p1,
     );
     let p2 = accept_anchor(
-        top_line.zip(right_line).and_then(|(t, r)| intersect_lines_2d(t, r)),
+        top_line
+            .zip(right_line)
+            .and_then(|(t, r)| intersect_lines_2d(t, r)),
         init_p2,
     );
     let p3 = accept_anchor(
-        left_line.zip(bot_line).and_then(|(l, b)| intersect_lines_2d(l, b)),
+        left_line
+            .zip(bot_line)
+            .and_then(|(l, b)| intersect_lines_2d(l, b)),
         init_p3,
     );
 
@@ -1912,12 +1927,18 @@ pub fn try_landmark_fast_path(
         try_homs.push(seed_hom);
 
         for hom in try_homs {
-            for (du, dv) in [(0.0_f64, 0.0_f64), (-0.18, 0.0), (0.18, 0.0), (0.0, -0.18), (0.0, 0.18)]
-            {
+            for (du, dv) in [
+                (0.0_f64, 0.0_f64),
+                (-0.18, 0.0),
+                (0.18, 0.0),
+                (0.0, -0.18),
+                (0.0, 0.18),
+            ] {
                 let mut raw_mod = vec![0.0_f32; n * n];
                 let mut oob = false;
                 for r in 0..n {
-                    let ry = hom.geom.content_offset + (r as f64 + 0.5 + dv) * hom.geom.module_pitch;
+                    let ry =
+                        hom.geom.content_offset + (r as f64 + 0.5 + dv) * hom.geom.module_pitch;
                     for c in 0..n {
                         let rx =
                             hom.geom.content_offset + (c as f64 + 0.5 + du) * hom.geom.module_pitch;
@@ -1983,7 +2004,8 @@ pub fn try_landmark_fast_path(
                         let hi = t_hi[ty * txc + tx];
                         let mid = 0.5 * (lo + hi);
                         let hs = (0.5 * (hi - lo)).max(3.0);
-                        llr[r * n + c] = (((raw_mod[r * n + c] - mid) / hs) * 6.0).clamp(-20.0, 20.0);
+                        llr[r * n + c] =
+                            (((raw_mod[r * n + c] - mid) / hs) * 6.0).clamp(-20.0, 20.0);
                     }
                 }
                 let Some(soft) = SoftGrid::new(n, llr) else {
@@ -2086,7 +2108,11 @@ pub fn try_nyquist_direct_lattice(
 
     let v0 = pose.est_version.0;
     let mut cand_vs = Vec::new();
-    let deltas: &[i16] = if v0 >= 15 { &[0, -1, 1] } else { &[0, -1, 1, -2, 2] };
+    let deltas: &[i16] = if v0 >= 15 {
+        &[0, -1, 1]
+    } else {
+        &[0, -1, 1, -2, 2]
+    };
     for &dv in deltas {
         let vn = (v0 as i16 + dv).clamp(1, 40) as u8;
         let v = Version(vn);
@@ -2261,7 +2287,7 @@ pub fn try_exact_integer_pixel_qr(
     height: usize,
 ) -> Option<(DecodedQrPayload, PlanarHomography, SoftGrid)> {
     let min_dim = width.min(height);
-    if min_dim < 21 || min_dim > 192 {
+    if !(21..=192).contains(&min_dim) {
         return None;
     }
     let mut sum = 0u64;
@@ -2355,7 +2381,8 @@ pub fn try_exact_integer_pixel_qr(
                             avg_finder_px: 7.0 * p,
                             est_version: ver,
                         };
-                        if let Some(hom) = build_planar_homography(&dummy_pose, ver, Some(q), None) {
+                        if let Some(hom) = build_planar_homography(&dummy_pose, ver, Some(q), None)
+                        {
                             return Some((dec, hom, soft));
                         }
                     }
@@ -2394,12 +2421,9 @@ pub fn build_two_finder_homographies(cands: &[FinderObs]) -> Vec<PlanarHomograph
             let mod_px = (avg_s / 7.0).max(1.2);
 
             // Hypothesis 1 & 2: `(A, B)` is an axis-aligned leg `(TL, TR)` or `(TR, TL)`
-            for (tl_f, other_f, is_horiz_leg) in [
-                (a, b, true),
-                (b, a, true),
-                (a, b, false),
-                (b, a, false),
-            ] {
+            for (tl_f, other_f, is_horiz_leg) in
+                [(a, b, true), (b, a, true), (a, b, false), (b, a, false)]
+            {
                 let leg_x = other_f.cx - tl_f.cx;
                 let leg_y = other_f.cy - tl_f.cy;
                 let leg_len = leg_x.hypot(leg_y);
@@ -2481,7 +2505,8 @@ pub fn build_two_finder_homographies(cands: &[FinderObs]) -> Vec<PlanarHomograph
                 let dx = tr_f.cx - bl_f.cx;
                 let dy = tr_f.cy - bl_f.cy;
                 let diag_len = dx.hypot(dy);
-                let est_v = closest_qr_version(diag_len / (core::f64::consts::SQRT_2 * mod_px) + 7.0);
+                let est_v =
+                    closest_qr_version(diag_len / (core::f64::consts::SQRT_2 * mod_px) + 7.0);
                 // Rotate `(dx, dy)` by `+45°` to get `u_dir` and `+135°` to get `v_dir` in screen coords
                 let inv_d = 1.0 / (diag_len * core::f64::consts::SQRT_2).max(1e-6);
                 let u_dir = ((dx - dy) * inv_d, (dy + dx) * inv_d);
@@ -2615,7 +2640,8 @@ pub fn probe_local_finder_golay_version(
             samp(px, py)
         };
         let dark = (map_s(3.5, 3.5)? + map_s(2.6, 3.5)? + map_s(4.4, 3.5)?) / 3.0;
-        let light = (map_s(1.5, 3.5)? + map_s(5.5, 3.5)? + map_s(3.5, 1.5)? + map_s(3.5, 5.5)?) * 0.25;
+        let light =
+            (map_s(1.5, 3.5)? + map_s(5.5, 3.5)? + map_s(3.5, 1.5)? + map_s(3.5, 5.5)?) * 0.25;
         if light - dark < 16.0 {
             return None;
         }
@@ -2692,10 +2718,8 @@ pub fn probe_local_finder_golay_version(
         }
         let min_e = e1.min(e2);
         let sc = (sc1 + sc2).max(sc1 * 1.45).max(sc2 * 1.45);
-        if min_e <= 2 && sc >= 13.5 {
-            if best.is_none_or(|(_, b_sc)| sc > b_sc) {
-                best = Some((ver, sc));
-            }
+        if min_e <= 2 && sc >= 13.5 && best.is_none_or(|(_, b_sc)| sc > b_sc) {
+            best = Some((ver, sc));
         }
     }
     best.map(|(v, _)| v)
@@ -2893,7 +2917,10 @@ pub fn estimate_collinear_radial_seed(
     let p2 = dist_pt(map_homography(&inv12, nf, 0.0)?, best_k1);
     let p4 = dist_pt(map_homography(&inv12, nf, nf)?, best_k1);
     let p3 = dist_pt(map_homography(&inv12, 0.0, nf)?, best_k1);
-    if ![p1, p2, p4, p3].iter().all(|p| p.0.is_finite() && p.1.is_finite()) {
+    if ![p1, p2, p4, p3]
+        .iter()
+        .all(|p| p.0.is_finite() && p.1.is_finite())
+    {
         return None;
     }
     Some((best_k1, ver, [p1, p2, p4, p3]))
@@ -2939,8 +2966,13 @@ impl TpsModel {
                 pair_cnt += 1;
             }
         }
-        let scale_lambda =
-            lambda_coeff * (if pair_cnt > 0 { mean_r2 / (pair_cnt as f64) } else { 1.0 }).max(1.0);
+        let scale_lambda = lambda_coeff
+            * (if pair_cnt > 0 {
+                mean_r2 / (pair_cnt as f64)
+            } else {
+                1.0
+            })
+            .max(1.0);
 
         for i in 0..k {
             let (ui, vi) = knots[i].0;
@@ -3083,9 +3115,21 @@ fn solve_timing_bridge_2d(
 
     for si in 0..steps {
         let kf = (8 + si) as f64;
-        let p0 = if horiz { tps.eval(kf, 6.5) } else { tps.eval(6.5, kf) };
-        let p_l = if horiz { tps.eval(kf + 0.5, 6.5) } else { tps.eval(6.5, kf + 0.5) };
-        let p_t = if horiz { tps.eval(kf, 7.0) } else { tps.eval(7.0, kf) };
+        let p0 = if horiz {
+            tps.eval(kf, 6.5)
+        } else {
+            tps.eval(6.5, kf)
+        };
+        let p_l = if horiz {
+            tps.eval(kf + 0.5, 6.5)
+        } else {
+            tps.eval(6.5, kf + 0.5)
+        };
+        let p_t = if horiz {
+            tps.eval(kf, 7.0)
+        } else {
+            tps.eval(7.0, kf)
+        };
         base_x[si] = p0.0;
         base_y[si] = p0.1;
         j_lx[si] = (p_l.0 - p0.0) * 2.0;
@@ -3289,12 +3333,10 @@ pub fn build_biharmonic_tps_grid(
             mb_h = mb_h.max(hb.dl_by_mod[k].hypot(hb.dt_by_mod[k]));
             mb_v = mb_v.max(vb.dl_by_mod[k].hypot(vb.dt_by_mod[k]));
         }
-        let refined = TpsModel::fit(knots, 0.010).unwrap_or_else(|| {
-            TpsModel {
-                knots: base_tps.knots.clone(),
-                wx: base_tps.wx.clone(),
-                wy: base_tps.wy.clone(),
-            }
+        let refined = TpsModel::fit(knots, 0.010).unwrap_or_else(|| TpsModel {
+            knots: base_tps.knots.clone(),
+            wx: base_tps.wx.clone(),
+            wy: base_tps.wy.clone(),
         });
         (refined, Some(hb), Some(vb), mb_h, mb_v)
     } else {
@@ -3334,8 +3376,7 @@ pub fn build_biharmonic_tps_grid(
 
             if is_dev_v && mv > 8.0 && mu > 7.0 && mu < nf - 7.0 {
                 if let Some(ref hb) = h_bridge {
-                    let aln_dist = align_mod_opt
-                        .map_or(99.0, |(ax, ay)| (mu - ax).hypot(mv - ay));
+                    let aln_dist = align_mod_opt.map_or(99.0, |(ax, ay)| (mu - ax).hypot(mv - ay));
                     let aln_mask = ((aln_dist - 2.5) / 7.5).clamp(0.0, 1.0);
                     let v_ramp = ((mv - 6.5) / 10.0).clamp(0.0, 1.0) * aln_mask;
                     if v_ramp > 0.05 {
@@ -3354,8 +3395,7 @@ pub fn build_biharmonic_tps_grid(
                 }
             } else if is_dev_u && mu > 8.0 && mv > 7.0 && mv < nf - 7.0 {
                 if let Some(ref vb) = v_bridge {
-                    let aln_dist = align_mod_opt
-                        .map_or(99.0, |(ax, ay)| (mu - ax).hypot(mv - ay));
+                    let aln_dist = align_mod_opt.map_or(99.0, |(ax, ay)| (mu - ax).hypot(mv - ay));
                     let aln_mask = ((aln_dist - 2.5) / 7.5).clamp(0.0, 1.0);
                     let u_ramp = ((mu - 6.5) / 10.0).clamp(0.0, 1.0) * aln_mask;
                     if u_ramp > 0.05 {
@@ -3400,7 +3440,11 @@ fn ensure_ccw_quad(q: [Point2f; 4]) -> [Point2f; 4] {
     let cx = 0.25 * (q[0].x + q[1].x + q[2].x + q[3].x);
     let cy = 0.25 * (q[0].y + q[1].y + q[2].y + q[3].y);
     let mut arr = q;
-    arr.sort_by(|a, b| (a.y - cy).atan2(a.x - cx).total_cmp(&(b.y - cy).atan2(b.x - cx)));
+    arr.sort_by(|a, b| {
+        (a.y - cy)
+            .atan2(a.x - cx)
+            .total_cmp(&(b.y - cy).atan2(b.x - cx))
+    });
     arr
 }
 
@@ -3488,10 +3532,22 @@ pub fn is_spatially_distinct_quad(existing: &[[Point2f; 4]], cand: [Point2f; 4])
 
 pub fn quad_to_points(q: [(f64, f64); 4]) -> [Point2f; 4] {
     [
-        Point2f { x: q[0].0, y: q[0].1 },
-        Point2f { x: q[1].0, y: q[1].1 },
-        Point2f { x: q[2].0, y: q[2].1 },
-        Point2f { x: q[3].0, y: q[3].1 },
+        Point2f {
+            x: q[0].0,
+            y: q[0].1,
+        },
+        Point2f {
+            x: q[1].0,
+            y: q[1].1,
+        },
+        Point2f {
+            x: q[2].0,
+            y: q[2].1,
+        },
+        Point2f {
+            x: q[3].0,
+            y: q[3].1,
+        },
     ]
 }
 

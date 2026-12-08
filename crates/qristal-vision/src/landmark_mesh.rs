@@ -298,7 +298,8 @@ fn build_two_finder_seed_homography(
             ((second.cx, second.cy), to_r(cx_b, cy_b)),
         ]);
         let frac_7 = (7.0 / nf).clamp(0.05, 0.45);
-        let lerp2 = |a: (f64, f64), b: (f64, f64), t: f64| (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
+        let lerp2 =
+            |a: (f64, f64), b: (f64, f64), t: f64| (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
         match role {
             TwoFinderRole::TlTr => {
                 corrs.push((p1, to_r(0.0, 0.0)));
@@ -559,7 +560,9 @@ pub fn propose_two_finder_poses(
                 let mut score = f1.score
                     + f2.score
                     + 0.65
-                        * f64::from(u8::from(f1.corners.is_some()) + u8::from(f2.corners.is_some()))
+                        * f64::from(
+                            u8::from(f1.corners.is_some()) + u8::from(f2.corners.is_some()),
+                        )
                     - 1.15 * (size_ratio - 1.0).min(1.8);
                 if golay_opt.is_some() {
                     score += 1.6;
@@ -664,8 +667,15 @@ pub fn refine_two_finder_pose_in_camera_space(
     budget: Option<&BudgetTracker<'_>>,
 ) -> Option<(PlanarHomography, Option<((f64, f64), (f64, f64))>)> {
     let (u_dir, v_dir) = two_finder_axes(pose);
-    let seed =
-        build_two_finder_seed_homography(&pose.first, &pose.second, pose.role, u_dir, v_dir, ver, &[])?;
+    let seed = build_two_finder_seed_homography(
+        &pose.first,
+        &pose.second,
+        pose.role,
+        u_dir,
+        v_dir,
+        ver,
+        &[],
+    )?;
 
     // 1. Camera-space topological alignment ring search (`+-8.5` modules) across `V2..V40`
     let mut locked_corrs: Vec<((f64, f64), (f64, f64))> = Vec::new();
@@ -817,9 +827,7 @@ where
     for (ri, &ay_u8) in centers.iter().enumerate() {
         for (ci, &ax_u8) in centers.iter().enumerate() {
             // Skip the 3 corners overlapping `TL`, `TR`, `BL` finder patterns
-            if (ri == 0 && ci == 0)
-                || (ri == 0 && ci + 1 == k_len)
-                || (ri + 1 == k_len && ci == 0)
+            if (ri == 0 && ci == 0) || (ri == 0 && ci + 1 == k_len) || (ri + 1 == k_len && ci == 0)
             {
                 continue;
             }
@@ -1057,8 +1065,7 @@ where
     let Some((tl_c, tl_s)) = map_mod(3.5, 3.5).zip(map_mod(1.5, 1.5)) else {
         return -1.0;
     };
-    let Some((tr_c, bl_c)) = map_mod(n as f64 - 3.5, 3.5).zip(map_mod(3.5, n as f64 - 3.5))
-    else {
+    let Some((tr_c, bl_c)) = map_mod(n as f64 - 3.5, 3.5).zip(map_mod(3.5, n as f64 - 3.5)) else {
         return -1.0;
     };
     let (Some(d0), Some(d1), Some(d2), Some(l0)) = (
@@ -1417,13 +1424,21 @@ where
     for (si, &k) in k_list.iter().enumerate() {
         let kf = k as f64;
         let (Some(p0), Some(pl), Some(pt)) = (
-            if horiz { map_mod(kf, 6.5) } else { map_mod(6.5, kf) },
+            if horiz {
+                map_mod(kf, 6.5)
+            } else {
+                map_mod(6.5, kf)
+            },
             if horiz {
                 map_mod(kf + 0.5, 6.5)
             } else {
                 map_mod(6.5, kf + 0.5)
             },
-            if horiz { map_mod(kf, 7.0) } else { map_mod(7.0, kf) },
+            if horiz {
+                map_mod(kf, 7.0)
+            } else {
+                map_mod(7.0, kf)
+            },
         ) else {
             return empty;
         };
@@ -1915,7 +1930,8 @@ pub fn build_unified_landmark_mesh(
         detect_camera_space_alignments(ver, eval_initial_chart, gray, width, height, search_rad);
 
     // 2. 2D Viterbi Timing Bridges (`row 6.5` & `col 6.5`) + Crease Kink Discovery
-    let h_track = trace_timing_bridge_on_chart(&eval_initial_chart, gray, width, height, qr_size, true);
+    let h_track =
+        trace_timing_bridge_on_chart(&eval_initial_chart, gray, width, height, qr_size, true);
     let v_track =
         trace_timing_bridge_on_chart(&eval_initial_chart, gray, width, height, qr_size, false);
 

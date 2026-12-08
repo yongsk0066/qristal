@@ -152,7 +152,8 @@ fn calibrate_raw_modules_to_llr(
                 let hi = tile_light[ty * tx_cnt + tx];
                 let mid = 0.5 * (lo + hi);
                 let half_span = (0.5 * (hi - lo)).max(2.0);
-                norm[r * qr_size + c] = ((raw_mod[r * qr_size + c] - mid) / half_span).clamp(-2.5, 2.5);
+                norm[r * qr_size + c] =
+                    ((raw_mod[r * qr_size + c] - mid) / half_span).clamp(-2.5, 2.5);
             }
         }
 
@@ -405,17 +406,21 @@ fn sample_synthesis_macroblock_llr(rectified: &[u8], geom: RectifiedGeom) -> Opt
 
     let mut raw_mod = vec![0.0_f32; qr_size * qr_size];
     for r in 0..qr_size {
-        let fy = ((r as f64 + 0.5) / (qr_size as f64) * (MB as f64) - 0.5).clamp(0.0, (MB - 1) as f64);
+        let fy =
+            ((r as f64 + 0.5) / (qr_size as f64) * (MB as f64) - 0.5).clamp(0.0, (MB - 1) as f64);
         let y0 = (fy.floor() as usize).min(MB - 2);
         let ty = fy - y0 as f64;
         for c in 0..qr_size {
-            let fx = ((c as f64 + 0.5) / (qr_size as f64) * (MB as f64) - 0.5).clamp(0.0, (MB - 1) as f64);
+            let fx = ((c as f64 + 0.5) / (qr_size as f64) * (MB as f64) - 0.5)
+                .clamp(0.0, (MB - 1) as f64);
             let x0 = (fx.floor() as usize).min(MB - 2);
             let tx = fx - x0 as f64;
             let du = (mb_du[y0 * MB + x0] * (1.0 - tx) + mb_du[y0 * MB + x0 + 1] * tx) * (1.0 - ty)
-                + (mb_du[(y0 + 1) * MB + x0] * (1.0 - tx) + mb_du[(y0 + 1) * MB + x0 + 1] * tx) * ty;
+                + (mb_du[(y0 + 1) * MB + x0] * (1.0 - tx) + mb_du[(y0 + 1) * MB + x0 + 1] * tx)
+                    * ty;
             let dv = (mb_dv[y0 * MB + x0] * (1.0 - tx) + mb_dv[y0 * MB + x0 + 1] * tx) * (1.0 - ty)
-                + (mb_dv[(y0 + 1) * MB + x0] * (1.0 - tx) + mb_dv[(y0 + 1) * MB + x0 + 1] * tx) * ty;
+                + (mb_dv[(y0 + 1) * MB + x0] * (1.0 - tx) + mb_dv[(y0 + 1) * MB + x0 + 1] * tx)
+                    * ty;
             let px = geom.content_offset + (c as f64 + 0.5 + du) * geom.module_pitch;
             let py = geom.content_offset + (r as f64 + 0.5 + dv) * geom.module_pitch;
             raw_mod[r * qr_size + c] = sample_bilinear(rectified, geom.output_size, px, py);
@@ -448,7 +453,11 @@ fn sample_dynamic_timing_grid_llr(rectified: &[u8], geom: RectifiedGeom) -> Opti
         let want_dark = c % 2 == 0;
         let base_x = col_x[c];
         let mut best_x = base_x;
-        let mut best_v = if want_dark { f32::INFINITY } else { f32::NEG_INFINITY };
+        let mut best_v = if want_dark {
+            f32::INFINITY
+        } else {
+            f32::NEG_INFINITY
+        };
         for s in [-0.32_f64, -0.16, 0.0, 0.16, 0.32] {
             let cx = base_x + s * geom.module_pitch;
             let lum = sample_bilinear(rectified, geom.output_size, cx, y_t);
@@ -463,7 +472,11 @@ fn sample_dynamic_timing_grid_llr(rectified: &[u8], geom: RectifiedGeom) -> Opti
         let want_dark = r % 2 == 0;
         let base_y = row_y[r];
         let mut best_y = base_y;
-        let mut best_v = if want_dark { f32::INFINITY } else { f32::NEG_INFINITY };
+        let mut best_v = if want_dark {
+            f32::INFINITY
+        } else {
+            f32::NEG_INFINITY
+        };
         for s in [-0.32_f64, -0.16, 0.0, 0.16, 0.32] {
             let cy = base_y + s * geom.module_pitch;
             let lum = sample_bilinear(rectified, geom.output_size, x_t, cy);
@@ -874,7 +887,7 @@ pub fn evaluate_rectified_samplers(
                         let (hm_sc, _) = hg.structure_match_ratio(0.2);
                         if hm_sc >= st_m {
                             top_hinges.push((hm_sc, hg));
-                            top_hinges.sort_by(|a, b| b.0.cmp(&a.0));
+                            top_hinges.sort_by_key(|item| core::cmp::Reverse(item.0));
                             top_hinges.truncate(2);
                         }
                     }

@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+repository.workspace = true
+documentation.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "Stable C99 ABI (cdylib / staticlib) for qristal across Linux, Windows, and macOS"
 
 [lib]
@@ -14,3 +18,6 @@ qristal-trace = { path = "../qristal-trace", features = ["std"] }
 qristal-hal = { path = "../qristal-hal", features = ["std"] }
 qristal-codec = { path = "../qristal-codec", features = ["std", "decode", "encode"] }
 qristal-vision = { path = "../qristal-vision", features = ["std"] }
+
+[lints]
+workspace = true

@@ -4,7 +4,9 @@ use std::io::{self, BufWriter, Write};
 use std::process;
 
 use qristal_codec::{encode_str, EcLevel, EncodeOptions, Version};
-use qristal_hal::{BudgetPolicy, ImageView, NativeWorkStealingPool, ParallelPool, PixelFormat, StdClock};
+use qristal_hal::{
+    BudgetPolicy, ImageView, NativeWorkStealingPool, ParallelPool, PixelFormat, StdClock,
+};
 use qristal_vision::{DecodeConfig, VisionDecodeResult, VisionEngine};
 
 fn json_escape(s: &str) -> String {
@@ -219,13 +221,20 @@ fn cmd_encode(args: &[String]) -> i32 {
                 return 1;
             }
         }
-        println!("wrote {path} (V{}, {}x{})", enc.version.0, enc.size, enc.size);
+        println!(
+            "wrote {path} (V{}, {}x{})",
+            enc.version.0, enc.size, enc.size
+        );
     } else {
         // Unicode half-block terminal render
         let qz = 2isize;
         let n = enc.size as isize;
         let is_dark = |r: isize, c: isize| -> bool {
-            r >= 0 && r < n && c >= 0 && c < n && enc.modules[(r as usize) * enc.size + (c as usize)] == 1
+            r >= 0
+                && r < n
+                && c >= 0
+                && c < n
+                && enc.modules[(r as usize) * enc.size + (c as usize)] == 1
         };
         let mut r = -qz;
         while r < n + qz {
@@ -319,7 +328,10 @@ fn cmd_scan(args: &[String]) -> i32 {
 
     let stride = w * fmt.bytes_per_pixel();
     let Some(view) = ImageView::with_stride(&pixels, w, h, stride, fmt) else {
-        eprintln!("invalid image dimensions {w}x{h} for {} bytes", pixels.len());
+        eprintln!(
+            "invalid image dimensions {w}x{h} for {} bytes",
+            pixels.len()
+        );
         return 1;
     };
 

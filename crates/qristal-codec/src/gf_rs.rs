@@ -131,10 +131,19 @@ fn berlekamp_massey(syndromes: &[u8], lambda: &mut [u8; 68]) -> usize {
     l
 }
 
-fn chien_search(lambda: &[u8; 68], deg: usize, block_len: usize, positions: &mut [usize; 68]) -> usize {
+fn chien_search(
+    lambda: &[u8; 68],
+    deg: usize,
+    block_len: usize,
+    positions: &mut [usize; 68],
+) -> usize {
     let mut count = 0usize;
     for pos in 0..block_len {
-        let x_inv = if pos == 0 { 1 } else { gf_exp(255 - (pos % 255)) };
+        let x_inv = if pos == 0 {
+            1
+        } else {
+            gf_exp(255 - (pos % 255))
+        };
         let mut acc = 1u8;
         let mut x_pow = 1u8;
         for &coef in &lambda[1..=deg] {
@@ -174,7 +183,11 @@ fn forney_correct_and_verify(
     }
 
     for &pos in &positions[..deg] {
-        let x_inv = if pos == 0 { 1 } else { gf_exp(255 - (pos % 255)) };
+        let x_inv = if pos == 0 {
+            1
+        } else {
+            gf_exp(255 - (pos % 255))
+        };
         let mut num = 0u8;
         let mut x_pow = 1u8;
         for &w in &omega[..ec_count] {
@@ -202,12 +215,7 @@ fn forney_correct_and_verify(
     compute_syndromes(&corrected[..block_len], ec_count, &mut verify_syn)
 }
 
-fn try_error_only(
-    block: &[u8],
-    syndromes: &[u8],
-    ec_count: usize,
-    corrected: &mut [u8],
-) -> bool {
+fn try_error_only(block: &[u8], syndromes: &[u8], ec_count: usize, corrected: &mut [u8]) -> bool {
     let max_e = ec_count / 2;
     let mut lambda = [0u8; 68];
     let deg = berlekamp_massey(&syndromes[..ec_count], &mut lambda);
@@ -218,7 +226,9 @@ fn try_error_only(
     if chien_search(&lambda, deg, block.len(), &mut positions) != deg {
         return false;
     }
-    forney_correct_and_verify(block, syndromes, ec_count, &lambda, deg, &positions, corrected)
+    forney_correct_and_verify(
+        block, syndromes, ec_count, &lambda, deg, &positions, corrected,
+    )
 }
 
 fn try_error_and_erasure(
@@ -287,7 +297,9 @@ fn try_error_and_erasure(
     all_pos[..s].copy_from_slice(erasures_rs_pos);
     all_pos[s..(s + e_deg)].copy_from_slice(&err_positions[..e_deg]);
 
-    forney_correct_and_verify(block, syndromes, ec_count, &psi, total_deg, &all_pos, corrected)
+    forney_correct_and_verify(
+        block, syndromes, ec_count, &psi, total_deg, &all_pos, corrected,
+    )
 }
 
 fn try_binary_image_osd2(
@@ -524,14 +536,12 @@ fn try_binary_image_osd2(
     for r in 0..m_rows {
         final_perm[pivot_cols[r]] = base_piv[r];
     }
-    for q_opt in [best_mrb_pair.0, best_mrb_pair.1] {
-        if let Some(q_col) = q_opt {
-            final_perm[q_col] ^= 1;
-            let qw = q_col >> 6;
-            let qb = 1u64 << (q_col & 63);
-            for r in 0..m_rows {
-                final_perm[pivot_cols[r]] ^= u8::from((rows[r][qw] & qb) != 0);
-            }
+    for q_col in [best_mrb_pair.0, best_mrb_pair.1].into_iter().flatten() {
+        final_perm[q_col] ^= 1;
+        let qw = q_col >> 6;
+        let qb = 1u64 << (q_col & 63);
+        for r in 0..m_rows {
+            final_perm[pivot_cols[r]] ^= u8::from((rows[r][qw] & qb) != 0);
         }
     }
 
@@ -590,9 +600,8 @@ pub fn decode_rs_block_soft(
     }
 
     let mut corrected = vec![0u8; block_len];
-    let count_diff = |a: &[u8], b: &[u8]| -> usize {
-        a.iter().zip(b.iter()).filter(|&(x, y)| x != y).count()
-    };
+    let count_diff =
+        |a: &[u8], b: &[u8]| -> usize { a.iter().zip(b.iter()).filter(|&(x, y)| x != y).count() };
 
     if try_error_only(block, &base_syn, ec_count, &mut corrected) {
         let fixed = count_diff(block, &corrected);
@@ -673,7 +682,11 @@ pub fn decode_rs_block_soft(
 
     if ec_count >= 8 && min_rel < 0.65 && weak_masks.len() >= block_len {
         let max_p = if allow_osd {
-            if ec_count >= 16 { 8usize } else { 6usize }
+            if ec_count >= 16 {
+                8usize
+            } else {
+                6usize
+            }
         } else {
             5usize
         };

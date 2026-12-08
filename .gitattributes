@@ -1,0 +1,19 @@
+* text=auto eol=lf
+*.rs text eol=lf
+*.ts text eol=lf
+*.h text eol=lf
+*.c text eol=lf
+*.md text eol=lf
+*.toml text eol=lf
+*.json text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+
+# Binary artifacts
+*.wasm binary
+*.qrb binary
+*.pgm binary
+*.ppm binary
+*.png binary
+*.jpg binary
+*.webp binary

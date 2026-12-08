@@ -19,46 +19,46 @@ const VERSION_GOLAY_WORDS: [u32; 34] = [
 
 /// Exact ISO/IEC 18004 Annex E alignment pattern center coordinates for `V1..=V40` (0-terminated).
 pub(crate) const ALIGNMENT_CENTERS: [[u8; 7]; 40] = [
-    [0, 0, 0, 0, 0, 0, 0],                         // V1
-    [6, 18, 0, 0, 0, 0, 0],                        // V2
-    [6, 22, 0, 0, 0, 0, 0],                        // V3
-    [6, 26, 0, 0, 0, 0, 0],                        // V4
-    [6, 30, 0, 0, 0, 0, 0],                        // V5
-    [6, 34, 0, 0, 0, 0, 0],                        // V6
-    [6, 22, 38, 0, 0, 0, 0],                       // V7
-    [6, 24, 42, 0, 0, 0, 0],                       // V8
-    [6, 26, 46, 0, 0, 0, 0],                       // V9
-    [6, 28, 50, 0, 0, 0, 0],                       // V10
-    [6, 30, 54, 0, 0, 0, 0],                       // V11
-    [6, 32, 58, 0, 0, 0, 0],                       // V12
-    [6, 34, 62, 0, 0, 0, 0],                       // V13
-    [6, 26, 46, 66, 0, 0, 0],                      // V14
-    [6, 26, 48, 70, 0, 0, 0],                      // V15
-    [6, 26, 50, 74, 0, 0, 0],                      // V16
-    [6, 30, 54, 78, 0, 0, 0],                      // V17
-    [6, 30, 56, 82, 0, 0, 0],                      // V18
-    [6, 30, 58, 86, 0, 0, 0],                      // V19
-    [6, 34, 62, 90, 0, 0, 0],                      // V20
-    [6, 28, 50, 72, 94, 0, 0],                     // V21
-    [6, 26, 50, 74, 98, 0, 0],                     // V22
-    [6, 30, 54, 78, 102, 0, 0],                    // V23
-    [6, 28, 54, 80, 106, 0, 0],                    // V24
-    [6, 32, 58, 84, 110, 0, 0],                    // V25
-    [6, 30, 58, 86, 114, 0, 0],                    // V26
-    [6, 34, 62, 90, 118, 0, 0],                    // V27
-    [6, 26, 50, 74, 98, 122, 0],                   // V28
-    [6, 30, 54, 78, 102, 126, 0],                  // V29
-    [6, 26, 52, 78, 104, 130, 0],                  // V30
-    [6, 30, 56, 82, 108, 134, 0],                  // V31
-    [6, 34, 60, 86, 112, 138, 0],                  // V32
-    [6, 30, 58, 86, 114, 142, 0],                  // V33
-    [6, 34, 62, 90, 118, 146, 0],                  // V34
-    [6, 30, 54, 78, 102, 126, 150],                // V35
-    [6, 24, 50, 76, 102, 128, 154],                // V36
-    [6, 28, 54, 80, 106, 132, 158],                // V37
-    [6, 32, 58, 84, 110, 136, 162],                // V38
-    [6, 26, 54, 82, 110, 138, 166],                // V39
-    [6, 30, 58, 86, 114, 142, 170],                // V40
+    [0, 0, 0, 0, 0, 0, 0],          // V1
+    [6, 18, 0, 0, 0, 0, 0],         // V2
+    [6, 22, 0, 0, 0, 0, 0],         // V3
+    [6, 26, 0, 0, 0, 0, 0],         // V4
+    [6, 30, 0, 0, 0, 0, 0],         // V5
+    [6, 34, 0, 0, 0, 0, 0],         // V6
+    [6, 22, 38, 0, 0, 0, 0],        // V7
+    [6, 24, 42, 0, 0, 0, 0],        // V8
+    [6, 26, 46, 0, 0, 0, 0],        // V9
+    [6, 28, 50, 0, 0, 0, 0],        // V10
+    [6, 30, 54, 0, 0, 0, 0],        // V11
+    [6, 32, 58, 0, 0, 0, 0],        // V12
+    [6, 34, 62, 0, 0, 0, 0],        // V13
+    [6, 26, 46, 66, 0, 0, 0],       // V14
+    [6, 26, 48, 70, 0, 0, 0],       // V15
+    [6, 26, 50, 74, 0, 0, 0],       // V16
+    [6, 30, 54, 78, 0, 0, 0],       // V17
+    [6, 30, 56, 82, 0, 0, 0],       // V18
+    [6, 30, 58, 86, 0, 0, 0],       // V19
+    [6, 34, 62, 90, 0, 0, 0],       // V20
+    [6, 28, 50, 72, 94, 0, 0],      // V21
+    [6, 26, 50, 74, 98, 0, 0],      // V22
+    [6, 30, 54, 78, 102, 0, 0],     // V23
+    [6, 28, 54, 80, 106, 0, 0],     // V24
+    [6, 32, 58, 84, 110, 0, 0],     // V25
+    [6, 30, 58, 86, 114, 0, 0],     // V26
+    [6, 34, 62, 90, 118, 0, 0],     // V27
+    [6, 26, 50, 74, 98, 122, 0],    // V28
+    [6, 30, 54, 78, 102, 126, 0],   // V29
+    [6, 26, 52, 78, 104, 130, 0],   // V30
+    [6, 30, 56, 82, 108, 134, 0],   // V31
+    [6, 34, 60, 86, 112, 138, 0],   // V32
+    [6, 30, 58, 86, 114, 142, 0],   // V33
+    [6, 34, 62, 90, 118, 146, 0],   // V34
+    [6, 30, 54, 78, 102, 126, 150], // V35
+    [6, 24, 50, 76, 102, 128, 154], // V36
+    [6, 28, 54, 80, 106, 132, 158], // V37
+    [6, 32, 58, 84, 110, 136, 162], // V38
+    [6, 26, 54, 82, 110, 138, 166], // V39
+    [6, 30, 58, 86, 114, 142, 170], // V40
 ];
 
 #[derive(Default)]
@@ -132,7 +132,8 @@ impl SurfaceFieldSolver {
     }
 
     pub fn grid_coords_mut_ptr(&mut self) -> *mut f32 {
-        self.grid_coords.resize(SURFACE_GRID_N * SURFACE_GRID_N * 2, 0.0);
+        self.grid_coords
+            .resize(SURFACE_GRID_N * SURFACE_GRID_N * 2, 0.0);
         self.grid_coords.as_mut_ptr()
     }
 
@@ -255,7 +256,8 @@ impl SurfaceFieldSolver {
             let ry = (gy as f64 / denom_g) * max_px;
             for gx in 0..gn {
                 let rx = (gx as f64 / denom_g) * max_px;
-                let Some((sx, sy)) = super::pose_graph::map_homography(&self.inv_hom, rx, ry) else {
+                let Some((sx, sy)) = super::pose_graph::map_homography(&self.inv_hom, rx, ry)
+                else {
                     return false;
                 };
                 let idx = (gy * gn + gx) * 2;
@@ -326,7 +328,8 @@ impl SurfaceFieldSolver {
         base_det_signs: &[f32],
     ) {
         let gn = SURFACE_GRID_N;
-        let mod_to_grid = module_pitch * ((gn - 1) as f32) / ((output_size.saturating_sub(1).max(1)) as f32);
+        let mod_to_grid =
+            module_pitch * ((gn - 1) as f32) / ((output_size.saturating_sub(1).max(1)) as f32);
         self.next_coords.resize(gn * gn * 2, 0.0);
         self.next_coords.copy_from_slice(&self.grid_coords);
 
@@ -395,10 +398,10 @@ impl SurfaceFieldSolver {
         }
 
         let gn = SURFACE_GRID_N;
-        if !use_existing_grid || self.grid_coords.len() != gn * gn * 2 {
-            if !self.init_grid_from_inv_hom(output_size) {
-                return std::ptr::null();
-            }
+        if (!use_existing_grid || self.grid_coords.len() != gn * gn * 2)
+            && !self.init_grid_from_inv_hom(output_size)
+        {
+            return std::ptr::null();
         }
 
         // Record baseline Jacobian cell areas so Level 1 & Level 2 guarantee zero folding (`det J > 0.15 * det J_0`)
@@ -421,482 +424,506 @@ impl SurfaceFieldSolver {
         // biharmonic TPS / manifold grid (`use_existing_grid == true`), advancing straight to Level-2
         // fine-pitch `65x65` quadrature edge phase locking!
         if !use_existing_grid {
-        let sample_rect = |buf: &[u8], mu: f32, mv: f32| -> f32 {
-            let rx = (offset_f + mu * pitch_f).clamp(0.0, (output_size - 1) as f32);
-            let ry = (offset_f + mv * pitch_f).clamp(0.0, (output_size - 1) as f32);
-            let ix = (rx.floor() as usize).min(output_size.saturating_sub(2));
-            let iy = (ry.floor() as usize).min(output_size.saturating_sub(2));
-            let tx = rx - ix as f32;
-            let ty = ry - iy as f32;
-            let r0 = iy * output_size + ix;
-            let r1 = r0 + output_size;
-            let top = f32::from(buf[r0]) * (1.0 - tx) + f32::from(buf[r0 + 1]) * tx;
-            let bot = f32::from(buf[r1]) * (1.0 - tx) + f32::from(buf[r1 + 1]) * tx;
-            top * (1.0 - ty) + bot * ty
-        };
-
-        let tl_dark = sample_rect(&self.warped_gray, 3.5, 3.5);
-        let tl_light = sample_rect(&self.warped_gray, 1.5, 1.5);
-        let mid_lum = 0.5 * (tl_dark + tl_light);
-
-        // Sparse Level-1 constraints `(gx_f, gy_f, du, dv, weight)` interpolated globally via
-        // smooth inverse-distance Shepard kernel (`1 / (d^2 + 6.0)^1.5`) so interior alignment &
-        // Viterbi displacements propagate across the entire `33x33` domain in `< 0.05 ms`!
-        let mut constraints: Vec<(f32, f32, f32, f32, f32)> = Vec::with_capacity(64);
-        let push_constraint = |list: &mut Vec<(f32, f32, f32, f32, f32)>,
-                               mu: f32,
-                               mv: f32,
-                               du: f32,
-                               dv: f32,
-                               weight: f32| {
-            let gx_f = ((offset_f + mu * pitch_f) / grid_step_px).clamp(0.0, (gn - 1) as f32);
-            let gy_f = ((offset_f + mv * pitch_f) / grid_step_px).clamp(0.0, (gn - 1) as f32);
-            list.push((gx_f, gy_f, du, dv, weight));
-        };
-
-        let nf = qr_size as f32;
-        let mut finder_offs = [(0.0_f32, 0.0_f32); 3];
-        for (f_idx, (fu, fv)) in [(3.5_f32, 3.5_f32), (nf - 3.5, 3.5), (3.5, nf - 3.5)]
-            .into_iter()
-            .enumerate()
-        {
-            let mut best_fsc = 80.0_f32;
-            let mut best_foff = (0.0_f32, 0.0_f32);
-            for oy_i in -4isize..=4isize {
-                let oy = (oy_i as f32) * 0.25;
-                for ox_i in -4isize..=4isize {
-                    let ox = (ox_i as f32) * 0.25;
-                    let mx = fu + ox;
-                    let my = fv + oy;
-                    let core = sample_rect(&self.warped_gray, mx, my);
-                    if core > mid_lum - 20.0 {
-                        continue;
-                    }
-                    let mut rw_sum = 0.0_f32;
-                    let mut rw_ok = 0usize;
-                    for (dx, dy) in [
-                        (-2.0_f32, 0.0_f32),
-                        (2.0, 0.0),
-                        (0.0, -2.0),
-                        (0.0, 2.0),
-                        (-2.0, -2.0),
-                        (2.0, -2.0),
-                        (-2.0, 2.0),
-                        (2.0, 2.0),
-                    ] {
-                        let v = sample_rect(&self.warped_gray, mx + dx, my + dy);
-                        rw_sum += v;
-                        if v > mid_lum + 15.0 {
-                            rw_ok += 1;
-                        }
-                    }
-                    if rw_ok < 8 {
-                        continue;
-                    }
-                    let mut rb_sum = 0.0_f32;
-                    let mut rb_ok = 0usize;
-                    for (dx, dy) in [
-                        (-3.0_f32, 0.0_f32),
-                        (3.0, 0.0),
-                        (0.0, -3.0),
-                        (0.0, 3.0),
-                        (-3.0, -3.0),
-                        (3.0, -3.0),
-                        (-3.0, 3.0),
-                        (3.0, 3.0),
-                    ] {
-                        let v = sample_rect(&self.warped_gray, mx + dx, my + dy);
-                        rb_sum += v;
-                        if v < mid_lum - 15.0 {
-                            rb_ok += 1;
-                        }
-                    }
-                    if rb_ok < 8 {
-                        continue;
-                    }
-                    let ring_w = rw_sum * 0.125;
-                    let ring_b = rb_sum * 0.125;
-                    if ring_w - core.max(ring_b) < 90.0 {
-                        continue;
-                    }
-                    let sc = ring_w - 0.5 * core - 0.5 * ring_b - 3.5 * ox.hypot(oy);
-                    if sc > best_fsc {
-                        best_fsc = sc;
-                        best_foff = (ox, oy);
-                    }
-                }
-            }
-            finder_offs[f_idx] = best_foff;
-            push_constraint(&mut constraints, fu, fv, best_foff.0, best_foff.1, 7.0);
-        }
-
-        // 1A. 1D Viterbi Curved Timing Spine (`δv` along `row 6`, `δu` along `col 6` across `[-3.25..+3.25]` modules!)
-        let t_len = qr_size.saturating_sub(16);
-        if t_len >= 5 && (tl_light - tl_dark).abs() >= 0.0 {
-            const STATES: usize = 27; // -3.25 .. +3.25 in 0.25-module steps (`center = 13`)
-            let offset_of = |s: usize| -> f32 { -3.25 + (s as f32) * 0.25 };
-            let tl_c = sample_rect(
-                &self.warped_gray,
-                3.5 + finder_offs[0].0,
-                3.5 + finder_offs[0].1,
-            );
-            let tl_w = sample_rect(
-                &self.warped_gray,
-                1.5 + finder_offs[0].0,
-                1.5 + finder_offs[0].1,
-            );
-            let eff_mid = if tl_w - tl_c >= 14.0 {
-                0.5 * (tl_c + tl_w)
-            } else {
-                mid_lum
+            let sample_rect = |buf: &[u8], mu: f32, mv: f32| -> f32 {
+                let rx = (offset_f + mu * pitch_f).clamp(0.0, (output_size - 1) as f32);
+                let ry = (offset_f + mv * pitch_f).clamp(0.0, (output_size - 1) as f32);
+                let ix = (rx.floor() as usize).min(output_size.saturating_sub(2));
+                let iy = (ry.floor() as usize).min(output_size.saturating_sub(2));
+                let tx = rx - ix as f32;
+                let ty = ry - iy as f32;
+                let r0 = iy * output_size + ix;
+                let r1 = r0 + output_size;
+                let top = f32::from(buf[r0]) * (1.0 - tx) + f32::from(buf[r0 + 1]) * tx;
+                let bot = f32::from(buf[r1]) * (1.0 - tx) + f32::from(buf[r1 + 1]) * tx;
+                top * (1.0 - ty) + bot * ty
             };
 
-            // Horizontal spine (`u = 8..qr_size-9`, anchored at `TL.dv` -> `TR.dv`)
-            let mut dp = [0.0_f32; STATES];
-            let mut back = vec![13u8; t_len * STATES];
-            for s in 0..STATES {
-                let d = offset_of(s) - finder_offs[0].1;
-                dp[s] = -3.0 * d * d;
-            }
-            for step in 0..t_len {
-                let k = 8 + step;
-                let want_dark = k % 2 == 0;
-                let frac = (step as f32) / ((t_len.saturating_sub(1).max(1)) as f32);
-                let mu_shifted = (k as f32 + 0.5)
-                    + (finder_offs[0].0 * (1.0 - frac) + finder_offs[1].0 * frac);
-                let mut next_dp = [f32::NEG_INFINITY; STATES];
-                for s_cur in 0..STATES {
-                    let dv = offset_of(s_cur);
-                    let lum = sample_rect(&self.warped_gray, mu_shifted, 6.5 + dv);
-                    let polarity_match = if want_dark { eff_mid - lum } else { lum - eff_mid };
-                    let e_top = (sample_rect(&self.warped_gray, mu_shifted, 5.75 + dv)
-                        - sample_rect(&self.warped_gray, mu_shifted, 6.25 + dv))
-                    .abs();
-                    let e_bot = (sample_rect(&self.warped_gray, mu_shifted, 7.25 + dv)
-                        - sample_rect(&self.warped_gray, mu_shifted, 6.75 + dv))
-                    .abs();
-                    let emit = polarity_match + 0.22 * (e_top + e_bot);
+            let tl_dark = sample_rect(&self.warped_gray, 3.5, 3.5);
+            let tl_light = sample_rect(&self.warped_gray, 1.5, 1.5);
+            let mid_lum = 0.5 * (tl_dark + tl_light);
 
-                    let s_lo = s_cur.saturating_sub(2);
-                    let s_hi = (s_cur + 2).min(STATES - 1);
-                    let mut best_prev = f32::NEG_INFINITY;
-                    let mut best_p_idx = s_cur;
-                    for s_prev in s_lo..=s_hi {
-                        let diff = (s_cur as f32 - s_prev as f32) * 0.25;
-                        let cand = dp[s_prev] - 10.0 * diff * diff;
-                        if cand > best_prev {
-                            best_prev = cand;
-                            best_p_idx = s_prev;
+            // Sparse Level-1 constraints `(gx_f, gy_f, du, dv, weight)` interpolated globally via
+            // smooth inverse-distance Shepard kernel (`1 / (d^2 + 6.0)^1.5`) so interior alignment &
+            // Viterbi displacements propagate across the entire `33x33` domain in `< 0.05 ms`!
+            let mut constraints: Vec<(f32, f32, f32, f32, f32)> = Vec::with_capacity(64);
+            let push_constraint = |list: &mut Vec<(f32, f32, f32, f32, f32)>,
+                                   mu: f32,
+                                   mv: f32,
+                                   du: f32,
+                                   dv: f32,
+                                   weight: f32| {
+                let gx_f = ((offset_f + mu * pitch_f) / grid_step_px).clamp(0.0, (gn - 1) as f32);
+                let gy_f = ((offset_f + mv * pitch_f) / grid_step_px).clamp(0.0, (gn - 1) as f32);
+                list.push((gx_f, gy_f, du, dv, weight));
+            };
+
+            let nf = qr_size as f32;
+            let mut finder_offs = [(0.0_f32, 0.0_f32); 3];
+            for (f_idx, (fu, fv)) in [(3.5_f32, 3.5_f32), (nf - 3.5, 3.5), (3.5, nf - 3.5)]
+                .into_iter()
+                .enumerate()
+            {
+                let mut best_fsc = 80.0_f32;
+                let mut best_foff = (0.0_f32, 0.0_f32);
+                for oy_i in -4isize..=4isize {
+                    let oy = (oy_i as f32) * 0.25;
+                    for ox_i in -4isize..=4isize {
+                        let ox = (ox_i as f32) * 0.25;
+                        let mx = fu + ox;
+                        let my = fv + oy;
+                        let core = sample_rect(&self.warped_gray, mx, my);
+                        if core > mid_lum - 20.0 {
+                            continue;
+                        }
+                        let mut rw_sum = 0.0_f32;
+                        let mut rw_ok = 0usize;
+                        for (dx, dy) in [
+                            (-2.0_f32, 0.0_f32),
+                            (2.0, 0.0),
+                            (0.0, -2.0),
+                            (0.0, 2.0),
+                            (-2.0, -2.0),
+                            (2.0, -2.0),
+                            (-2.0, 2.0),
+                            (2.0, 2.0),
+                        ] {
+                            let v = sample_rect(&self.warped_gray, mx + dx, my + dy);
+                            rw_sum += v;
+                            if v > mid_lum + 15.0 {
+                                rw_ok += 1;
+                            }
+                        }
+                        if rw_ok < 8 {
+                            continue;
+                        }
+                        let mut rb_sum = 0.0_f32;
+                        let mut rb_ok = 0usize;
+                        for (dx, dy) in [
+                            (-3.0_f32, 0.0_f32),
+                            (3.0, 0.0),
+                            (0.0, -3.0),
+                            (0.0, 3.0),
+                            (-3.0, -3.0),
+                            (3.0, -3.0),
+                            (-3.0, 3.0),
+                            (3.0, 3.0),
+                        ] {
+                            let v = sample_rect(&self.warped_gray, mx + dx, my + dy);
+                            rb_sum += v;
+                            if v < mid_lum - 15.0 {
+                                rb_ok += 1;
+                            }
+                        }
+                        if rb_ok < 8 {
+                            continue;
+                        }
+                        let ring_w = rw_sum * 0.125;
+                        let ring_b = rb_sum * 0.125;
+                        if ring_w - core.max(ring_b) < 90.0 {
+                            continue;
+                        }
+                        let sc = ring_w - 0.5 * core - 0.5 * ring_b - 3.5 * ox.hypot(oy);
+                        if sc > best_fsc {
+                            best_fsc = sc;
+                            best_foff = (ox, oy);
                         }
                     }
-                    next_dp[s_cur] = best_prev + emit;
-                    back[step * STATES + s_cur] = best_p_idx as u8;
                 }
-                dp = next_dp;
-            }
-            let mut best_s = 13usize;
-            let mut best_end = f32::NEG_INFINITY;
-            for (s, &val) in dp.iter().enumerate() {
-                let d = offset_of(s) - finder_offs[1].1;
-                let v = val - 3.0 * d * d;
-                if v > best_end {
-                    best_end = v;
-                    best_s = s;
-                }
-            }
-            let mut h_path = vec![0.0_f32; t_len];
-            let mut cur_s = best_s;
-            for step in (0..t_len).rev() {
-                h_path[step] = offset_of(cur_s);
-                cur_s = usize::from(back[step * STATES + cur_s]);
+                finder_offs[f_idx] = best_foff;
+                push_constraint(&mut constraints, fu, fv, best_foff.0, best_foff.1, 7.0);
             }
 
-            // Vertical spine (`v = 8..qr_size-9`, anchored at `TL.du` -> `BL.du`)
-            for s in 0..STATES {
-                let d = offset_of(s) - finder_offs[0].0;
-                dp[s] = -3.0 * d * d;
-            }
-            for step in 0..t_len {
-                let k = 8 + step;
-                let want_dark = k % 2 == 0;
-                let frac = (step as f32) / ((t_len.saturating_sub(1).max(1)) as f32);
-                let mv_shifted = (k as f32 + 0.5)
-                    + (finder_offs[0].1 * (1.0 - frac) + finder_offs[2].1 * frac);
-                let mut next_dp = [f32::NEG_INFINITY; STATES];
-                for s_cur in 0..STATES {
-                    let du = offset_of(s_cur);
-                    let lum = sample_rect(&self.warped_gray, 6.5 + du, mv_shifted);
-                    let polarity_match = if want_dark { eff_mid - lum } else { lum - eff_mid };
-                    let e_l = (sample_rect(&self.warped_gray, 5.75 + du, mv_shifted)
-                        - sample_rect(&self.warped_gray, 6.25 + du, mv_shifted))
-                    .abs();
-                    let e_r = (sample_rect(&self.warped_gray, 7.25 + du, mv_shifted)
-                        - sample_rect(&self.warped_gray, 6.75 + du, mv_shifted))
-                    .abs();
-                    let emit = polarity_match + 0.22 * (e_l + e_r);
+            // 1A. 1D Viterbi Curved Timing Spine (`δv` along `row 6`, `δu` along `col 6` across `[-3.25..+3.25]` modules!)
+            let t_len = qr_size.saturating_sub(16);
+            if t_len >= 5 && (tl_light - tl_dark).abs() >= 0.0 {
+                const STATES: usize = 27; // -3.25 .. +3.25 in 0.25-module steps (`center = 13`)
+                let offset_of = |s: usize| -> f32 { -3.25 + (s as f32) * 0.25 };
+                let tl_c = sample_rect(
+                    &self.warped_gray,
+                    3.5 + finder_offs[0].0,
+                    3.5 + finder_offs[0].1,
+                );
+                let tl_w = sample_rect(
+                    &self.warped_gray,
+                    1.5 + finder_offs[0].0,
+                    1.5 + finder_offs[0].1,
+                );
+                let eff_mid = if tl_w - tl_c >= 14.0 {
+                    0.5 * (tl_c + tl_w)
+                } else {
+                    mid_lum
+                };
 
-                    let s_lo = s_cur.saturating_sub(2);
-                    let s_hi = (s_cur + 2).min(STATES - 1);
-                    let mut best_prev = f32::NEG_INFINITY;
-                    let mut best_p_idx = s_cur;
-                    for s_prev in s_lo..=s_hi {
-                        let diff = (s_cur as f32 - s_prev as f32) * 0.25;
-                        let cand = dp[s_prev] - 10.0 * diff * diff;
-                        if cand > best_prev {
-                            best_prev = cand;
-                            best_p_idx = s_prev;
+                // Horizontal spine (`u = 8..qr_size-9`, anchored at `TL.dv` -> `TR.dv`)
+                let mut dp = [0.0_f32; STATES];
+                let mut back = vec![13u8; t_len * STATES];
+                for s in 0..STATES {
+                    let d = offset_of(s) - finder_offs[0].1;
+                    dp[s] = -3.0 * d * d;
+                }
+                for step in 0..t_len {
+                    let k = 8 + step;
+                    let want_dark = k % 2 == 0;
+                    let frac = (step as f32) / ((t_len.saturating_sub(1).max(1)) as f32);
+                    let mu_shifted = (k as f32 + 0.5)
+                        + (finder_offs[0].0 * (1.0 - frac) + finder_offs[1].0 * frac);
+                    let mut next_dp = [f32::NEG_INFINITY; STATES];
+                    for s_cur in 0..STATES {
+                        let dv = offset_of(s_cur);
+                        let lum = sample_rect(&self.warped_gray, mu_shifted, 6.5 + dv);
+                        let polarity_match = if want_dark {
+                            eff_mid - lum
+                        } else {
+                            lum - eff_mid
+                        };
+                        let e_top = (sample_rect(&self.warped_gray, mu_shifted, 5.75 + dv)
+                            - sample_rect(&self.warped_gray, mu_shifted, 6.25 + dv))
+                        .abs();
+                        let e_bot = (sample_rect(&self.warped_gray, mu_shifted, 7.25 + dv)
+                            - sample_rect(&self.warped_gray, mu_shifted, 6.75 + dv))
+                        .abs();
+                        let emit = polarity_match + 0.22 * (e_top + e_bot);
+
+                        let s_lo = s_cur.saturating_sub(2);
+                        let s_hi = (s_cur + 2).min(STATES - 1);
+                        let mut best_prev = f32::NEG_INFINITY;
+                        let mut best_p_idx = s_cur;
+                        for s_prev in s_lo..=s_hi {
+                            let diff = (s_cur as f32 - s_prev as f32) * 0.25;
+                            let cand = dp[s_prev] - 10.0 * diff * diff;
+                            if cand > best_prev {
+                                best_prev = cand;
+                                best_p_idx = s_prev;
+                            }
                         }
+                        next_dp[s_cur] = best_prev + emit;
+                        back[step * STATES + s_cur] = best_p_idx as u8;
                     }
-                    next_dp[s_cur] = best_prev + emit;
-                    back[step * STATES + s_cur] = best_p_idx as u8;
+                    dp = next_dp;
                 }
-                dp = next_dp;
-            }
-            best_s = 13;
-            best_end = f32::NEG_INFINITY;
-            for (s, &val) in dp.iter().enumerate() {
-                let d = offset_of(s) - finder_offs[2].0;
-                let v = val - 3.0 * d * d;
-                if v > best_end {
-                    best_end = v;
-                    best_s = s;
+                let mut best_s = 13usize;
+                let mut best_end = f32::NEG_INFINITY;
+                for (s, &val) in dp.iter().enumerate() {
+                    let d = offset_of(s) - finder_offs[1].1;
+                    let v = val - 3.0 * d * d;
+                    if v > best_end {
+                        best_end = v;
+                        best_s = s;
+                    }
                 }
-            }
-            let mut v_path = vec![0.0_f32; t_len];
-            cur_s = best_s;
-            for step in (0..t_len).rev() {
-                v_path[step] = offset_of(cur_s);
-                cur_s = usize::from(back[step * STATES + cur_s]);
+                let mut h_path = vec![0.0_f32; t_len];
+                let mut cur_s = best_s;
+                for step in (0..t_len).rev() {
+                    h_path[step] = offset_of(cur_s);
+                    cur_s = usize::from(back[step * STATES + cur_s]);
+                }
+
+                // Vertical spine (`v = 8..qr_size-9`, anchored at `TL.du` -> `BL.du`)
+                for s in 0..STATES {
+                    let d = offset_of(s) - finder_offs[0].0;
+                    dp[s] = -3.0 * d * d;
+                }
+                for step in 0..t_len {
+                    let k = 8 + step;
+                    let want_dark = k % 2 == 0;
+                    let frac = (step as f32) / ((t_len.saturating_sub(1).max(1)) as f32);
+                    let mv_shifted = (k as f32 + 0.5)
+                        + (finder_offs[0].1 * (1.0 - frac) + finder_offs[2].1 * frac);
+                    let mut next_dp = [f32::NEG_INFINITY; STATES];
+                    for s_cur in 0..STATES {
+                        let du = offset_of(s_cur);
+                        let lum = sample_rect(&self.warped_gray, 6.5 + du, mv_shifted);
+                        let polarity_match = if want_dark {
+                            eff_mid - lum
+                        } else {
+                            lum - eff_mid
+                        };
+                        let e_l = (sample_rect(&self.warped_gray, 5.75 + du, mv_shifted)
+                            - sample_rect(&self.warped_gray, 6.25 + du, mv_shifted))
+                        .abs();
+                        let e_r = (sample_rect(&self.warped_gray, 7.25 + du, mv_shifted)
+                            - sample_rect(&self.warped_gray, 6.75 + du, mv_shifted))
+                        .abs();
+                        let emit = polarity_match + 0.22 * (e_l + e_r);
+
+                        let s_lo = s_cur.saturating_sub(2);
+                        let s_hi = (s_cur + 2).min(STATES - 1);
+                        let mut best_prev = f32::NEG_INFINITY;
+                        let mut best_p_idx = s_cur;
+                        for s_prev in s_lo..=s_hi {
+                            let diff = (s_cur as f32 - s_prev as f32) * 0.25;
+                            let cand = dp[s_prev] - 10.0 * diff * diff;
+                            if cand > best_prev {
+                                best_prev = cand;
+                                best_p_idx = s_prev;
+                            }
+                        }
+                        next_dp[s_cur] = best_prev + emit;
+                        back[step * STATES + s_cur] = best_p_idx as u8;
+                    }
+                    dp = next_dp;
+                }
+                best_s = 13;
+                best_end = f32::NEG_INFINITY;
+                for (s, &val) in dp.iter().enumerate() {
+                    let d = offset_of(s) - finder_offs[2].0;
+                    let v = val - 3.0 * d * d;
+                    if v > best_end {
+                        best_end = v;
+                        best_s = s;
+                    }
+                }
+                let mut v_path = vec![0.0_f32; t_len];
+                cur_s = best_s;
+                for step in (0..t_len).rev() {
+                    v_path[step] = offset_of(cur_s);
+                    cur_s = usize::from(back[step * STATES + cur_s]);
+                }
+
+                for step in (0..t_len).step_by(2) {
+                    let frac = (step as f32) / ((t_len.saturating_sub(1).max(1)) as f32);
+                    let mu = (8 + step) as f32 + 0.5;
+                    let du_h = finder_offs[0].0 * (1.0 - frac) + finder_offs[1].0 * frac;
+                    push_constraint(&mut constraints, mu, 6.5, du_h, h_path[step], 2.0);
+
+                    let mv = (8 + step) as f32 + 0.5;
+                    let dv_v = finder_offs[0].1 * (1.0 - frac) + finder_offs[2].1 * frac;
+                    push_constraint(&mut constraints, 6.5, mv, v_path[step], dv_v, 2.0);
+                }
             }
 
-            for step in (0..t_len).step_by(2) {
-                let frac = (step as f32) / ((t_len.saturating_sub(1).max(1)) as f32);
-                let mu = (8 + step) as f32 + 0.5;
-                let du_h = finder_offs[0].0 * (1.0 - frac) + finder_offs[1].0 * frac;
-                push_constraint(&mut constraints, mu, 6.5, du_h, h_path[step], 2.0);
-
-                let mv = (8 + step) as f32 + 0.5;
-                let dv_v = finder_offs[0].1 * (1.0 - frac) + finder_offs[2].1 * frac;
-                push_constraint(&mut constraints, 6.5, mv, v_path[step], dv_v, 2.0);
-            }
-        }
-
-        // 1B. Multi-Scale Full 25-Module `5x5` Annex E Alignment Lattice Correlator (`V2..V40`)
-        // Tests 3 coherent stencil scales `[0.84, 1.00, 1.16]` across all 25 modules (`< 10^-6` FPR
-        // on markerless grids while locking `+-20%` sheared alignment patterns across `+-8.0` modules!).
-        const OUTER_16: [(f32, f32); 16] = [
-            (-2.0, -2.0),
-            (-1.0, -2.0),
-            (0.0, -2.0),
-            (1.0, -2.0),
-            (2.0, -2.0),
-            (2.0, -1.0),
-            (2.0, 0.0),
-            (2.0, 1.0),
-            (2.0, 2.0),
-            (1.0, 2.0),
-            (0.0, 2.0),
-            (-1.0, 2.0),
-            (-2.0, 2.0),
-            (-2.0, 1.0),
-            (-2.0, 0.0),
-            (-2.0, -1.0),
-        ];
-        let version = (qr_size - 17) / 4;
-        if (2..=40).contains(&version) {
-            let search_steps: isize = if version <= 6 { 32 } else { 11 };
-            let dist_pen: f32 = if version <= 6 { 0.40 } else { 1.4 };
-            let centers = &ALIGNMENT_CENTERS[version - 1];
-            let mut raw_align: [[Option<(f32, f32, f32, f32)>; 7]; 7] = [[None; 7]; 7];
-            let mut n_centers = 0usize;
-            for (ay, &cy_u8) in centers.iter().enumerate() {
-                if cy_u8 == 0 {
-                    break;
-                }
-                n_centers = ay + 1;
-                let cy = usize::from(cy_u8);
-                for (ax, &cx_u8) in centers.iter().enumerate() {
-                    if cx_u8 == 0 {
+            // 1B. Multi-Scale Full 25-Module `5x5` Annex E Alignment Lattice Correlator (`V2..V40`)
+            // Tests 3 coherent stencil scales `[0.84, 1.00, 1.16]` across all 25 modules (`< 10^-6` FPR
+            // on markerless grids while locking `+-20%` sheared alignment patterns across `+-8.0` modules!).
+            const OUTER_16: [(f32, f32); 16] = [
+                (-2.0, -2.0),
+                (-1.0, -2.0),
+                (0.0, -2.0),
+                (1.0, -2.0),
+                (2.0, -2.0),
+                (2.0, -1.0),
+                (2.0, 0.0),
+                (2.0, 1.0),
+                (2.0, 2.0),
+                (1.0, 2.0),
+                (0.0, 2.0),
+                (-1.0, 2.0),
+                (-2.0, 2.0),
+                (-2.0, 1.0),
+                (-2.0, 0.0),
+                (-2.0, -1.0),
+            ];
+            let version = (qr_size - 17) / 4;
+            if (2..=40).contains(&version) {
+                let search_steps: isize = if version <= 6 { 32 } else { 11 };
+                let dist_pen: f32 = if version <= 6 { 0.40 } else { 1.4 };
+                let centers = &ALIGNMENT_CENTERS[version - 1];
+                let mut raw_align: [[Option<(f32, f32, f32, f32)>; 7]; 7] = [[None; 7]; 7];
+                let mut n_centers = 0usize;
+                for (ay, &cy_u8) in centers.iter().enumerate() {
+                    if cy_u8 == 0 {
                         break;
                     }
-                    let cx = usize::from(cx_u8);
-                    let in_finder = (cy <= 8 && cx <= 8)
-                        || (cy <= 8 && cx + 9 >= qr_size)
-                        || (cy + 9 >= qr_size && cx <= 8);
-                    if in_finder {
-                        continue;
-                    }
-                    let mu0 = cx as f32 + 0.5;
-                    let mv0 = cy as f32 + 0.5;
-                    let mut best_sc = 58.0_f32;
-                    let mut best_off = None;
-                    for oy_i in -search_steps..=search_steps {
-                        let oy = (oy_i as f32) * 0.25;
-                        for ox_i in -search_steps..=search_steps {
-                            let ox = (ox_i as f32) * 0.25;
-                            let mx = mu0 + ox;
-                            let my = mv0 + oy;
-                            let c0 = sample_rect(&self.warped_gray, mx, my);
-                            if c0 > mid_lum - 14.0 {
-                                continue;
-                            }
-                            for &sc_r in &[0.84_f32, 1.00_f32, 1.16_f32] {
-                                let mut r1_sum = 0.0_f32;
-                                let mut r1_ok = 0usize;
-                                for (dx, dy) in [
-                                    (-1.0_f32, -1.0_f32),
-                                    (0.0, -1.0),
-                                    (1.0, -1.0),
-                                    (-1.0, 0.0),
-                                    (1.0, 0.0),
-                                    (-1.0, 1.0),
-                                    (0.0, 1.0),
-                                    (1.0, 1.0),
-                                ] {
-                                    let v = sample_rect(
-                                        &self.warped_gray,
-                                        mx + dx * sc_r,
-                                        my + dy * sc_r,
-                                    );
-                                    r1_sum += v;
-                                    if v > mid_lum + 6.0 {
-                                        r1_ok += 1;
+                    n_centers = ay + 1;
+                    let cy = usize::from(cy_u8);
+                    for (ax, &cx_u8) in centers.iter().enumerate() {
+                        if cx_u8 == 0 {
+                            break;
+                        }
+                        let cx = usize::from(cx_u8);
+                        let in_finder = (cy <= 8 && cx <= 8)
+                            || (cy <= 8 && cx + 9 >= qr_size)
+                            || (cy + 9 >= qr_size && cx <= 8);
+                        if in_finder {
+                            continue;
+                        }
+                        let mu0 = cx as f32 + 0.5;
+                        let mv0 = cy as f32 + 0.5;
+                        let mut best_sc = 58.0_f32;
+                        let mut best_off = None;
+                        for oy_i in -search_steps..=search_steps {
+                            let oy = (oy_i as f32) * 0.25;
+                            for ox_i in -search_steps..=search_steps {
+                                let ox = (ox_i as f32) * 0.25;
+                                let mx = mu0 + ox;
+                                let my = mv0 + oy;
+                                let c0 = sample_rect(&self.warped_gray, mx, my);
+                                if c0 > mid_lum - 14.0 {
+                                    continue;
+                                }
+                                for &sc_r in &[0.84_f32, 1.00_f32, 1.16_f32] {
+                                    let mut r1_sum = 0.0_f32;
+                                    let mut r1_ok = 0usize;
+                                    for (dx, dy) in [
+                                        (-1.0_f32, -1.0_f32),
+                                        (0.0, -1.0),
+                                        (1.0, -1.0),
+                                        (-1.0, 0.0),
+                                        (1.0, 0.0),
+                                        (-1.0, 1.0),
+                                        (0.0, 1.0),
+                                        (1.0, 1.0),
+                                    ] {
+                                        let v = sample_rect(
+                                            &self.warped_gray,
+                                            mx + dx * sc_r,
+                                            my + dy * sc_r,
+                                        );
+                                        r1_sum += v;
+                                        if v > mid_lum + 6.0 {
+                                            r1_ok += 1;
+                                        }
+                                    }
+                                    if r1_ok < 8 {
+                                        continue;
+                                    }
+                                    let mut r2_sum = 0.0_f32;
+                                    let mut r2_ok = 0usize;
+                                    for &(dx, dy) in &OUTER_16 {
+                                        let v = sample_rect(
+                                            &self.warped_gray,
+                                            mx + dx * sc_r,
+                                            my + dy * sc_r,
+                                        );
+                                        r2_sum += v;
+                                        if v < mid_lum - 6.0 {
+                                            r2_ok += 1;
+                                        }
+                                    }
+                                    if r2_ok < 15 {
+                                        continue;
+                                    }
+                                    let r1 = r1_sum * 0.125;
+                                    let r2 = r2_sum * 0.0625;
+                                    if r1 - c0.max(r2) < 95.0 {
+                                        continue;
+                                    }
+                                    let sc = r1 - 0.55 * c0 - 0.45 * r2 - dist_pen * ox.hypot(oy);
+                                    if sc > best_sc {
+                                        best_sc = sc;
+                                        best_off = Some((ox, oy));
                                     }
                                 }
-                                if r1_ok < 8 {
-                                    continue;
-                                }
-                                let mut r2_sum = 0.0_f32;
-                                let mut r2_ok = 0usize;
-                                for &(dx, dy) in &OUTER_16 {
-                                    let v = sample_rect(
-                                        &self.warped_gray,
-                                        mx + dx * sc_r,
-                                        my + dy * sc_r,
-                                    );
-                                    r2_sum += v;
-                                    if v < mid_lum - 6.0 {
-                                        r2_ok += 1;
+                            }
+                        }
+                        if let Some((ox, oy)) = best_off {
+                            raw_align[ay][ax] = Some((mu0, mv0, ox, oy));
+                        }
+                    }
+                }
+
+                // 2D Lattice Huber-MRF Neighbor Consistency Filter (`V7..V40` multi-alignment grid):
+                // Suppresses JPEG 8x8 block-ringing false marker jumps (`high-res-1.jpg` V34 6x6 grid)
+                // while preserving smooth barrel/crumple displacement trends across neighbors!
+                for ay in 0..n_centers {
+                    for ax in 0..n_centers {
+                        let Some((mu0, mv0, ox, oy)) = raw_align[ay][ax] else {
+                            continue;
+                        };
+                        if n_centers >= 3 {
+                            let mut nb_x = [0.0_f32; 8];
+                            let mut nb_y = [0.0_f32; 8];
+                            let mut nb_n = 0usize;
+                            for (dy, dx) in [
+                                (-1isize, 0isize),
+                                (1, 0),
+                                (0, -1),
+                                (0, 1),
+                                (-1, -1),
+                                (-1, 1),
+                                (1, -1),
+                                (1, 1),
+                            ] {
+                                let ny = ay as isize + dy;
+                                let nx = ax as isize + dx;
+                                if ny >= 0
+                                    && ny < n_centers as isize
+                                    && nx >= 0
+                                    && nx < n_centers as isize
+                                {
+                                    if let Some((_, _, nox, noy)) =
+                                        raw_align[ny as usize][nx as usize]
+                                    {
+                                        nb_x[nb_n] = nox;
+                                        nb_y[nb_n] = noy;
+                                        nb_n += 1;
                                     }
                                 }
-                                if r2_ok < 15 {
+                            }
+                            if nb_n >= 2 {
+                                nb_x[..nb_n].sort_by(f32::total_cmp);
+                                nb_y[..nb_n].sort_by(f32::total_cmp);
+                                let med_x = nb_x[nb_n / 2];
+                                let med_y = nb_y[nb_n / 2];
+                                if (ox - med_x).hypot(oy - med_y) > 0.95 {
+                                    // Replace isolated JPEG-ringing outlier with Huber-clamped neighbor consensus
+                                    let cl_x = med_x + (ox - med_x).clamp(-0.35, 0.35);
+                                    let cl_y = med_y + (oy - med_y).clamp(-0.35, 0.35);
+                                    push_constraint(&mut constraints, mu0, mv0, cl_x, cl_y, 5.5);
                                     continue;
                                 }
-                                let r1 = r1_sum * 0.125;
-                                let r2 = r2_sum * 0.0625;
-                                if r1 - c0.max(r2) < 95.0 {
-                                    continue;
-                                }
-                                let sc = r1 - 0.55 * c0 - 0.45 * r2 - dist_pen * ox.hypot(oy);
-                                if sc > best_sc {
-                                    best_sc = sc;
-                                    best_off = Some((ox, oy));
-                                }
                             }
                         }
-                    }
-                    if let Some((ox, oy)) = best_off {
-                        raw_align[ay][ax] = Some((mu0, mv0, ox, oy));
+                        push_constraint(&mut constraints, mu0, mv0, ox, oy, 9.5);
                     }
                 }
             }
 
-            // 2D Lattice Huber-MRF Neighbor Consistency Filter (`V7..V40` multi-alignment grid):
-            // Suppresses JPEG 8x8 block-ringing false marker jumps (`high-res-1.jpg` V34 6x6 grid)
-            // while preserving smooth barrel/crumple displacement trends across neighbors!
-            for ay in 0..n_centers {
-                for ax in 0..n_centers {
-                    let Some((mu0, mv0, ox, oy)) = raw_align[ay][ax] else {
-                        continue;
-                    };
-                    if n_centers >= 3 {
-                        let mut nb_x = [0.0_f32; 8];
-                        let mut nb_y = [0.0_f32; 8];
-                        let mut nb_n = 0usize;
-                        for (dy, dx) in [(-1isize, 0isize), (1, 0), (0, -1), (0, 1), (-1, -1), (-1, 1), (1, -1), (1, 1)] {
-                            let ny = ay as isize + dy;
-                            let nx = ax as isize + dx;
-                            if ny >= 0 && ny < n_centers as isize && nx >= 0 && nx < n_centers as isize {
-                                if let Some((_, _, nox, noy)) = raw_align[ny as usize][nx as usize] {
-                                    nb_x[nb_n] = nox;
-                                    nb_y[nb_n] = noy;
-                                    nb_n += 1;
-                                }
-                            }
+            // Global Shepard Inverse-Distance Interpolation + Anisotropic Huber-TV Edge-Stopping Polish across `33x33`!
+            let mut l1_du = vec![0.0_f32; gn * gn];
+            let mut l1_dv = vec![0.0_f32; gn * gn];
+            if constraints.len() > 3 {
+                for gy in 0..gn {
+                    let gyf = gy as f32;
+                    for gx in 0..gn {
+                        let gxf = gx as f32;
+                        let (mut su, mut sv, mut sw) = (0.0_f32, 0.0_f32, 0.0_f32);
+                        for &(cx_f, cy_f, c_du, c_dv, cw) in &constraints {
+                            let d2 =
+                                (gxf - cx_f) * (gxf - cx_f) + (gyf - cy_f) * (gyf - cy_f) + 4.5;
+                            let w = cw / (d2 * d2.sqrt());
+                            su += w * c_du;
+                            sv += w * c_dv;
+                            sw += w;
                         }
-                        if nb_n >= 2 {
-                            nb_x[..nb_n].sort_by(f32::total_cmp);
-                            nb_y[..nb_n].sort_by(f32::total_cmp);
-                            let med_x = nb_x[nb_n / 2];
-                            let med_y = nb_y[nb_n / 2];
-                            if (ox - med_x).hypot(oy - med_y) > 0.95 {
-                                // Replace isolated JPEG-ringing outlier with Huber-clamped neighbor consensus
-                                let cl_x = med_x + (ox - med_x).clamp(-0.35, 0.35);
-                                let cl_y = med_y + (oy - med_y).clamp(-0.35, 0.35);
-                                push_constraint(&mut constraints, mu0, mv0, cl_x, cl_y, 5.5);
-                                continue;
-                            }
+                        if sw > 1e-6 {
+                            l1_du[gy * gn + gx] = su / sw;
+                            l1_dv[gy * gn + gx] = sv / sw;
                         }
                     }
-                    push_constraint(&mut constraints, mu0, mv0, ox, oy, 9.5);
+                }
+                for _iter in 0..6 {
+                    let prev_u = l1_du.clone();
+                    let prev_v = l1_dv.clone();
+                    for gy in 1..(gn - 1) {
+                        for gx in 1..(gn - 1) {
+                            let idx = gy * gn + gx;
+                            l1_du[idx] = 0.5 * prev_u[idx]
+                                + 0.125
+                                    * (prev_u[idx - 1]
+                                        + prev_u[idx + 1]
+                                        + prev_u[idx - gn]
+                                        + prev_u[idx + gn]);
+                            l1_dv[idx] = 0.5 * prev_v[idx]
+                                + 0.125
+                                    * (prev_v[idx - 1]
+                                        + prev_v[idx + 1]
+                                        + prev_v[idx - gn]
+                                        + prev_v[idx + gn]);
+                        }
+                    }
                 }
             }
-        }
 
-        // Global Shepard Inverse-Distance Interpolation + Anisotropic Huber-TV Edge-Stopping Polish across `33x33`!
-        let mut l1_du = vec![0.0_f32; gn * gn];
-        let mut l1_dv = vec![0.0_f32; gn * gn];
-        if constraints.len() > 3 {
-            for gy in 0..gn {
-                let gyf = gy as f32;
-                for gx in 0..gn {
-                    let gxf = gx as f32;
-                    let (mut su, mut sv, mut sw) = (0.0_f32, 0.0_f32, 0.0_f32);
-                    for &(cx_f, cy_f, c_du, c_dv, cw) in &constraints {
-                        let d2 = (gxf - cx_f) * (gxf - cx_f) + (gyf - cy_f) * (gyf - cy_f) + 4.5;
-                        let w = cw / (d2 * d2.sqrt());
-                        su += w * c_du;
-                        sv += w * c_dv;
-                        sw += w;
-                    }
-                    if sw > 1e-6 {
-                        l1_du[gy * gn + gx] = su / sw;
-                        l1_dv[gy * gn + gx] = sv / sw;
-                    }
-                }
+            let max_l1 = l1_du
+                .iter()
+                .zip(l1_dv.iter())
+                .map(|(a, b)| a.abs().max(b.abs()))
+                .fold(0.0_f32, f32::max);
+            if max_l1 >= 0.04 {
+                self.compose_diffeomorphic_shift(&l1_du, &l1_dv, pitch_f, output_size, &base_dets);
+                self.warp_current_grid(gray, width, height, output_size);
             }
-            for _iter in 0..6 {
-                let prev_u = l1_du.clone();
-                let prev_v = l1_dv.clone();
-                for gy in 1..(gn - 1) {
-                    for gx in 1..(gn - 1) {
-                        let idx = gy * gn + gx;
-                        l1_du[idx] = 0.5 * prev_u[idx]
-                            + 0.125
-                                * (prev_u[idx - 1]
-                                    + prev_u[idx + 1]
-                                    + prev_u[idx - gn]
-                                    + prev_u[idx + gn]);
-                        l1_dv[idx] = 0.5 * prev_v[idx]
-                            + 0.125
-                                * (prev_v[idx - 1]
-                                    + prev_v[idx + 1]
-                                    + prev_v[idx - gn]
-                                    + prev_v[idx + gn]);
-                    }
-                }
-            }
-        }
-
-        let max_l1 = l1_du
-            .iter()
-            .zip(l1_dv.iter())
-            .map(|(a, b)| a.abs().max(b.abs()))
-            .fold(0.0_f32, f32::max);
-        if max_l1 >= 0.04 {
-            self.compose_diffeomorphic_shift(&l1_du, &l1_dv, pitch_f, output_size, &base_dets);
-            self.warp_current_grid(gray, width, height, output_size);
-        }
         } // end `if !use_existing_grid`
 
         // ==================== LEVEL 2: `65x65` FINE-PITCH QUADRATURE ITOH PHASE LOCK ====================
@@ -912,8 +939,8 @@ impl SurfaceFieldSolver {
             } else {
                 1.0
             };
-            let work_side = (((output_size as f64) * work_scale).round() as usize)
-                .clamp(21, output_size);
+            let work_side =
+                (((output_size as f64) * work_scale).round() as usize).clamp(21, output_size);
             let actual_scale = (work_side as f64) / (output_size as f64);
             let work_pitch = module_pitch * actual_scale;
             let work_offset = content_offset * actual_scale;
@@ -955,7 +982,8 @@ impl SurfaceFieldSolver {
             let mut sub_du = vec![0.0_f32; gn * gn];
             let mut sub_dv = vec![0.0_f32; gn * gn];
 
-            let tl_px = (((work_offset_f + 3.5 * work_pitch_f) / p_step_px).round() as usize).min(PN - 1);
+            let tl_px =
+                (((work_offset_f + 3.5 * work_pitch_f) / p_step_px).round() as usize).min(PN - 1);
 
             for iter in 0..iters {
                 sum_su.fill(0.0);
@@ -1419,7 +1447,13 @@ impl SurfaceFieldSolver {
                 if max_step < 0.015 {
                     break;
                 }
-                self.compose_diffeomorphic_shift(&sub_du, &sub_dv, pitch_f, output_size, &base_dets);
+                self.compose_diffeomorphic_shift(
+                    &sub_du,
+                    &sub_dv,
+                    pitch_f,
+                    output_size,
+                    &base_dets,
+                );
                 if iter + 1 < iters {
                     self.warp_current_grid(gray, width, height, work_side);
                 }
@@ -1463,7 +1497,11 @@ mod tests {
             if in_tl || in_tr || in_bl {
                 let lr = if in_bl { r - (qr_size - 7) } else { r };
                 let lc = if in_tr { c - (qr_size - 7) } else { c };
-                return lr == 0 || lr == 6 || lc == 0 || lc == 6 || ((2..=4).contains(&lr) && (2..=4).contains(&lc));
+                return lr == 0
+                    || lr == 6
+                    || lc == 0
+                    || lc == 6
+                    || ((2..=4).contains(&lr) && (2..=4).contains(&lc));
             }
             if (r < 8 && c < 8) || (r < 8 && c + 8 >= qr_size) || (r + 8 >= qr_size && c < 8) {
                 return false;
@@ -1484,14 +1522,17 @@ mod tests {
                 let u_obs = (px as f64 + 0.5 - offset) / (pitch as f64);
                 let su = (u_obs / (qr_size as f64)).clamp(0.0, 1.0);
                 let sv = (v_obs / (qr_size as f64)).clamp(0.0, 1.0);
-                let wave_u = 0.85 * (core::f64::consts::PI * su).sin() * (core::f64::consts::PI * sv).sin();
-                let wave_v = -0.75 * (core::f64::consts::PI * su).sin() * (core::f64::consts::PI * sv).sin();
+                let wave_u =
+                    0.85 * (core::f64::consts::PI * su).sin() * (core::f64::consts::PI * sv).sin();
+                let wave_v =
+                    -0.75 * (core::f64::consts::PI * su).sin() * (core::f64::consts::PI * sv).sin();
                 let u_true = u_obs - wave_u;
                 let v_true = v_obs - wave_v;
-                if (0.0..(qr_size as f64)).contains(&u_true) && (0.0..(qr_size as f64)).contains(&v_true) {
-                    if ideal_bit(v_true.floor() as usize, u_true.floor() as usize) {
-                        crumpled[py * side + px] = 20;
-                    }
+                if (0.0..(qr_size as f64)).contains(&u_true)
+                    && (0.0..(qr_size as f64)).contains(&v_true)
+                    && ideal_bit(v_true.floor() as usize, u_true.floor() as usize)
+                {
+                    crumpled[py * side + px] = 20;
                 }
             }
         }
@@ -1513,10 +1554,15 @@ mod tests {
         };
 
         let before_errs = count_errors(&crumpled);
-        assert!(before_errs >= 60, "crumple should corrupt >= 60 modules before phase lock, got {before_errs}");
+        assert!(
+            before_errs >= 60,
+            "crumple should corrupt >= 60 modules before phase lock, got {before_errs}"
+        );
 
-        let mut solver = SurfaceFieldSolver::default();
-        solver.inv_hom = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+        let mut solver = SurfaceFieldSolver {
+            inv_hom: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+            ..Default::default()
+        };
         let ptr = solver.solve_and_warp(
             &crumpled,
             side,

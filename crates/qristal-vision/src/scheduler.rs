@@ -445,7 +445,10 @@ mod tests {
 
         // Low-posterior Rung 2 (`0.20 / 3800 = 5.26e-5`) vs InvertedFast channel (`0.42 / 1500 = 2.80e-4`)
         // vs Rung 0 seed (`0.65 / 180 = 3.61e-3`)
-        sched.push_hypothesis(dummy_task(0.20, HypothesisRung::Rung2UnifiedMeshHingeDeblur));
+        sched.push_hypothesis(dummy_task(
+            0.20,
+            HypothesisRung::Rung2UnifiedMeshHingeDeblur,
+        ));
         sched.push_channel(SensorChannel::InvertedFast, 0.42);
         sched.push_hypothesis(dummy_task(0.65, HypothesisRung::Rung0SeedProbe));
 

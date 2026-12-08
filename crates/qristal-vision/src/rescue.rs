@@ -1,11 +1,12 @@
-/// Resident SIMD128 rescue kernels:
-/// 1. Variogram + 4x4 Multi-Scale Block Variance Ratio gate (`should_attempt_rescue`)
-/// 2. Separable 3x3 [1, 2, 1] binomial Gaussian denoiser (`denoise_3x3`)
-/// 3. 3x3 unsharp contrast restorer (`unsharp_3x3`)
-/// 4. Overflow-free Q8 Log-Domain Retinex Summed-Area Table binarizer (`log_retinex_threshold`)
-/// 5. Separable (2r+1)x(2r+1) dark morphological closing (`morph_close_dark`)
+//! Resident SIMD128 rescue kernels:
+//! 1. Variogram + 4x4 Multi-Scale Block Variance Ratio gate (`should_attempt_rescue`)
+//! 2. Separable 3x3 [1, 2, 1] binomial Gaussian denoiser (`denoise_3x3`)
+//! 3. 3x3 unsharp contrast restorer (`unsharp_3x3`)
+//! 4. Overflow-free Q8 Log-Domain Retinex Summed-Area Table binarizer (`log_retinex_threshold`)
+//! 5. Separable (2r+1)x(2r+1) dark morphological closing (`morph_close_dark`)
 
 /// `round(256 * ln(g + 8))` for `g in 0..=255`.
+///
 /// Maximum value is `1422` (`g = 255`), so `1280 * 1280 * 1422 = 2.33e9 < u32::MAX` (100% overflow-free!).
 const fn build_log_q8_lut() -> [u16; 256] {
     // Const-compatible natural log via atanh series `ln(x) = 2 * sum_{k=0..} y^(2k+1)/(2k+1)` where `y = (x-1)/(x+1)`
@@ -17,7 +18,7 @@ const fn build_log_q8_lut() -> [u16; 256] {
         // Scale into [0.75, 1.5] by powers of 2 for rapid atanh convergence
         while x > 1.5 {
             x *= 0.5;
-            shift += 0.693_147_180_559_945_3_f64;
+            shift += core::f64::consts::LN_2;
         }
         let y = (x - 1.0) / (x + 1.0);
         let y2 = y * y;
@@ -50,7 +51,7 @@ const fn build_gamma_045_lut() -> [u8; 256] {
         let mut sh = 0.0;
         while t < 0.75 {
             t *= 2.0;
-            sh -= 0.693_147_180_559_945_3_f64;
+            sh -= core::f64::consts::LN_2;
         }
         let y = (t - 1.0) / (t + 1.0);
         let y2 = y * y;
@@ -72,7 +73,13 @@ const fn build_gamma_045_lut() -> [u8; 256] {
             n += 1;
         }
         let v = (exp_s * 255.0 + 0.5) as i32;
-        lut[g] = if v < 0 { 0 } else if v > 255 { 255 } else { v as u8 };
+        lut[g] = if v < 0 {
+            0
+        } else if v > 255 {
+            255
+        } else {
+            v as u8
+        };
         g += 1;
     }
     lut
@@ -218,25 +225,33 @@ pub fn compute_scene_signature(
         y += g_step;
     }
 
-    let (anisotropy, angle_rad, fx0, fy0, fx1, fy1) = if active_cnt >= 20 && rx1 > rx0 + 6 && ry1 > ry0 + 6 {
-        let tr = jxx + jyy;
-        let df = jxx - jyy;
-        let disc = (df * df + 4.0 * jxy * jxy).sqrt();
-        let l1 = 0.5 * (tr + disc);
-        let l2 = (0.5 * (tr - disc)).max(1e-6);
-        let pad_x = (((rx1 - rx0) as f64) * 0.1).round() as usize + 12;
-        let pad_y = (((ry1 - ry0) as f64) * 0.1).round() as usize + 12;
-        (
-            (l1 / l2).sqrt(),
-            0.5 * (2.0 * jxy).atan2(df),
-            rx0.saturating_sub(pad_x),
-            ry0.saturating_sub(pad_y),
-            (rx1 + pad_x).min(width - 1),
-            (ry1 + pad_y).min(height - 1),
-        )
-    } else {
-        (1.0, core::f64::consts::FRAC_PI_2, 0, 0, width - 1, height - 1)
-    };
+    let (anisotropy, angle_rad, fx0, fy0, fx1, fy1) =
+        if active_cnt >= 20 && rx1 > rx0 + 6 && ry1 > ry0 + 6 {
+            let tr = jxx + jyy;
+            let df = jxx - jyy;
+            let disc = (df * df + 4.0 * jxy * jxy).sqrt();
+            let l1 = 0.5 * (tr + disc);
+            let l2 = (0.5 * (tr - disc)).max(1e-6);
+            let pad_x = (((rx1 - rx0) as f64) * 0.1).round() as usize + 12;
+            let pad_y = (((ry1 - ry0) as f64) * 0.1).round() as usize + 12;
+            (
+                (l1 / l2).sqrt(),
+                0.5 * (2.0 * jxy).atan2(df),
+                rx0.saturating_sub(pad_x),
+                ry0.saturating_sub(pad_y),
+                (rx1 + pad_x).min(width - 1),
+                (ry1 + pad_y).min(height - 1),
+            )
+        } else {
+            (
+                1.0,
+                core::f64::consts::FRAC_PI_2,
+                0,
+                0,
+                width - 1,
+                height - 1,
+            )
+        };
 
     // Plane-Detrended 4x4 vs 1x1 Multi-Scale Block Variance Ratio!
     let bx_count = width / 4;
@@ -360,10 +375,7 @@ pub fn denoise_3x3(src: &[u8], tmp: &mut Vec<u16>, dst: &mut [u8], width: usize,
                     let v0 = v128_load(tmp.as_ptr().add(r0 + x) as *const v128);
                     let v1 = v128_load(tmp.as_ptr().add(r1 + x) as *const v128);
                     let v2 = v128_load(tmp.as_ptr().add(r2 + x) as *const v128);
-                    let sum = u16x8_add(
-                        u16x8_add(v0, v2),
-                        u16x8_add(u16x8_shl(v1, 1), round8),
-                    );
+                    let sum = u16x8_add(u16x8_add(v0, v2), u16x8_add(u16x8_shl(v1, 1), round8));
                     let res = u16x8_shr(sum, 4);
                     let packed = u8x16_narrow_i16x8(res, res);
                     let lo = u64x2_extract_lane::<0>(packed);
@@ -459,7 +471,8 @@ pub fn log_retinex_threshold(
                 .wrapping_sub(integral[rf1 + xf0]);
             let l_fine = (sum_f / area_f) as i32;
 
-            let local_log_q8 = (l_fine + (l_coarse - l_fine).clamp(-tau_step, tau_step)).max(0) as u32;
+            let local_log_q8 =
+                (l_fine + (l_coarse - l_fine).clamp(-tau_step, tau_step)).max(0) as u32;
             let cut_q8 = local_log_q8.saturating_sub(log_drop_q8);
             let pix_q8 = u32::from(LOG_Q8[usize::from(gray[out_off + x])]);
             binary[out_off + x] = if pix_q8 < cut_q8 { 0 } else { 255 };
@@ -600,7 +613,15 @@ pub fn dual_tone_hdr_gray(
     }
 }
 
-fn morph_pass_dark(src: &[u8], horiz: &mut [u8], dst: &mut [u8], width: usize, height: usize, radius: usize, dilate: bool) {
+fn morph_pass_dark(
+    src: &[u8],
+    horiz: &mut [u8],
+    dst: &mut [u8],
+    width: usize,
+    height: usize,
+    radius: usize,
+    dilate: bool,
+) {
     // Dark foreground = 0, white background = 255:
     // Dilating dark = min over neighborhood; Eroding dark = max over neighborhood!
     for y in 0..height {
@@ -645,7 +666,11 @@ fn morph_pass_dark(src: &[u8], horiz: &mut [u8], dst: &mut [u8], width: usize, h
                     let mut acc = v128_load(horiz.as_ptr().add(y0 * width + x) as *const v128);
                     for sy in (y0 + 1)..=y1 {
                         let v = v128_load(horiz.as_ptr().add(sy * width + x) as *const v128);
-                        acc = if dilate { u8x16_min(acc, v) } else { u8x16_max(acc, v) };
+                        acc = if dilate {
+                            u8x16_min(acc, v)
+                        } else {
+                            u8x16_max(acc, v)
+                        };
                     }
                     v128_store(dst.as_mut_ptr().add(out_off + x) as *mut v128, acc);
                 }
@@ -711,7 +736,11 @@ mod tests {
     fn log_q8_lut_matches_exact_ln_and_never_overflows() {
         for g in [0usize, 1, 16, 64, 128, 255] {
             let expected = (((g + 8) as f64).ln() * 256.0).round() as u16;
-            assert!(LOG_Q8[g].abs_diff(expected) <= 1, "g={g}: got {}, exp {expected}", LOG_Q8[g]);
+            assert!(
+                LOG_Q8[g].abs_diff(expected) <= 1,
+                "g={g}: got {}, exp {expected}",
+                LOG_Q8[g]
+            );
         }
         assert!(u64::from(LOG_Q8[255]) * (1280 * 1280) < u64::from(u32::MAX));
     }

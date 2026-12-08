@@ -1,0 +1,125 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  quality:
+    name: Format, Clippy, Docs & #![no_std]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Verify Zero Third-Party Crate Dependencies
+        run: |
+          total_pkgs=$(grep -c '^name = "' Cargo.lock)
+          own_pkgs=$(grep -c '^name = "qristal-' Cargo.lock)
+          echo "Workspace packages in Cargo.lock: ${own_pkgs} / ${total_pkgs}"
+          test "${total_pkgs}" -eq "${own_pkgs}"
+
+      - name: Check Rust Formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy (-D warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Build Rustdoc (-D warnings)
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --workspace --no-deps
+
+      - name: Verify #![no_std] Core Crates
+        run: cargo check -p qristal-trace -p qristal-hal -p qristal-codec --no-default-features
+
+  native:
+    name: Native (${{ matrix.os }}) & C99 FFI
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run Workspace Release Tests
+        run: cargo test --release --workspace
+
+      - name: Build Native CLI & C99 FFI
+        run: cargo build --release -p qristal-cli -p qristal-ffi
+
+      - name: CLI Encode -> Scan Round-Trip Smoke Test
+        shell: bash
+        run: |
+          ./target/release/qristal encode "qristal-ci-cli-roundtrip" --ec Q --out ci_qr.pgm
+          out=$(./target/release/qristal scan ci_qr.pgm --deadline-ms 42 --json)
+          echo "${out}"
+          echo "${out}" | grep -q '"text":"qristal-ci-cli-roundtrip"'
+          rm -f ci_qr.pgm
+
+      - name: C99 FFI Strict Compile & Execute Smoke Test (POSIX)
+        if: runner.os != 'Windows'
+        run: |
+          extra_libs="-lpthread -ldl -lm"
+          if [ "${RUNNER_OS}" = "macOS" ]; then
+            extra_libs="-lpthread -lm"
+          fi
+          cc -std=c99 -O2 -Wall -Wextra -Werror \
+            crates/qristal-ffi/examples/smoke_c99.c \
+            -I crates/qristal-ffi/include \
+            target/release/libqristal_ffi.a \
+            ${extra_libs} \
+            -o smoke_c99
+          ./smoke_c99
+          rm -f smoke_c99
+
+  wasm-web:
+    name: WebAssembly SIMD128 & @qristal/web SDK
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Build qristal-wasm (wasm32 SIMD128)
+        env:
+          RUSTFLAGS: -C target-feature=+simd128
+        run: |
+          cargo build --profile wasm-release --target wasm32-unknown-unknown -p qristal-wasm
+          cp target/wasm32-unknown-unknown/wasm-release/qristal_wasm.wasm packages/web/wasm/qristal_wasm.wasm
+
+      - name: Typecheck @qristal/web (tsc --noEmit)
+        run: npx --yes typescript@5.8.2 -p packages/web/tsconfig.json --noEmit
+
+      - name: Run @qristal/web End-to-End Smoke Test
+        run: node packages/web/test/smoke.ts

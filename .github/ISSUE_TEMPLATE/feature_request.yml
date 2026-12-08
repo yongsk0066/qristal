@@ -1,0 +1,19 @@
+name: Feature / Architecture Proposal
+description: Propose a geometric/algebraic improvement, HAL backend, or language binding
+title: "[Proposal]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Physical Failure Mode
+      description: What optical distortion, hardware platform, or integration workflow are you targeting?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Design
+      description: How does this fit cleanly into qristal's zero-dependency crate DAG and Anytime 4-Rung scheduler?
+    validations:
+      required: true

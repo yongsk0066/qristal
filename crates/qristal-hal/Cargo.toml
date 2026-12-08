@@ -4,8 +4,15 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "Hardware Abstraction Layer (SIMD128/NEON/AVX2, zero-copy strided ImageView, work-stealing parallel pool, monotonic budget clock) for qristal"
+repository.workspace = true
+documentation.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Hardware Abstraction Layer (#![no_std] core, SIMD128/NEON/AVX2, zero-copy strided ImageView, work-stealing pool, monotonic budget clock) for qristal"
 
 [features]
 default = ["std"]
 std = []
+
+[lints]
+workspace = true

@@ -153,7 +153,10 @@ impl CylMapper {
             let x3d = t3d * cos_p - s_rel * sin_p;
             let y3d = t3d * sin_p + s_rel * cos_p;
             let denom = (1.0 + ew * z3d).max(0.2);
-            (0.5 + (x3d + ex * z3d) / denom, 0.5 + (y3d + ey * z3d) / denom)
+            (
+                0.5 + (x3d + ex * z3d) / denom,
+                0.5 + (y3d + ey * z3d) / denom,
+            )
         };
 
         let corners = [raw(0.0, 0.0), raw(1.0, 0.0), raw(1.0, 1.0), raw(0.0, 1.0)];
@@ -369,7 +372,10 @@ impl ManifoldCalibrator {
         has_source_quad: bool,
     ) -> *const f64 {
         self.output = [0.0; 22];
-        if !(21..=177).contains(&qr_size) || width < 16 || height < 16 || gray.len() < width * height
+        if !(21..=177).contains(&qr_size)
+            || width < 16
+            || height < 16
+            || gray.len() < width * height
         {
             return self.output.as_ptr();
         }
@@ -845,7 +851,10 @@ impl ManifoldCalibrator {
                                 let shifted = [
                                     base_quad[0],
                                     base_quad[1],
-                                    (base_quad[2].0 + cyl_dp4x + dx, base_quad[2].1 + cyl_dp4y + dy),
+                                    (
+                                        base_quad[2].0 + cyl_dp4x + dx,
+                                        base_quad[2].1 + cyl_dp4y + dy,
+                                    ),
                                     base_quad[3],
                                 ];
                                 let Some(u2q_try) = UnitToQuad::from_quad(shifted) else {
@@ -1093,8 +1102,14 @@ mod tests {
             let m = CylMapper::new(phi, 1.55, 0.24, 0.31, -0.18, 0.12);
             for (u, v) in [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)] {
                 let (ue, ve) = m.map(u, v);
-                assert!((ue - u).abs() < 1e-10, "u corner drift at phi={phi}: {ue} vs {u}");
-                assert!((ve - v).abs() < 1e-10, "v corner drift at phi={phi}: {ve} vs {v}");
+                assert!(
+                    (ue - u).abs() < 1e-10,
+                    "u corner drift at phi={phi}: {ue} vs {u}"
+                );
+                assert!(
+                    (ve - v).abs() < 1e-10,
+                    "v corner drift at phi={phi}: {ve} vs {v}"
+                );
             }
         }
     }
