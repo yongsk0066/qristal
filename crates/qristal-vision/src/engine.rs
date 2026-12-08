@@ -251,6 +251,18 @@ impl VisionEngine {
         pool: &P,
         trace: &mut S,
     ) -> VisionDecodeResult {
+        self.decode_with_pool_trace_and_abort(view, config, clock, pool, trace, None)
+    }
+
+    pub fn decode_with_pool_trace_and_abort<P: ParallelPool, S: TraceSink>(
+        &mut self,
+        view: ImageView<'_>,
+        config: &DecodeConfig,
+        clock: &dyn MonotonicClock,
+        pool: &P,
+        trace: &mut S,
+        abort_flag: Option<&core::sync::atomic::AtomicBool>,
+    ) -> VisionDecodeResult {
         let t_start = clock.now_us();
         if view.width < 16 || view.height < 16 {
             let timings = TimingsUs {
@@ -286,7 +298,7 @@ impl VisionEngine {
                 eff_policy.deadline_us = eff_policy.deadline_us.max(1_500_000);
             }
         }
-        let budget = BudgetTracker::new(clock, eff_policy);
+        let budget = BudgetTracker::with_abort(clock, eff_policy, abort_flag);
 
         // ==================== STAGE I: ZERO-COPY `L0` LUMA INGEST & SCENE SIGNATURE (`~1.2 ms`) ====================
         // `L0` (`2.76MP`) binarization & CCL/Jordan trees are LAZILY deferred until `FineL0Raw`
@@ -375,14 +387,14 @@ impl VisionEngine {
         // Coarse-first `L3/L2/L1` proposal (`~2.2 ms`, with `L1` cross-symbol gap guard!) runs FIRST on ALL
         // `>= 640px` frames (both Single-QR and Multi-QR!), decoding `rotations`, `close`, `monitor`, `shadows`,
         // and large multi-QR symbols in `< 6ms` inside `42ms` realtime before `L0` binarization even runs!
-        if width.max(height) >= 640 {
+        if width.max(height) >= 384 {
             self.scheduler.push_channel_for_pixels(
                 SensorChannel::CoarseOctavesL3L2L1,
                 0.96,
                 pixels,
             );
             self.scheduler
-                .push_channel_for_pixels(SensorChannel::FineL0Raw, 0.64, pixels);
+                .push_channel_for_pixels(SensorChannel::FineL0Raw, 0.84, pixels);
         } else {
             self.scheduler
                 .push_channel_for_pixels(SensorChannel::FineL0Raw, 0.96, pixels);
@@ -402,10 +414,21 @@ impl VisionEngine {
             if scene.shadow_gradient >= 75.0 || scene.min_luma < 20 || scene.max_luma > 250 {
                 0.70
             } else {
-                0.46
+                0.44
             },
             pixels,
         );
+        if width.max(height) >= 320 {
+            self.scheduler.push_channel_for_pixels(
+                SensorChannel::CoarseL2BlindDeblurAndTopo,
+                if scene.anisotropy >= 1.45 || scene.shadow_gradient >= 70.0 {
+                    0.42
+                } else {
+                    0.27
+                },
+                pixels,
+            );
+        }
         self.scheduler.push_channel_for_pixels(
             SensorChannel::OccludedPoseGraphK2K1K0,
             0.43,
@@ -446,6 +469,9 @@ impl VisionEngine {
                 let batch = self.scheduler.pop_rung0_parallel_batch(48, &budget);
                 if batch.len() > 1 {
                     let t_w0 = clock.now_us();
+                    for t in &batch {
+                        self.ensure_plane_ready(t.plane, width, height, tile, gen, &budget);
+                    }
                     let outcomes: Vec<RungStepOutcome> = pool.map_indexed(&batch, |_i, task| {
                         if !budget.can_afford_us(120) {
                             return RungStepOutcome::Pruned;
@@ -482,6 +508,7 @@ impl VisionEngine {
                     continue;
                 } else if let Some(single_task) = batch.into_iter().next() {
                     let t_w0 = clock.now_us();
+                    self.ensure_plane_ready(single_task.plane, width, height, tile, gen, &budget);
                     let outcome =
                         if let Some(plane_slice) = self.plane_slice(single_task.plane, pixels) {
                             evaluate_hypothesis_rung(
@@ -521,6 +548,7 @@ impl VisionEngine {
                         continue;
                     }
                     let t_w0 = clock.now_us();
+                    self.ensure_plane_ready(task.plane, width, height, tile, gen, &budget);
                     let outcome = if let Some(plane_slice) = self.plane_slice(task.plane, pixels) {
                         evaluate_hypothesis_rung(
                             task,
@@ -656,6 +684,17 @@ impl VisionEngine {
         );
     }
 
+    fn ensure_inverted_gray_only(&mut self, width: usize, height: usize) {
+        let pixels = width * height;
+        if self.inv_generation == self.generation && self.inv_gray.len() == pixels {
+            return;
+        }
+        self.inv_generation = self.generation;
+        self.inv_gray.resize(pixels, 0);
+        self.inv_gray.copy_from_slice(&self.gray[..pixels]);
+        invert_u8_in_place(&mut self.inv_gray);
+    }
+
     fn ensure_inverted(&mut self, width: usize, height: usize, tile: usize) {
         let pixels = width * height;
         if self.inv_generation == self.generation
@@ -664,10 +703,7 @@ impl VisionEngine {
         {
             return;
         }
-        self.inv_generation = self.generation;
-        self.inv_gray.resize(pixels, 0);
-        self.inv_gray.copy_from_slice(&self.gray[..pixels]);
-        invert_u8_in_place(&mut self.inv_gray);
+        self.ensure_inverted_gray_only(width, height);
 
         self.inv_bin.resize(pixels, 255);
         self.inv_thr.resize(pixels, 128.0);
@@ -678,6 +714,77 @@ impl VisionEngine {
             &mut self.inv_bin,
             &mut self.inv_thr,
         );
+    }
+
+    fn ensure_retinex_and_hdr_from_l1(&mut self, width: usize, height: usize, gen: u64) {
+        let pixels = width * height;
+        if self.ret_generation == gen
+            && self.ret_gray.len() == pixels
+            && self.hdr_gray.len() == pixels
+        {
+            return;
+        }
+        PYRAMID.with_borrow_mut(|pyr| {
+            if pyr.ensure_built_l1(&self.gray, width, height, gen) {
+                let hw = pyr.half_w;
+                let hh = pyr.half_h;
+                let upsample_2x = |src: &[u8], dst: &mut Vec<u8>| {
+                    dst.resize(pixels, 0);
+                    for y in 0..height {
+                        let sy = (y >> 1).min(hh - 1);
+                        let srow = &src[sy * hw..(sy + 1) * hw];
+                        let drow = &mut dst[y * width..(y + 1) * width];
+                        for (x, slot) in drow.iter_mut().enumerate() {
+                            *slot = srow[(x >> 1).min(hw - 1)];
+                        }
+                    }
+                };
+                upsample_2x(&pyr.ret_half, &mut self.ret_gray);
+                upsample_2x(&pyr.hdr_half, &mut self.hdr_gray);
+                self.inv_ret_gray.resize(pixels, 0);
+                self.inv_ret_gray.copy_from_slice(&self.ret_gray);
+                invert_u8_in_place(&mut self.inv_ret_gray);
+            }
+        });
+    }
+
+    fn ensure_plane_ready(
+        &mut self,
+        plane: SamplePlane,
+        width: usize,
+        height: usize,
+        _tile: usize,
+        gen: u64,
+        budget: &BudgetTracker<'_>,
+    ) {
+        let pixels = width * height;
+        if self.plane_slice(plane, pixels).is_some() {
+            return;
+        }
+        match plane {
+            SamplePlane::RawL0 => {}
+            SamplePlane::InvertedL0 => {
+                self.ensure_inverted_gray_only(width, height);
+            }
+            SamplePlane::RetinexL0 | SamplePlane::HdrL0 | SamplePlane::InvertedRetinexL0 => {
+                let full_l0_cost = 2_400 + (18_500 * pixels as u64) / 1_000_000;
+                if pixels <= 800_000 || budget.can_afford_us(full_l0_cost + 6_000) {
+                    self.ensure_retinex_and_hdr(width, height, gen);
+                } else {
+                    self.ensure_retinex_and_hdr_from_l1(width, height, gen);
+                }
+            }
+            SamplePlane::AuxDenoisedL0 => {
+                let aux_cost = 600 + (4_500 * pixels as u64) / 1_000_000;
+                if pixels <= 800_000 || budget.can_afford_us(aux_cost + 2_000) {
+                    self.ensure_aux_denoised(width, height, gen);
+                } else {
+                    self.aux_denoised_generation = gen;
+                    self.aux_gray.resize(pixels, 0);
+                    self.aux_gray.copy_from_slice(&self.gray[..pixels]);
+                }
+            }
+        }
     }
 
     fn ensure_retinex_and_hdr(&mut self, width: usize, height: usize, gen: u64) {
@@ -880,9 +987,19 @@ impl VisionEngine {
             }
 
             SensorChannel::InvertedFast => {
-                self.ensure_inverted(width, height, tile);
-                // Harvest `L1` (`1/2x`) inverted + `L0` inverted
-                let mut inv_cands = harvest_single_plane_finders(&self.inv_bin, width, height, 1);
+                let full_l0_inv_cost = 1_000 + (9_800 * pixels as u64) / 1_000_000;
+                let run_full_l0 =
+                    pixels <= 800_000 || budget.can_afford_us(full_l0_inv_cost + 4_000);
+                if run_full_l0 {
+                    self.ensure_inverted(width, height, tile);
+                } else {
+                    self.ensure_inverted_gray_only(width, height);
+                }
+                let mut inv_cands = if run_full_l0 {
+                    harvest_single_plane_finders(&self.inv_bin, width, height, 1)
+                } else {
+                    Vec::new()
+                };
                 let inv_half_cands = PYRAMID.with_borrow_mut(|pyr| {
                     if pyr.ensure_raw_octaves(&self.gray, width, height, gen)
                         && pyr.half_w >= 16
@@ -903,6 +1020,14 @@ impl VisionEngine {
                                         pt.0 = pt.0 * 2.0 + 0.5;
                                         pt.1 = pt.1 * 2.0 + 0.5;
                                     }
+                                }
+                                if !run_full_l0 {
+                                    *f = refine_coarse_finder_on_l0(
+                                        *f,
+                                        &self.inv_gray,
+                                        width,
+                                        height,
+                                    );
                                 }
                             }
                             return hc;
@@ -1054,6 +1179,108 @@ impl VisionEngine {
             }
 
             SensorChannel::RetinexAndDualToneHdr => {
+                let full_l0_ret_cost = 2_400 + (18_500 * pixels as u64) / 1_000_000;
+                let use_l1_fast =
+                    pixels > 800_000 && !budget.can_afford_us(full_l0_ret_cost + 6_000);
+
+                if use_l1_fast {
+                    // `L1` (`1/2x`, `<= 1024px`) Decoupled Retinex + Dual-Tone HDR (`~3.1 ms` on `12.2 MP`!):
+                    // Proposes finders at `L1`, refines subpixel corners on `L0`, and enqueues across `RawL0`,
+                    // `RetinexL0`, and `HdrL0` inside `42ms` (and `16ms`) realtime budgets!
+                    let (ret_h_bin, hdr_h_bin, hw, hh) = PYRAMID.with_borrow_mut(|pyr| {
+                        if pyr.ensure_built_l1(&self.gray, width, height, gen) {
+                            (
+                                pyr.ret_bin_half.clone(),
+                                pyr.hdr_bin_half.clone(),
+                                pyr.half_w,
+                                pyr.half_h,
+                            )
+                        } else {
+                            (Vec::new(), Vec::new(), 0, 0)
+                        }
+                    });
+                    if hw >= 24 && hh >= 24 {
+                        let scale_and_refine = |mut list: Vec<FinderObs>| -> Vec<FinderObs> {
+                            for f in &mut list {
+                                f.cx = f.cx * 2.0 + 0.5;
+                                f.cy = f.cy * 2.0 + 0.5;
+                                f.size *= 2.0;
+                                if let Some(ref mut cs) = f.corners {
+                                    for pt in cs.iter_mut() {
+                                        pt.0 = pt.0 * 2.0 + 0.5;
+                                        pt.1 = pt.1 * 2.0 + 0.5;
+                                    }
+                                }
+                                *f = refine_coarse_finder_on_l0(*f, &self.gray, width, height);
+                            }
+                            list
+                        };
+
+                        let ret_cands =
+                            scale_and_refine(harvest_single_plane_finders(&ret_h_bin, hw, hh, 0));
+                        let hdr_cands =
+                            scale_and_refine(harvest_single_plane_finders(&hdr_h_bin, hw, hh, 0));
+
+                        for (cands, planes, base_off) in [
+                            (
+                                &ret_cands,
+                                &[
+                                    (SamplePlane::RawL0, "tier1b-l1-retinex-raw", 0.74_f64),
+                                    (SamplePlane::RetinexL0, "tier1b-l1-retinex", 0.71_f64),
+                                ][..],
+                                310_000u64,
+                            ),
+                            (
+                                &hdr_cands,
+                                &[
+                                    (SamplePlane::RawL0, "tier1b-l1-hdr-raw", 0.73_f64),
+                                    (SamplePlane::HdrL0, "tier1b-l1-dual-tone-hdr", 0.71_f64),
+                                ][..],
+                                330_000u64,
+                            ),
+                        ] {
+                            let poses = select_top_three_finder_poses_with_frame(
+                                cands,
+                                Some((&self.gray, width, height)),
+                                if single_mode { 4 } else { max_cliques },
+                            );
+                            for (idx, pose) in poses.into_iter().enumerate() {
+                                for (p_i, &(pl, label, base_p)) in planes.iter().enumerate() {
+                                    let ht = HypothesisTask::new(
+                                        HypothesisKind::ThreeFinder(pose),
+                                        pl,
+                                        label,
+                                        gen.wrapping_add(base_off + (p_i * 500 + idx * 17) as u64),
+                                        allow_landmark && pl == SamplePlane::RawL0 && idx == 0,
+                                        base_p - (idx as f64 * 0.05).min(0.25),
+                                    );
+                                    if is_task_spatially_distinct(&ht, accepted_l0_quads) {
+                                        self.scheduler.push_hypothesis(ht);
+                                    }
+                                }
+                            }
+                            if single_mode && cands.len() >= 2 {
+                                let two_p =
+                                    propose_two_finder_poses(cands, &self.gray, width, height, 3);
+                                for (idx, tp) in two_p.into_iter().enumerate() {
+                                    let ht = HypothesisTask::new(
+                                        HypothesisKind::TwoFinder(tp),
+                                        planes[1].0,
+                                        planes[1].1,
+                                        gen.wrapping_add(base_off + 4_000 + idx as u64 * 13),
+                                        false,
+                                        0.66 - (idx as f64 * 0.05),
+                                    );
+                                    if is_task_spatially_distinct(&ht, accepted_l0_quads) {
+                                        self.scheduler.push_hypothesis(ht);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return None;
+                }
+
                 self.ensure_l0_binary(width, height, tile);
                 self.ensure_retinex_and_hdr(width, height, gen);
                 let (tasks, _) = collect_pose_graph_tasks(
@@ -1089,13 +1316,39 @@ impl VisionEngine {
                     }
                 }
 
-                // Direct `hdr_bin_1x` finder harvest (`bright_spots`, `brightness`, `glare` halation)
-                let hdr_bin = PYRAMID.with_borrow(|p| p.hdr_bin_1x.clone());
+                // Direct `hdr_bin_1x` + `hdr_bin_half` finder harvest (`bright_spots`, `brightness`, `glare` halation)
+                let (hdr_bin, hdr_h_bin, hw, hh) = PYRAMID.with_borrow(|p| {
+                    (
+                        p.hdr_bin_1x.clone(),
+                        p.hdr_bin_half.clone(),
+                        p.half_w,
+                        p.half_h,
+                    )
+                });
                 if hdr_bin.len() == pixels
                     && self.hdr_gray.len() == pixels
                     && budget.can_afford_us((2_200 * pixels as u64) / 1_000_000 + 600)
                 {
-                    let hdr_cands = harvest_single_plane_finders(&hdr_bin, width, height, 0);
+                    let mut hdr_cands = harvest_single_plane_finders(&hdr_bin, width, height, 0);
+                    if hw >= 24 && hh >= 24 && hdr_h_bin.len() == hw * hh {
+                        for mut hf in harvest_single_plane_finders(&hdr_h_bin, hw, hh, 0) {
+                            hf.cx = hf.cx * 2.0 + 0.5;
+                            hf.cy = hf.cy * 2.0 + 0.5;
+                            hf.size *= 2.0;
+                            if let Some(ref mut cs) = hf.corners {
+                                for pt in cs.iter_mut() {
+                                    pt.0 = pt.0 * 2.0 + 0.5;
+                                    pt.1 = pt.1 * 2.0 + 0.5;
+                                }
+                            }
+                            hf = refine_coarse_finder_on_l0(hf, &self.hdr_gray, width, height);
+                            if !hdr_cands.iter().any(|e| {
+                                (e.cx - hf.cx).hypot(e.cy - hf.cy) < e.size.max(hf.size) * 0.35
+                            }) {
+                                hdr_cands.push(hf);
+                            }
+                        }
+                    }
                     let hdr_poses = select_top_three_finder_poses_with_frame(
                         &hdr_cands,
                         Some((&self.hdr_gray, width, height)),
@@ -1109,6 +1362,130 @@ impl VisionEngine {
                             gen.wrapping_add(350_000 + idx as u64 * 19),
                             allow_landmark && idx == 0,
                             0.72 - (idx as f64 * 0.05),
+                        );
+                        if is_task_spatially_distinct(&ht, accepted_l0_quads) {
+                            self.scheduler.push_hypothesis(ht);
+                        }
+                    }
+                }
+                None
+            }
+
+            SensorChannel::CoarseL2BlindDeblurAndTopo => {
+                // 1) `L2` (`1/4x`, `<= 512px`) Cepstral Blind PSF Pre-Deblur (`< 1.4 ms`)
+                // 2) `L2` 256-Bucket Flash-Cubical Persistent Homology Concentric Finder (`< 1.1 ms`)
+                let (deb_bin, raw_q, ret_q, qw, qh) = PYRAMID.with_borrow_mut(|pyr| {
+                    let _ = pyr.ensure_raw_octaves(&self.gray, width, height, gen);
+                    let has_deb = pyr.ensure_deblurred_l2(&self.gray, width, height, gen);
+                    (
+                        has_deb.then(|| pyr.l2_deblur_bin.clone()),
+                        pyr.raw_quart.clone(),
+                        (pyr.ret_quart.len() == pyr.quart_w * pyr.quart_h)
+                            .then(|| pyr.ret_quart.clone()),
+                        pyr.quart_w,
+                        pyr.quart_h,
+                    )
+                });
+                if qw < 28 || qh < 28 || raw_q.len() < qw * qh {
+                    return None;
+                }
+                let scale_l2_to_l0 = |mut f: FinderObs| -> FinderObs {
+                    f.cx = f.cx * 4.0 + 1.5;
+                    f.cy = f.cy * 4.0 + 1.5;
+                    f.size *= 4.0;
+                    if let Some(ref mut cs) = f.corners {
+                        for pt in cs.iter_mut() {
+                            pt.0 = pt.0 * 4.0 + 1.5;
+                            pt.1 = pt.1 * 4.0 + 1.5;
+                        }
+                    }
+                    refine_coarse_finder_on_l0(f, &self.gray, width, height)
+                };
+
+                let mut l2_cands: Vec<FinderObs> = Vec::new();
+                if let Some(db) = deb_bin {
+                    for f in harvest_single_plane_finders(&db, qw, qh, 0) {
+                        l2_cands.push(scale_l2_to_l0(f));
+                    }
+                }
+
+                // Flash-Cubical 256-bucket grayscale sublevel-set persistent homology on `L2`
+                let persist_records = TOPO.with_borrow_mut(|topo| {
+                    let n = topo.detect_flash_cubical_persistence_on(&raw_q, qw, qh);
+                    topo.output_slice()[..n * 12].to_vec()
+                });
+                for rec in persist_records.chunks_exact(12) {
+                    let f = scale_l2_to_l0(FinderObs {
+                        cx: rec[0],
+                        cy: rec[1],
+                        size: rec[2],
+                        score: rec[3],
+                        polarity: 0,
+                        corners: None,
+                        run_confirmed: true,
+                    });
+                    if !l2_cands
+                        .iter()
+                        .any(|e| (e.cx - f.cx).hypot(e.cy - f.cy) < e.size.max(f.size) * 0.35)
+                    {
+                        l2_cands.push(f);
+                    }
+                }
+
+                if let Some(rq) = ret_q {
+                    if budget.can_afford_us(900) {
+                        let ret_persist = TOPO.with_borrow_mut(|topo| {
+                            let n = topo.detect_flash_cubical_persistence_on(&rq, qw, qh);
+                            topo.output_slice()[..n * 12].to_vec()
+                        });
+                        for rec in ret_persist.chunks_exact(12) {
+                            let f = scale_l2_to_l0(FinderObs {
+                                cx: rec[0],
+                                cy: rec[1],
+                                size: rec[2],
+                                score: rec[3],
+                                polarity: 0,
+                                corners: None,
+                                run_confirmed: true,
+                            });
+                            if !l2_cands.iter().any(|e| {
+                                (e.cx - f.cx).hypot(e.cy - f.cy) < e.size.max(f.size) * 0.35
+                            }) {
+                                l2_cands.push(f);
+                            }
+                        }
+                    }
+                }
+
+                if l2_cands.len() >= 3 {
+                    let poses = select_top_three_finder_poses_with_frame(
+                        &l2_cands,
+                        Some((&self.gray, width, height)),
+                        if single_mode { 4 } else { max_cliques },
+                    );
+                    for (idx, pose) in poses.into_iter().enumerate() {
+                        let ht = HypothesisTask::new(
+                            HypothesisKind::ThreeFinder(pose),
+                            SamplePlane::RawL0,
+                            "tier1c-l2-deblur-cubical-ph",
+                            gen.wrapping_add(370_000 + idx as u64 * 17),
+                            false,
+                            0.72 - (idx as f64 * 0.05).min(0.25),
+                        );
+                        if is_task_spatially_distinct(&ht, accepted_l0_quads) {
+                            self.scheduler.push_hypothesis(ht);
+                        }
+                    }
+                } else if single_mode && l2_cands.len() == 2 {
+                    let two_p = propose_two_finder_poses(&l2_cands, &self.gray, width, height, 3);
+                    for (idx, tp) in two_p.into_iter().enumerate() {
+                        let ht = HypothesisTask::new(
+                            HypothesisKind::TwoFinder(tp),
+                            SamplePlane::RawL0,
+                            "tier1c-l2-two-finder-ph",
+                            gen.wrapping_add(375_000 + idx as u64 * 13),
+                            false,
+                            0.64 - (idx as f64 * 0.05),
                         );
                         if is_task_spatially_distinct(&ht, accepted_l0_quads) {
                             self.scheduler.push_hypothesis(ht);
@@ -1487,23 +1864,72 @@ impl VisionEngine {
             }
 
             SensorChannel::MorphDotMatrix => {
-                self.ensure_l0_binary(width, height, tile);
-                self.ensure_aux_denoised(width, height, gen);
-                self.aux_bin.resize(pixels, 255);
-                morph_close_dark(
-                    &self.binary,
-                    &mut self.morph_s1,
-                    &mut self.morph_s2,
-                    &mut self.aux_bin,
-                    width,
-                    height,
-                    1,
-                );
-                let dot_cands = harvest_single_plane_finders(&self.aux_bin, width, height, 0);
+                let full_morph_cost = 1_800 + (17_500 * pixels as u64) / 1_000_000;
+                let dot_cands =
+                    if pixels > 800_000 && !budget.can_afford_us(full_morph_cost + 4_000) {
+                        let half_bin = PYRAMID.with_borrow_mut(|p| {
+                            if p.ensure_raw_octaves(&self.gray, width, height, gen)
+                                && p.half_w >= 24
+                                && p.half_h >= 24
+                            {
+                                Some((p.raw_bin_half.clone(), p.half_w, p.half_h))
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some((hb, hw, hh)) = half_bin {
+                            self.aux_bin.resize(hw * hh, 255);
+                            morph_close_dark(
+                                &hb,
+                                &mut self.morph_s1,
+                                &mut self.morph_s2,
+                                &mut self.aux_bin,
+                                hw,
+                                hh,
+                                1,
+                            );
+                            let mut hc = harvest_single_plane_finders(&self.aux_bin, hw, hh, 0);
+                            for f in &mut hc {
+                                f.cx = f.cx * 2.0 + 0.5;
+                                f.cy = f.cy * 2.0 + 0.5;
+                                f.size *= 2.0;
+                                if let Some(ref mut cs) = f.corners {
+                                    for pt in cs.iter_mut() {
+                                        pt.0 = pt.0 * 2.0 + 0.5;
+                                        pt.1 = pt.1 * 2.0 + 0.5;
+                                    }
+                                }
+                                *f = refine_coarse_finder_on_l0(*f, &self.gray, width, height);
+                            }
+                            hc
+                        } else {
+                            Vec::new()
+                        }
+                    } else {
+                        self.ensure_l0_binary(width, height, tile);
+                        self.ensure_aux_denoised(width, height, gen);
+                        self.aux_bin.resize(pixels, 255);
+                        morph_close_dark(
+                            &self.binary,
+                            &mut self.morph_s1,
+                            &mut self.morph_s2,
+                            &mut self.aux_bin,
+                            width,
+                            height,
+                            1,
+                        );
+                        harvest_single_plane_finders(&self.aux_bin, width, height, 0)
+                    };
+                let ref_gray: &[u8] =
+                    if self.aux_denoised_generation == gen && self.aux_gray.len() == pixels {
+                        &self.aux_gray
+                    } else {
+                        &self.gray
+                    };
                 if dot_cands.len() >= 3 {
                     let poses = select_top_three_finder_poses_with_frame(
                         &dot_cands,
-                        Some((&self.aux_gray, width, height)),
+                        Some((ref_gray, width, height)),
                         5,
                     );
                     for (idx, pose) in poses.into_iter().enumerate() {
@@ -1520,8 +1946,7 @@ impl VisionEngine {
                         }
                     }
                 } else if dot_cands.len() == 2 {
-                    let two_dot =
-                        propose_two_finder_poses(&dot_cands, &self.aux_gray, width, height, 3);
+                    let two_dot = propose_two_finder_poses(&dot_cands, ref_gray, width, height, 3);
                     for (idx, tp) in two_dot.into_iter().enumerate() {
                         let ht = HypothesisTask::new(
                             HypothesisKind::TwoFinder(tp),
@@ -1635,6 +2060,17 @@ impl VisionEngine {
             .apply(&crop_gray, cw, 8, &mut crop_bin, &mut crop_thr);
         let cands = harvest_single_plane_finders(&crop_bin, cw, ch, 0);
         let poses = select_top_three_finder_poses_with_frame(&cands, Some((&crop_gray, cw, ch)), 3);
+
+        // `crop_gray` lives in ROI-local `(0..cw, 0..ch)` coordinates, so isolate `POSE_MEMO`
+        // from full-frame `(0..width, 0..height)` keys and restore full-frame memo on return!
+        struct RoiPoseMemoGuard(Vec<PosePlaneKey>);
+        impl Drop for RoiPoseMemoGuard {
+            fn drop(&mut self) {
+                POSE_MEMO.with_borrow_mut(|m| *m = core::mem::take(&mut self.0));
+            }
+        }
+        let saved_memo = POSE_MEMO.with_borrow_mut(core::mem::take);
+        let _memo_guard = RoiPoseMemoGuard(saved_memo);
 
         for (idx, pose) in poses.into_iter().enumerate() {
             if !budget.can_afford_us(400) {
@@ -3195,7 +3631,7 @@ fn eval_rung3_phase_field_and_cylinder(
                 best_hom.geom.content_offset,
                 best_hom.geom.module_pitch,
                 false,
-                8,
+                10,
             );
             if ptr.is_null() {
                 None
@@ -4189,7 +4625,7 @@ fn build_mesh_hit_details(
     }
 }
 
-type PosePlaneKey = (SamplePlane, i32, i32, i32, i32, i32, i32);
+type PosePlaneKey = (SamplePlane, bool, i32, i32, i32, i32, i32, i32);
 
 std::thread_local! {
     static POSE_MEMO: std::cell::RefCell<Vec<PosePlaneKey>> =
@@ -4203,8 +4639,11 @@ fn clear_pose_memo() {
 fn mark_pose_started_on_plane(pose: &ThreeFinderPose, plane: SamplePlane) -> bool {
     let quant = (pose.avg_finder_px * 0.25).max(2.0);
     let q = |v: f64| (v / quant).round() as i32;
-    let key: PosePlaneKey = (
-        plane,
+    let has_quads = (usize::from(pose.tl.corners.is_some())
+        + usize::from(pose.tr.corners.is_some())
+        + usize::from(pose.bl.corners.is_some()))
+        >= 2;
+    let (qx0, qy0, qx1, qy1, qx2, qy2) = (
         q(pose.tl.cx),
         q(pose.tl.cy),
         q(pose.tr.cx),
@@ -4212,8 +4651,13 @@ fn mark_pose_started_on_plane(pose: &ThreeFinderPose, plane: SamplePlane) -> boo
         q(pose.bl.cx),
         q(pose.bl.cy),
     );
+    let key: PosePlaneKey = (plane, has_quads, qx0, qy0, qx1, qy1, qx2, qy2);
+    let quad_key: PosePlaneKey = (plane, true, qx0, qy0, qx1, qy1, qx2, qy2);
     POSE_MEMO.with_borrow_mut(|m| {
-        if m.contains(&key) {
+        // Never allow a cornerless (`has_quads = false`) coarse probe to block a subsequent
+        // 4-corner quad-confirmed (`has_quads = true`) pose, while a quad-confirmed pose
+        // suppresses later cornerless duplicates!
+        if m.contains(&key) || (!has_quads && m.contains(&quad_key)) {
             false
         } else {
             m.push(key);

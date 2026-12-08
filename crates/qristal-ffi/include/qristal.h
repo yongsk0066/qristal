@@ -58,6 +58,7 @@ typedef struct QristalEncodeResult {
 
 QristalEngine* qristal_engine_create(void);
 void qristal_engine_destroy(QristalEngine* engine);
+void qristal_engine_request_abort(QristalEngine* engine);
 
 QristalDecodeResult* qristal_decode_image(
     QristalEngine* engine,

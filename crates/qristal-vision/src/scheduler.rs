@@ -101,6 +101,8 @@ pub enum SensorChannel {
     Gl2AnisotropicTilt,
     /// Multi-octave Intrinsic Retinex + Dual-Tone Sigmoidal HDR (`bright_spots`, `brightness`, `glare`).
     RetinexAndDualToneHdr,
+    /// `L2` (`<= 512px`) Cepstral Blind Pre-Deblur + 256-Bucket Flash-Cubical Persistent Homology (`blurred`, `bright_spots`, `Axis 25`).
+    CoarseL2BlindDeblurAndTopo,
     /// Unified `k = 2` two-finder poses (across Raw / Retinex / HDR / Inverted) + `k in {1, 0}` occluded pose graph.
     OccludedPoseGraphK2K1K0,
     /// Native `L_sensor` (`12.2 MP`) high-res tile scan (`boofcv/lots`) & Bragg Saliency Top-3 ROI zoom.
@@ -124,19 +126,23 @@ impl SensorChannel {
     #[inline]
     pub const fn estimated_cost_us_for_pixels(self, pixels: usize) -> u64 {
         let px = pixels as u64;
-        let (base, per_mpix) = match self {
-            Self::CoarseOctavesL3L2L1 => (800, 2_200),
-            Self::FineL0Raw => (1_000, 8_200),
-            Self::InvertedFast => (1_000, 9_800),
-            Self::Gl2AnisotropicTilt => (1_200, 7_500),
-            Self::RetinexAndDualToneHdr => (2_400, 18_500),
-            Self::OccludedPoseGraphK2K1K0 => (1_600, 10_500),
-            Self::SensorHighResAndSaliency => (1_600, 10_500),
-            Self::SubThresholdRing5dB => (1_800, 12_500),
-            Self::MorphDotMatrix => (1_800, 17_500),
-            Self::SubNyquist2xUpsample => (1_800, 6_000),
-        };
-        base + (per_mpix * px) / 1_000_000
+        // Auxiliary radiometric/morphological channels decouple finder proposal onto `L1` (`1/2x`, `px / 4`)
+        // when `pixels > 307_200`, and `CoarseL2BlindDeblurAndTopo` runs on `L2` (`px / 16`).
+        let l1_px = if px > 307_200 { px / 4 } else { px };
+        let l2_px = if px > 120_000 { px / 16 } else { px / 4 };
+        match self {
+            Self::CoarseOctavesL3L2L1 => 800 + (2_200 * px) / 1_000_000,
+            Self::FineL0Raw => 1_000 + (8_200 * px) / 1_000_000,
+            Self::InvertedFast => 900 + (9_500 * l1_px) / 1_000_000,
+            Self::Gl2AnisotropicTilt => 1_100 + (7_500 * l1_px) / 1_000_000,
+            Self::RetinexAndDualToneHdr => 1_800 + (16_500 * l1_px) / 1_000_000,
+            Self::CoarseL2BlindDeblurAndTopo => 1_900 + (14_000 * l2_px) / 1_000_000,
+            Self::OccludedPoseGraphK2K1K0 => 1_400 + (9_500 * l1_px) / 1_000_000,
+            Self::SensorHighResAndSaliency => 1_600 + (10_500 * px) / 1_000_000,
+            Self::SubThresholdRing5dB => 1_500 + (11_500 * l1_px) / 1_000_000,
+            Self::MorphDotMatrix => 1_500 + (16_000 * l1_px) / 1_000_000,
+            Self::SubNyquist2xUpsample => 1_800 + (6_000 * px) / 1_000_000,
+        }
     }
 }
 

@@ -2,8 +2,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 use qristal_codec::tables::{fixed_function_bit, Version};
 use qristal_codec::{
-    decode_soft_grid, extract_soft_version_info, probe_format_plausibility, DecodedQrPayload,
-    SoftGrid,
+    decode_soft_grid, extract_soft_version_info, probe_format_plausibility,
+    try_disjoint_phase_slip_recovery, DecodedQrPayload, SoftGrid,
 };
 use qristal_hal::BudgetTracker;
 
@@ -81,6 +81,7 @@ fn calibrate_raw_modules_to_llr(
     let tx_cnt = qr_size.div_ceil(tile_mods);
     let ty_cnt = qr_size.div_ceil(tile_mods);
     let mut tile_dark = vec![40.0_f32; tx_cnt * ty_cnt];
+    let mut tile_med_white = vec![215.0_f32; tx_cnt * ty_cnt];
     let mut tile_light = vec![215.0_f32; tx_cnt * ty_cnt];
     let mut global_min = 255.0_f32;
     let mut global_max = 0.0_f32;
@@ -103,32 +104,70 @@ fn calibrate_raw_modules_to_llr(
             }
             vals.sort_by(|a, b| a.total_cmp(b));
             let lo = vals[vals.len() / 6];
+            let mw = vals[(vals.len() * 68) / 100];
             let hi = vals[(vals.len() * 5) / 6];
             if hi - lo >= 10.0 {
                 tile_dark[ty * tx_cnt + tx] = lo;
+                tile_med_white[ty * tx_cnt + tx] = mw;
                 tile_light[ty * tx_cnt + tx] = hi;
             } else {
                 tile_dark[ty * tx_cnt + tx] = global_min;
+                tile_med_white[ty * tx_cnt + tx] = global_max;
                 tile_light[ty * tx_cnt + tx] = global_max;
             }
         }
     }
 
+    let ver_opt = Version::from_matrix_size(qr_size);
     let glare_weight = |r: usize, c: usize| -> f32 {
-        if global_max < 248.0 {
+        if global_max < 246.0 {
             return 1.0;
         }
         let ty = (r / tile_mods).min(ty_cnt - 1);
         let tx = (c / tile_mods).min(tx_cnt - 1);
         let lo = tile_dark[ty * tx_cnt + tx];
+        let mw = tile_med_white[ty * tx_cnt + tx];
         let hi = tile_light[ty * tx_cnt + tx];
         let span = hi - lo;
+        let v = raw_mod[r * qr_size + c];
+        let is_func = ver_opt.is_some_and(|ver| fixed_function_bit(ver, r, c).is_some());
+
+        if !is_func {
+            // Conditional Right-Censored Tobit Log-Survival Model (`Y = min(Y*, C)`):
+            // 1) Normal bright/digital white cards and lit 3D Lambertian facets (`mw > 250.5`, where the
+            //    local 68th-percentile diffuse white median of the `7x7` facet itself is `> 250.5`) have
+            //    `P(Y* >= C | white) >> P(Y* >= C | dark)` and retain 100% of their positive white LLR!
+            // 2) Localized super-white specular glints spiking above the tile's 68th-percentile diffuse
+            //    white baseline (`mw <= 250.5 && v > mw + 2.2 && v >= 249.0`, breakdown point = 15 glints
+            //    per `7x7` tile!) smoothly attenuate `w -> 0.0` proportional to excess!
+            if mw <= 250.5 && v >= 249.0 && v > mw + 2.2 {
+                let excess = ((v - (mw + 2.2)) / 2.0).clamp(0.0, 1.0);
+                let surv_w = 1.0 - excess;
+                if surv_w <= 0.02 {
+                    return 0.0;
+                }
+                return surv_w;
+            }
+            // 3) Broad specular glare veiling patch where additive glare lifts the local dark floor
+            //    by `>= 55` levels (`lo >= (global_min + 55).max(105)`) and pins `v` near sensor ceiling:
+            //    continuously attenuate `w -> 0.0` as `lo` and `v` approach the censoring boundary!
+            let veil_floor = (global_min + 55.0).max(105.0);
+            if hi >= 245.0 && lo >= veil_floor && v >= hi - 6.0 {
+                let veil_strength = ((lo - veil_floor) / 30.0).clamp(0.15, 1.0);
+                let ceil_prox = ((v - (hi - 6.0)) / 4.5).clamp(0.0, 1.0);
+                let surv_w = 1.0 - veil_strength * ceil_prox;
+                if surv_w <= 0.03 {
+                    return 0.0;
+                }
+                return surv_w;
+            }
+        }
+
         let mut w = 1.0_f32;
         if hi >= 248.0 && lo >= 135.0 && span < 85.0 {
             let ratio = (span / 85.0).clamp(0.32, 1.0);
             w *= ratio * ratio;
         }
-        let v = raw_mod[r * qr_size + c];
         if v >= 252.0 && lo >= 120.0 && r > 0 && r + 1 < qr_size && c > 0 && c + 1 < qr_size {
             let min_nb = raw_mod[(r - 1) * qr_size + c]
                 .min(raw_mod[(r + 1) * qr_size + c])
@@ -762,6 +801,22 @@ pub fn evaluate_rectified_samplers(
                 }
             }
         }
+        // Fast (< 0.14 ms) Disjoint Phase-Basin Cycle-Slip Check on high-confidence rectified grids
+        // (`>= 70%` function match + valid BCH(15,5) format) BEFORE Rung 1 locks onto a slipped alignment marker!
+        if st_tot > 0
+            && (st_m as f64) >= (st_tot as f64) * 0.70
+            && budget.can_afford_us(300)
+            && probe_format_plausibility(&soft)
+        {
+            if let Some(dec) = try_disjoint_phase_slip_recovery(&soft) {
+                return Some(RectifiedOutcome {
+                    payload: Some(dec),
+                    soft,
+                    struct_matches: st_m,
+                    struct_max: st_tot,
+                });
+            }
+        }
         return Some(RectifiedOutcome {
             payload: None,
             soft,
@@ -928,6 +983,20 @@ pub fn evaluate_rectified_samplers(
                 });
             }
         }
+        if st_tot > 0
+            && (best_m as f64) >= (st_tot as f64) * min_struct
+            && budget.can_afford_us(350)
+            && probe_format_plausibility(&best_g)
+        {
+            if let Some(dec) = try_disjoint_phase_slip_recovery(&best_g) {
+                return Some(RectifiedOutcome {
+                    payload: Some(dec),
+                    soft: best_g,
+                    struct_matches: st_m.max(best_m),
+                    struct_max: st_tot,
+                });
+            }
+        }
     }
 
     Some(RectifiedOutcome {
@@ -936,4 +1005,46 @@ pub fn evaluate_rectified_samplers(
         struct_matches: st_m,
         struct_max: st_tot,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tobit_glare_llr_preserves_clean_255_white_and_censors_specular_glints() {
+        let n = 25usize; // V2
+                         // 1. Clean 0 / 255 digital QR modules: white = 255 MUST retain strong positive LLR (>= +5.0), zero erasures!
+        let mut clean_raw = vec![255.0_f32; n * n];
+        for i in 0..(n * n) {
+            if (i * 7 + 3) % 3 == 0 {
+                clean_raw[i] = 0.0;
+            }
+        }
+        let clean_grid = calibrate_raw_modules_to_llr(&clean_raw, n, 1).unwrap();
+        for (i, &v) in clean_raw.iter().enumerate() {
+            if v == 255.0 && fixed_function_bit(Version(2), i / n, i % n).is_none() {
+                assert!(
+                    clean_grid.llr[i] >= 4.5,
+                    "clean 255 white module was wrongly erased: llr={}",
+                    clean_grid.llr[i]
+                );
+            }
+        }
+
+        // 2. Diffuse paper QR (black = 18, white = 244) with a saturated specular glint (`253.5`) on data module `(12, 12)`
+        let mut glint_raw = vec![244.0_f32; n * n];
+        for i in 0..(n * n) {
+            if (i * 5 + 1) % 2 == 0 {
+                glint_raw[i] = 18.0;
+            }
+        }
+        glint_raw[12 * n + 12] = 253.5;
+        let glint_grid = calibrate_raw_modules_to_llr(&glint_raw, n, 1).unwrap();
+        assert!(
+            glint_grid.llr[12 * n + 12].abs() <= 0.10,
+            "specular glint outlier should be right-censored to near-zero LLR, got {}",
+            glint_grid.llr[12 * n + 12]
+        );
+    }
 }

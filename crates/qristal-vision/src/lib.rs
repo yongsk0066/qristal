@@ -38,6 +38,10 @@ pub use qristal_trace::{
     DecodeTraceSnapshot, FinderPatternTrace, FrameConditionTrace, ManifoldMeshTrace, NullTraceSink,
     Point2f, RecordingTraceSink, RsBlockTrace, SegmentTrace, TimingsUs, TraceSink,
 };
+pub use surface_field::{
+    compute_hodge_curl_and_holonomy, with_thread_pde_config, HodgeHolonomyReport,
+    PdeRegularizerConfig,
+};
 
 #[cfg(test)]
 mod tests {

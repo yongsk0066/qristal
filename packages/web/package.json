@@ -1,6 +1,6 @@
 {
   "name": "@qristal/web",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Zero-dependency WebAssembly SIMD128 + optional WebGPU TypeScript SDK for the pure-Rust qristal QR vision & algebraic codec engine",
   "type": "module",
   "license": "MIT OR Apache-2.0",
@@ -30,16 +30,26 @@
   "engines": {
     "node": ">=18.0.0"
   },
+  "types": "./dist/index.d.ts",
   "scripts": {
-    "test": "node ./test/smoke.ts"
+    "build": "npx --yes --package=typescript@5.8.2 tsc -p ./tsconfig.build.json",
+    "prepack": "npm run build",
+    "test": "node ./test/smoke.ts && node ./test/smoke-dist.mjs"
   },
   "exports": {
-    ".": "./src/index.ts",
-    "./webgpu": "./src/webgpu.ts",
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./webgpu": {
+      "types": "./dist/webgpu.d.ts",
+      "default": "./dist/webgpu.js"
+    },
     "./wasm": "./wasm/qristal_wasm.wasm"
   },
   "files": [
     "README.md",
+    "dist",
     "src",
     "wasm"
   ]

@@ -5,9 +5,360 @@
 /// alignment correlation (`V2..V40`), and closed-form 1st-harmonic quadrature module-edge
 /// phase locking (`TV-H^2` diffeomorphic relaxation, `det J > 0.15 * det J_0`) onto ONE
 /// canonical `33x33` control grid!
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 pub const SURFACE_GRID_N: usize = 33;
+
+/// Configurable anisotropic PDE regularizer & solver schedule for `SurfaceFieldSolver`.
+///
+/// Supports factorized ablation across:
+/// - `(A)` `v0.2` Cauchy weight `(1 + (g/s)^2)^-1` + `0.08` floor + Gauss-Seidel (`omega = 1.0`),
+/// - `(B)` True Geman-McClure `(1 + (g/s)^2)^-2` only (`0.08` floor, `omega = 1.0`),
+/// - `(C)` True Geman-McClure + lowered crease-decoupling floor (`0.038`, `omega = 1.0`),
+/// - `(D)` `v0.3` Unified True Geman-McClure + `0.038` floor + Damped Lexicographic SOR (`omega = 1.26`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PdeRegularizerConfig {
+    pub use_geman_mcclure: bool,
+    pub min_edge_floor_ratio: f32,
+    pub sor_omega: f32,
+}
+
+impl PdeRegularizerConfig {
+    pub const fn v02_cauchy_gs() -> Self {
+        Self {
+            use_geman_mcclure: false,
+            min_edge_floor_ratio: 0.08,
+            sor_omega: 1.0,
+        }
+    }
+
+    pub const fn v03_unified() -> Self {
+        Self {
+            use_geman_mcclure: true,
+            min_edge_floor_ratio: 0.032,
+            sor_omega: 1.28,
+        }
+    }
+}
+
+impl Default for PdeRegularizerConfig {
+    fn default() -> Self {
+        Self::v03_unified()
+    }
+}
+
+thread_local! {
+    static THREAD_PDE_CONFIG_OVERRIDE: Cell<Option<PdeRegularizerConfig>> = const { Cell::new(None) };
+}
+
+/// Temporarily overrides the thread-local PDE regularizer configuration during `f`
+/// (used by factorized PDE ablation benchmarks without mutating public `DecodeConfig` ABI).
+pub fn with_thread_pde_config<R>(cfg: PdeRegularizerConfig, f: impl FnOnce() -> R) -> R {
+    struct ResetGuard(Option<PdeRegularizerConfig>);
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            THREAD_PDE_CONFIG_OVERRIDE.with(|c| c.set(self.0));
+        }
+    }
+    let prev = THREAD_PDE_CONFIG_OVERRIDE.with(|c| {
+        let old = c.get();
+        c.set(Some(cfg));
+        old
+    });
+    let _guard = ResetGuard(prev);
+    f()
+}
+
+#[inline]
+fn active_pde_config(default_cfg: PdeRegularizerConfig) -> PdeRegularizerConfig {
+    THREAD_PDE_CONFIG_OVERRIDE
+        .with(|c| c.get())
+        .unwrap_or(default_cfg)
+}
+
+/// Discrete Hodge `2x2` plaquette curl (`d_1 omega`) + global `H^1(Omega_act; Z)` cycle holonomy report.
+///
+/// Local `2x2` plaquette curl (`plaquette_vortex_count`) detects point phase dislocations inside the
+/// active domain, whereas spanning-forest chord holonomy (`global_h1_holonomy_max`) and `active_island_count`
+/// detect **curl-free (`d_1 omega = 0`) integer phase slips winding around occluded/glare interior holes**
+/// or across disconnected anchor islands.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HodgeHolonomyReport {
+    pub plaquette_vortex_count: usize,
+    pub max_abs_plaquette_curl: i32,
+    pub nontrivial_cycle_count: usize,
+    pub global_h1_holonomy_max: i32,
+    pub curl_free_h1_holonomy: bool,
+    pub interior_hole_count: usize,
+    pub active_island_count: usize,
+}
+
+impl HodgeHolonomyReport {
+    #[inline]
+    pub const fn has_topological_obstruction(&self) -> bool {
+        self.plaquette_vortex_count > 0
+            || self.global_h1_holonomy_max > 0
+            || self.active_island_count > 1
+    }
+}
+
+#[inline]
+fn wrap_unit_phase(diff: f32) -> f32 {
+    diff - diff.round()
+}
+
+/// Computes both local `2x2` plaquette Hodge curl (`d_1 omega`) and global `H^1(Omega_act; Z)`
+/// cycle holonomy (via spanning-forest fundamental cycle integration) on a `pn x pn` wrapped phase grid.
+pub fn compute_hodge_curl_and_holonomy(
+    raw_phase: &[f32],
+    weights: &[f32],
+    pn: usize,
+    min_weight: f32,
+) -> HodgeHolonomyReport {
+    compute_hodge_curl_and_holonomy_with_cuts(raw_phase, weights, pn, min_weight, None, None)
+}
+
+fn compute_hodge_curl_and_holonomy_with_cuts(
+    raw_phase: &[f32],
+    weights: &[f32],
+    pn: usize,
+    min_weight: f32,
+    mut cut_x: Option<&mut [bool]>,
+    mut cut_y: Option<&mut [bool]>,
+) -> HodgeHolonomyReport {
+    let n_total = pn.saturating_mul(pn);
+    if pn < 2 || raw_phase.len() < n_total || weights.len() < n_total {
+        return HodgeHolonomyReport::default();
+    }
+    if let Some(cx) = cut_x.as_deref_mut() {
+        cx.fill(false);
+    }
+    if let Some(cy) = cut_y.as_deref_mut() {
+        cy.fill(false);
+    }
+
+    let is_active = |idx: usize| -> bool { weights[idx] >= min_weight };
+
+    // 1. Canonical oriented wrapped 1-form `omega` on horizontal `+x` and vertical `+y` edges:
+    // Defining reverse traversal strictly as `-omega_pos` guarantees exact antisymmetry even at half-cycles.
+    let mut omega_x = vec![0.0_f32; n_total];
+    let mut omega_y = vec![0.0_f32; n_total];
+    for py in 0..pn {
+        let row = py * pn;
+        for px in 0..pn {
+            let idx = row + px;
+            if !is_active(idx) {
+                continue;
+            }
+            if px + 1 < pn && is_active(idx + 1) {
+                omega_x[idx] = wrap_unit_phase(raw_phase[idx + 1] - raw_phase[idx]);
+            }
+            if py + 1 < pn && is_active(idx + pn) {
+                omega_y[idx] = wrap_unit_phase(raw_phase[idx + pn] - raw_phase[idx]);
+            }
+        }
+    }
+
+    // 2. Local `2x2` plaquette curl `(d_1 omega)_f` on every complete active `2x2` cell:
+    let mut plaquette_vortex_count = 0usize;
+    let mut max_abs_plaquette_curl = 0i32;
+    for py in 0..(pn - 1) {
+        let row = py * pn;
+        for px in 0..(pn - 1) {
+            let i00 = row + px;
+            let i10 = i00 + 1;
+            let i01 = i00 + pn;
+            let i11 = i01 + 1;
+            if is_active(i00) && is_active(i10) && is_active(i01) && is_active(i11) {
+                let curl_f = omega_x[i00] + omega_y[i10] - omega_x[i01] - omega_y[i00];
+                let curl_z = curl_f.round() as i32;
+                if curl_z != 0 {
+                    plaquette_vortex_count += 1;
+                    max_abs_plaquette_curl = max_abs_plaquette_curl.max(curl_z.abs());
+                }
+            }
+        }
+    }
+
+    // 3. Spanning-forest integration on `G_act` -> `b_0` (`active_island_count`) & `H^1` cycle holonomy:
+    let mut visited = vec![false; n_total];
+    let mut tree_pot = vec![0.0_f32; n_total];
+    let mut tree_x = vec![false; n_total];
+    let mut tree_y = vec![false; n_total];
+    let mut queue = Vec::with_capacity(n_total);
+    let mut active_island_count = 0usize;
+
+    for start in 0..n_total {
+        if visited[start] || !is_active(start) {
+            continue;
+        }
+        active_island_count += 1;
+        visited[start] = true;
+        tree_pot[start] = 0.0;
+        queue.clear();
+        queue.push(start);
+        let mut head = 0usize;
+        while head < queue.len() {
+            let u = queue[head];
+            head += 1;
+            let ux = u % pn;
+            let uy = u / pn;
+
+            if ux + 1 < pn {
+                let v = u + 1;
+                if is_active(v) && !visited[v] {
+                    visited[v] = true;
+                    tree_x[u] = true;
+                    tree_pot[v] = tree_pot[u] + omega_x[u];
+                    queue.push(v);
+                }
+            }
+            if ux > 0 {
+                let v = u - 1;
+                if is_active(v) && !visited[v] {
+                    visited[v] = true;
+                    tree_x[v] = true;
+                    tree_pot[v] = tree_pot[u] - omega_x[v];
+                    queue.push(v);
+                }
+            }
+            if uy + 1 < pn {
+                let v = u + pn;
+                if is_active(v) && !visited[v] {
+                    visited[v] = true;
+                    tree_y[u] = true;
+                    tree_pot[v] = tree_pot[u] + omega_y[u];
+                    queue.push(v);
+                }
+            }
+            if uy > 0 {
+                let v = u - pn;
+                if is_active(v) && !visited[v] {
+                    visited[v] = true;
+                    tree_y[v] = true;
+                    tree_pot[v] = tree_pot[u] - omega_y[v];
+                    queue.push(v);
+                }
+            }
+        }
+    }
+
+    let mut nontrivial_cycle_count = 0usize;
+    let mut global_h1_holonomy_max = 0i32;
+    for py in 0..pn {
+        let row = py * pn;
+        for px in 0..pn {
+            let idx = row + px;
+            if !is_active(idx) {
+                continue;
+            }
+            if px + 1 < pn && is_active(idx + 1) && !tree_x[idx] {
+                let hol = (tree_pot[idx] + omega_x[idx] - tree_pot[idx + 1]).round() as i32;
+                if hol != 0 {
+                    nontrivial_cycle_count += 1;
+                    global_h1_holonomy_max = global_h1_holonomy_max.max(hol.abs());
+                    if let Some(cx) = cut_x.as_deref_mut() {
+                        cx[idx] = true;
+                    }
+                }
+            }
+            if py + 1 < pn && is_active(idx + pn) && !tree_y[idx] {
+                let hol = (tree_pot[idx] + omega_y[idx] - tree_pot[idx + pn]).round() as i32;
+                if hol != 0 {
+                    nontrivial_cycle_count += 1;
+                    global_h1_holonomy_max = global_h1_holonomy_max.max(hol.abs());
+                    if let Some(cy) = cut_y.as_deref_mut() {
+                        cy[idx] = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Discrete Jordan-dual 8-connected exterior flood-fill of inactive nodes (`w < min_weight`)
+    // to count enclosed interior glare/occlusion holes (`interior_hole_count`):
+    let mut bg_vis = vec![false; n_total];
+    queue.clear();
+    for py in 0..pn {
+        for px in 0..pn {
+            if px == 0 || px + 1 == pn || py == 0 || py + 1 == pn {
+                let idx = py * pn + px;
+                if !is_active(idx) && !bg_vis[idx] {
+                    bg_vis[idx] = true;
+                    queue.push(idx);
+                }
+            }
+        }
+    }
+    let mut head = 0usize;
+    while head < queue.len() {
+        let u = queue[head];
+        head += 1;
+        let ux = (u % pn) as isize;
+        let uy = (u / pn) as isize;
+        for dy in -1isize..=1 {
+            for dx in -1isize..=1 {
+                if dx == 0 && dy == 0 {
+                    continue;
+                }
+                let nx = ux + dx;
+                let ny = uy + dy;
+                if nx >= 0 && nx < pn as isize && ny >= 0 && ny < pn as isize {
+                    let v = (ny as usize) * pn + (nx as usize);
+                    if !is_active(v) && !bg_vis[v] {
+                        bg_vis[v] = true;
+                        queue.push(v);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut interior_hole_count = 0usize;
+    for start in 0..n_total {
+        if is_active(start) || bg_vis[start] {
+            continue;
+        }
+        interior_hole_count += 1;
+        bg_vis[start] = true;
+        queue.clear();
+        queue.push(start);
+        let mut h_head = 0usize;
+        while h_head < queue.len() {
+            let u = queue[h_head];
+            h_head += 1;
+            let ux = (u % pn) as isize;
+            let uy = (u / pn) as isize;
+            for dy in -1isize..=1 {
+                for dx in -1isize..=1 {
+                    if dx == 0 && dy == 0 {
+                        continue;
+                    }
+                    let nx = ux + dx;
+                    let ny = uy + dy;
+                    if nx >= 0 && nx < pn as isize && ny >= 0 && ny < pn as isize {
+                        let v = (ny as usize) * pn + (nx as usize);
+                        if !is_active(v) && !bg_vis[v] {
+                            bg_vis[v] = true;
+                            queue.push(v);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let curl_free_h1_holonomy = plaquette_vortex_count == 0 && global_h1_holonomy_max > 0;
+    HodgeHolonomyReport {
+        plaquette_vortex_count,
+        max_abs_plaquette_curl,
+        nontrivial_cycle_count,
+        global_h1_holonomy_max,
+        curl_free_h1_holonomy,
+        interior_hole_count,
+        active_island_count,
+    }
+}
 
 /// Exact ISO/IEC 18004 Annex D 18-bit Golay(18,6) version codewords for `V7..=V40`.
 const VERSION_GOLAY_WORDS: [u32; 34] = [
@@ -69,6 +420,9 @@ pub struct SurfaceFieldSolver {
     pub warped_gray: Vec<u8>,
     sin_u: Vec<f32>,
     cos_u: Vec<f32>,
+    pub pde_config: PdeRegularizerConfig,
+    pub last_hodge_u: HodgeHolonomyReport,
+    pub last_hodge_v: HodgeHolonomyReport,
 }
 
 #[inline]
@@ -1317,10 +1671,51 @@ impl SurfaceFieldSolver {
                     }
                 }
 
-                // Crease-Aware Lagged-Diffusivity Geman-McClure Anisotropic PDE (`16` SOR passes, ZERO `sqrt()`!):
-                // Precomputes horizontal & vertical edge weights `w_e = reg_l2 / (1 + (delta / 0.26)^2)` ONCE per outer
-                // iteration (`100x` faster than per-sweep `sqrt()` AND `O(delta^-2)` redescending edge-stopping cleanly
-                // decouples the two half-planes across sharp `66 deg` `C0` paper fold hinges!).
+                // Discrete Hodge curl + global `H^1` cycle holonomy branch-cut detection on `iter == 0`:
+                // Decouples PDE smoothing ONLY across curl-free global `H^1` holonomy branch cuts winding
+                // around genuine interior glare/occlusion holes (`d_1 omega = 0` locally yet `\oint omega != 0`
+                // around `interior_hole_count > 0`), never across hole-free `C^0` origami creases!
+                let mut cut_ux = [false; PN * PN];
+                let mut cut_uy = [false; PN * PN];
+                let mut cut_vx = [false; PN * PN];
+                let mut cut_vy = [false; PN * PN];
+                if iter == 0 {
+                    self.last_hodge_u = compute_hodge_curl_and_holonomy_with_cuts(
+                        &raw_u,
+                        &wu_cell,
+                        PN,
+                        1.5,
+                        Some(&mut cut_ux),
+                        Some(&mut cut_uy),
+                    );
+                    if !(self.last_hodge_u.curl_free_h1_holonomy
+                        && self.last_hodge_u.interior_hole_count > 0)
+                    {
+                        cut_ux.fill(false);
+                        cut_uy.fill(false);
+                    }
+                    self.last_hodge_v = compute_hodge_curl_and_holonomy_with_cuts(
+                        &raw_v,
+                        &wv_cell,
+                        PN,
+                        1.5,
+                        Some(&mut cut_vx),
+                        Some(&mut cut_vy),
+                    );
+                    if !(self.last_hodge_v.curl_free_h1_holonomy
+                        && self.last_hodge_v.interior_hole_count > 0)
+                    {
+                        cut_vx.fill(false);
+                        cut_vy.fill(false);
+                    }
+                }
+
+                // Crease-Aware Lagged-Diffusivity True Geman-McClure Anisotropic PDE (`16` Damped SOR passes, ZERO `sqrt()`!):
+                // Precomputes horizontal & vertical edge weights `w_e = reg_l2 / (1 + (delta / 0.34)^2)^2` ONCE per outer
+                // iteration (`O(delta^-4)` redescending edge-stopping with `floor = 0.038` cleanly decouples intersecting
+                // `C0` origami fold hinges while Damped Lexicographic SOR `omega = 1.26` + `2` Gauss-Seidel polish sweeps
+                // accelerates low-frequency crumple convergence without `(2*gx, 2*gy)` Red-Black checkerboard aliasing!).
+                let pde_cfg = active_pde_config(self.pde_config);
                 let mut s_du = du_cell.clone();
                 let mut s_dv = dv_cell.clone();
                 let reg_l2 = if iter == 0 {
@@ -1330,8 +1725,16 @@ impl SurfaceFieldSolver {
                 } else {
                     0.30_f32
                 };
-                let inv_gm_s2 = 1.0_f32 / (0.32_f32 * 0.32_f32);
-                let min_edge_w = reg_l2 * 0.08;
+                // `sigma = 0.46` (`~ sqrt(2) * 0.32`) matches Cauchy (`0.32`) 2nd-order Taylor curvature
+                // `1 - (2/sigma^2) g^2` across smooth intra-facet crumple waves while decaying `O(g^-4)`
+                // `4x` faster across sharp `C^0` crease jumps (`g >= 0.50`).
+                let sigma = if pde_cfg.use_geman_mcclure {
+                    0.46_f32
+                } else {
+                    0.32_f32
+                };
+                let inv_gm_s2 = 1.0_f32 / (sigma * sigma);
+                let min_edge_w = reg_l2 * pde_cfg.min_edge_floor_ratio;
                 let mut wx_u = vec![reg_l2; PN * PN];
                 let mut wy_u = vec![reg_l2; PN * PN];
                 let mut wx_v = vec![reg_l2; PN * PN];
@@ -1352,9 +1755,20 @@ impl SurfaceFieldSolver {
                             };
                             let g2 = du_x * du_x + dv_x * dv_x;
                             if g2 > 0.0 {
-                                let w = (reg_l2 / (1.0 + g2 * inv_gm_s2)).max(min_edge_w);
+                                let denom = 1.0 + g2 * inv_gm_s2;
+                                let w = if pde_cfg.use_geman_mcclure {
+                                    (reg_l2 / (denom * denom)).max(min_edge_w)
+                                } else {
+                                    (reg_l2 / denom).max(min_edge_w)
+                                };
                                 wx_u[idx] = w;
                                 wx_v[idx] = w;
+                            }
+                            if cut_ux[idx] {
+                                wx_u[idx] = wx_u[idx].min(min_edge_w * 0.25);
+                            }
+                            if cut_vx[idx] {
+                                wx_v[idx] = wx_v[idx].min(min_edge_w * 0.25);
                             }
                         }
                         if py + 1 < PN {
@@ -1370,14 +1784,28 @@ impl SurfaceFieldSolver {
                             };
                             let g2 = du_y * du_y + dv_y * dv_y;
                             if g2 > 0.0 {
-                                let w = (reg_l2 / (1.0 + g2 * inv_gm_s2)).max(min_edge_w);
+                                let denom = 1.0 + g2 * inv_gm_s2;
+                                let w = if pde_cfg.use_geman_mcclure {
+                                    (reg_l2 / (denom * denom)).max(min_edge_w)
+                                } else {
+                                    (reg_l2 / denom).max(min_edge_w)
+                                };
                                 wy_u[idx] = w;
                                 wy_v[idx] = w;
+                            }
+                            if cut_uy[idx] {
+                                wy_u[idx] = wy_u[idx].min(min_edge_w * 0.25);
+                            }
+                            if cut_vy[idx] {
+                                wy_v[idx] = wy_v[idx].min(min_edge_w * 0.25);
                             }
                         }
                     }
                 }
-                for _gs in 0..16 {
+                for gs in 0..16 {
+                    // Damped lexicographic SOR (`omega = pde_cfg.sor_omega`) for sweeps `0..14`, followed by `2` exact
+                    // Gauss-Seidel (`omega = 1.0`) sweeps so `(2*gx, 2*gy)` subsampling has zero checkerboard mode!
+                    let omega = if gs < 14 { pde_cfg.sor_omega } else { 1.0_f32 };
                     for py in 0..PN {
                         let row = py * PN;
                         for px in 0..PN {
@@ -1418,11 +1846,15 @@ impl SurfaceFieldSolver {
                             }
                             let du_den = wu_cell[idx] + w_sum_u;
                             if du_den > 1e-6 {
-                                s_du[idx] = (wu_cell[idx] * du_cell[idx] + nu) / du_den;
+                                let gs_u = (wu_cell[idx] * du_cell[idx] + nu) / du_den;
+                                s_du[idx] =
+                                    (s_du[idx] + omega * (gs_u - s_du[idx])).clamp(-4.0, 4.0);
                             }
                             let dv_den = wv_cell[idx] + w_sum_v;
                             if dv_den > 1e-6 {
-                                s_dv[idx] = (wv_cell[idx] * dv_cell[idx] + nv) / dv_den;
+                                let gs_v = (wv_cell[idx] * dv_cell[idx] + nv) / dv_den;
+                                s_dv[idx] =
+                                    (s_dv[idx] + omega * (gs_v - s_dv[idx])).clamp(-4.0, 4.0);
                             }
                         }
                     }
@@ -1580,5 +2012,70 @@ mod tests {
             after_errs <= 4,
             "phase lock should unwrap 0.85-module interior crumple (before={before_errs}, after={after_errs})"
         );
+    }
+
+    #[test]
+    fn hodge_holonomy_detects_curl_free_global_cycle_around_occluded_hole() {
+        // Construct a `25 x 25` wrapped phase grid with:
+        // - outer quiet zone (`0..2` and `23..25`, `weight = 0.0`),
+        // - active QR domain (`2..23 x 2..23`, `weight = 4.0`),
+        // - interior occluded/glare hole (`9..16 x 9..16`, `weight = 0.0`),
+        // - smooth harmonic vortex centered INSIDE the hole `(12.0, 12.0)`:
+        //   every active `2x2` plaquette has `d_1 omega = 0` (curl-free locally!), yet any
+        //   global cycle winding around the interior hole carries `+1` integer holonomy!
+        let pn = 25usize;
+        let mut raw_phase = vec![0.0_f32; pn * pn];
+        let mut weights = vec![0.0_f32; pn * pn];
+        for py in 2..23 {
+            for px in 2..23 {
+                if (9..16).contains(&px) && (9..16).contains(&py) {
+                    continue;
+                }
+                let idx = py * pn + px;
+                weights[idx] = 4.0;
+                let dy = (py as f32) - 12.0;
+                let dx = (px as f32) - 12.0;
+                raw_phase[idx] = dy.atan2(dx) / core::f32::consts::TAU;
+            }
+        }
+
+        let rep = compute_hodge_curl_and_holonomy(&raw_phase, &weights, pn, 1.0);
+        assert_eq!(
+            rep.plaquette_vortex_count, 0,
+            "harmonic vortex inside an occluded hole must have zero local 2x2 plaquette curl"
+        );
+        assert_eq!(rep.interior_hole_count, 1);
+        assert_eq!(rep.active_island_count, 1);
+        assert_eq!(rep.global_h1_holonomy_max, 1);
+        assert!(rep.curl_free_h1_holonomy);
+        assert!(rep.has_topological_obstruction());
+
+        // Compare against a globally exact smooth phase field on the same punctured domain (`holonomy = 0`)
+        // and a glare-split two-island domain (`active_island_count = 2`):
+        let mut exact_phase = vec![0.0_f32; pn * pn];
+        for py in 2..23 {
+            for px in 2..23 {
+                let idx = py * pn + px;
+                let smooth =
+                    0.65 * ((px as f32) / (pn as f32)) - 0.40 * ((py as f32) / (pn as f32));
+                exact_phase[idx] = wrap_unit_phase(smooth);
+            }
+        }
+        let rep_exact = compute_hodge_curl_and_holonomy(&exact_phase, &weights, pn, 1.0);
+        assert_eq!(rep_exact.plaquette_vortex_count, 0);
+        assert_eq!(rep_exact.global_h1_holonomy_max, 0);
+        assert!(!rep_exact.curl_free_h1_holonomy);
+        assert!(!rep_exact.has_topological_obstruction());
+
+        // Bisect the active domain with a full-width glare band (`py in 11..14`) -> 2 disconnected islands!
+        let mut split_weights = weights.clone();
+        for py in 11..14 {
+            for px in 0..pn {
+                split_weights[py * pn + px] = 0.0;
+            }
+        }
+        let rep_split = compute_hodge_curl_and_holonomy(&exact_phase, &split_weights, pn, 1.0);
+        assert_eq!(rep_split.active_island_count, 2);
+        assert!(rep_split.has_topological_obstruction());
     }
 }

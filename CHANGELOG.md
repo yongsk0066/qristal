@@ -5,6 +5,29 @@ All notable changes to `qristal` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-08
+
+### Added
+- **Unified Optical–Topological–Algebraic Nullspace Codec (`qristal-codec/binary_nullspace.rs`)**:
+  - **Bit-Level Binary-Image Reed-Solomon Nullspace Solver (`try_rs_binary_nullspace_block`)**: Expands $\text{GF}(2^8)$ syndrome equations into packed 128-bit $\text{GF}(2)$ linear systems $H_U x_U = s$ (`< 20 us` with `< 0.2 us` $O(n_{\text{bits}})$ weak-bit pre-gate), recovering scattered single-bit specular glints across $> 2t$ distinct bytes (`7 / 7` offline and `5 / 7` at `42 ms` on `Axis 23`, vs. `1 / 7` and `0 / 7` in `v0.2.0`).
+  - **Coupled Multi-Block Interleaved Disjoint Phase-Basin Solver (`decode_coupled_disjoint_basins`, `try_disjoint_phase_slip_recovery`)**: Couples interleaved Reed-Solomon blocks simultaneously via $[H D \;\; H E][z; x]^\top = H c_0$ over pairwise-disjoint spatial phase basins (`7 / 7` on `Axis 24`), bounding coupled parity rows to `MAX_COUPLED_PARITY_ROWS = 1,024` across `V1..V40` (`81` blocks on `V40-H` solved in `< 0.18 ms` and verified across all blocks).
+  - **Adaptive Multi-Trial Boole Union-Bound FPR Gate (`RecoveryCertificate`)**: Enforces `MIN_BLOCK_CODIMENSION_BITS = 32`, `MIN_COUPLED_CODIMENSION_BITS = 40`, explicit multi-trial union-bound log-FPR accounting ($\log_2 P_{\text{FP, frame}} \le \log_2 N_{\text{trials}} - (m - \operatorname{rank}(M)) \le -24$), and $\ge 76\%$ confident unslipped optical anchor agreement.
+- **Discrete Hodge Curl + Global $H^1(\Omega_{\text{act}}; \mathbb{Z})$ Cycle Holonomy (`qristal-vision/surface_field.rs`)**:
+  - Added `compute_hodge_curl_and_holonomy` & `HodgeHolonomyReport`, combining local $2 \times 2$ plaquette curl ($d_1 \omega \neq 0$) with spanning-forest fundamental cycle integration and Jordan-dual 8-connected exterior flood-fill to detect **curl-free ($d_1 \omega = 0$) global integer phase slips winding around occluded/glare interior holes** (`interior_hole_count > 0`) as well as disconnected anchor islands (`active_island_count > 1`).
+- **`L1/L2` Multi-Scale Channel Decoupling, `L2` Blind Pre-Deblur & Flash-Cubical Persistent Homology (`arena_pyramid.rs`, `topo_finder.rs`)**:
+  - Added `SensorChannel::CoarseL2BlindDeblurAndTopo` combining `L2` (`1/4x`, `<= 512 px`) 2D cepstral blind PSF Wiener pre-deblurring with 256-bucket grayscale sublevel-set persistent homology (`detect_flash_cubical_persistence_on`, dark-ink moment freeze + local-exposure elder ordering), lifting `Axis 25` steep-tilt + motion-blur recovery to `7 / 7` (`100%`).
+- **Cooperative Sub-Millisecond Preemption & Canonical Deadline Policy (`qristal-hal`, `qristal-wasm`, `qristal-ffi`, `qristal-cli`)**:
+  - Added `BudgetPolicy::from_deadline_ms` and `BudgetPolicy::realtime_16ms()`, plus `AtomicBool` cooperative cancellation across Rust (`VisionEngine::decode_with_pool_trace_and_abort`), WebAssembly (`qristal_request_abort` / `QristalWebEngine.requestAbort()`), and C99 FFI (`qristal_engine_request_abort`).
+- **Standalone Cryptographically Pinned Benchmark & Ablation Platform (`bench/`)**:
+  - Zero-crate Rust simulator (`qristal-sim`) and objective grader/daemon (`qristal-bench`) paired with `bench/run-arena.mjs`, SHA-256 merkle dataset pins (`datasets.lock.json`, `synthetic-514.lock.json`), zero-copy `SharedArrayBuffer` `RGBA8` parity across Native & Wasm, 8-worker sharded `QRB2` streaming daemons, bipartite maximum-weight 4-corner polygon matching (`match_polygons_bipartite`), `UNREACHED` observation-completeness grading, exact Clopper-Pearson 95% confidence bounds, and 4-way factorized PDE ablation (`PdeRegularizerConfig`, `with_thread_pde_config`).
+- **Multi-Ecosystem Release Packaging & Pipelines**:
+  - `@qristal/web` prebuilt ESM `dist/*.js` + `dist/*.d.ts` declarations and `jsr.json`, `qristal-cli` `cargo-binstall` metadata, C99 FFI `qristal.pc.in` (`pkg-config`) and `qristalConfig.cmake`, bare-metal `wasm32-unknown-unknown` `#![no_std]` CI verification, and tag-triggered 7-target + macOS `universal2` `.github/workflows/release.yml` with build provenance attestations.
+
+### Changed
+- **Conditional Right-Censored Tobit Log-Survival Glare LLR (`qristal-vision/llr_sampler.rs`)**: Uses each `7x7` tile's local 68th-percentile diffuse white baseline (`tile_med_white`, 15-glint breakdown point) so clean `0/255` digital bitmaps and brightly lit 3D Lambertian origami facets retain full positive white LLR while super-white specular glints and broad veiling glare attenuate smoothly toward `LLR = 0`.
+- **True Geman-McClure + Damped Lexicographic SOR Surface PDE (`qristal-vision/surface_field.rs`)**: Upgraded from `O(delta^-2)` Cauchy weights to `O(delta^-4)` Geman-McClure `(1 + (g/0.46)^2)^-2` (`floor = 0.032`) with `14` sweeps of `omega = 1.28` lexicographic SOR + `2` Gauss-Seidel polish sweeps (avoiding `(2*gx, 2*gy)` Red-Black checkerboard aliasing).
+- **Fixed `16 ms` Host Deadline Rounding Bug (`qristal-wasm`, `qristal-ffi`, `qristal-cli`)**: Eliminated `if deadline_ms <= 45 { realtime_42ms() }` host branches that previously overwrote `16 ms` (60 fps) requests to `42 ms`.
+
 ## [0.2.0] - 2026-12-08
 
 ### Added
@@ -21,7 +44,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **257-Phase Lanczos-3 Lookup Table (`qristal-vision/warp_nonrigid.rs`)**: Eliminated live per-pixel `f32::sin()` calls (`> 40x` speedup on high-density non-rigid warps).
 - **MSE-Gated 5-Tap PSF Dealiasing LLR (`qristal-vision/llr_sampler.rs`)**: Preserved uniform-polarity `3x3` finder/module cores against Gibbs ringing (`8/8` on soft-glint specular reflection sweep).
 - **Strict ISO/IEC 18004 §7.9.2 BCH(15,5) Bounded-Distance Uniqueness (`qristal-codec/decode.rs`)**: Enforced `err <= 3 && 2 * err + er <= 6` (`d_min = 7`), guaranteeing **`0 / 374 (0.0%)`** false positives across all real-world, cross-symbology, and adversarial near-QR negatives.
-- **Percolating Background Topology Guard (`topo_finder.rs`, `finder_ccl.rs`, `pose_graph.rs`)**: Added $O(1)$ bounding-box fill ratio and `L1` `cached_half_bin` cross-symbol gap guards, unlocking `5.15x` faster offline `P50` (`39.97 ms`) and `13.2x` tighter `42 ms` realtime `P95` (`65.2 ms` on unresized `12.2 MP` frames) while reaching **`649 / 703 (92.3%)`** real-world photo accuracy.
+- **Percolating Background Topology Guard (`topo_finder.rs`, `finder_ccl.rs`, `pose_graph.rs`)**: Added $O(1)$ bounding-box fill ratio and `L1` `cached_half_bin` cross-symbol gap guards.
 
 ## [0.1.0] - 2026-12-08
 

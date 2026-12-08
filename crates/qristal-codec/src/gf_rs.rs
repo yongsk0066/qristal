@@ -802,6 +802,22 @@ pub fn decode_rs_block_soft(
         }
     }
 
+    if bit_llrs.len() >= block_len * 8
+        && crate::binary_nullspace::try_rs_binary_nullspace_block(
+            block,
+            ec_count,
+            &bit_llrs[..block_len * 8],
+            &mut corrected,
+        )
+    {
+        let fixed = count_diff(block, &corrected);
+        return Some(RsBlockOutcome {
+            corrected,
+            errors_fixed: fixed,
+            method: "binary-nullspace",
+        });
+    }
+
     if allow_osd
         && bit_llrs.len() >= block_len * 8
         && try_binary_image_osd2(block, ec_count, &bit_llrs[..block_len * 8], &mut corrected)

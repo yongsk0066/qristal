@@ -1,86 +1,107 @@
-# `qristal` Benchmark Methodology & Full Results (`1,374` Images)
+# `qristal` Benchmark Methodology, Objectivity Guarantees & Full Results (`v0.3.0`)
 
-This document records the evaluation methodology and verified results of **`qristal v0.2.0`** against 9 widely deployed classical and machine-learning QR engines across **1,374 images** (`860` independent third-party real-camera images + `514` optical-physics & adversarial negative images).
+This document specifies the cryptographically pinned evaluation protocol and verified empirical results of **`qristal v0.3.0`** against classical and machine-learning QR engines across **1,374 images** (`1,746` ground-truth QR symbol instances + `374` negative images) and the **28-scene Theoretical Ablation Suite (`Axes 22..25`)**, reproducible via [`bench/run-arena.mjs`](../bench/run-arena.mjs) and committed in [`bench/baselines/v0.3.0-benchmark.json`](../bench/baselines/v0.3.0-benchmark.json).
 
 ---
 
-## 1. Corpus Composition (`1,374` Total Images)
+## 1. Corpus Composition & Cryptographic Pinning (`1,374` Images)
 
-| Suite | Source Corpus | Images | Positives / Negatives & Validation Rule |
+All upstream dataset commits, metadata digests, and the 860-file external corpus SHA-256 merkle root (`7b845620cafd9a04f3fc879424a848217fece569e006fe7d95e563c52a2de8fd`) are locked in [`bench/datasets.lock.json`](../bench/datasets.lock.json) alongside [`bench/synthetic-514.lock.json`](../bench/synthetic-514.lock.json). Any file mutation or missing sample triggers an immediate `DATASET_DRIFT` or `UNREACHED` failure.
+
+| Suite | Source Corpus (Pinned Commit / Digest) | Images | Ground-Truth Instances / Negatives & Grading Rule |
 | :--- | :--- | :---: | :--- |
-| **Suite A: Labeled Public Camera & Cross-Symbology** | `ZXing-C++` (`291`) + `OpenCV` (`70`) + `BoofCV decoding` (`26`) + `rqrr` (`12`) | **`399`** | • **`242` ground-truth positives** (`229` single-QR incl. `12` upstream ZXing `!` hard cases + `13` multi-QR), scored by **exact payload string match**<br>• **`157` real-world negatives** (`46` natural scenes + `90` Aztec / DataMatrix / MaxiCode / PDF417 / corrupted-ECC + `21` MicroQR / rMQR / Model 1 near-variants) |
-| **Suite B: BoofCV Real-World QR Benchmark V2** | Peter Abeles `qr-benchmark` (`detection` subset, unresized smartphone/DSLR photos up to `4032x3024` `12.2 MP`) | **`461`** | • **`295` single-QR photos + `166` multi-QR photos** (**`1,153` labeled QR symbol instances**)<br>• 14 physical categories (`nominal`, `glare`, `curved`, `rotations`, `blurred`, `close`, `damaged`, `bright_spots`, `brightness`, `pathological`, `monitor`, `noncompliant`, `shadows`, `lots`)<br>• Cross-checked via 9-family consensus audit (`0` consensus misdecodes) |
-| **Suite C: 21-Axis Optical-Physics & Adversarial Negatives** | Deterministic ray-traced optical camera simulator (`seed=20261206`) | **`514`** | • **`297` physical-cliff positives** (`283` within information-theoretic capacity + `14` beyond hard capacity)<br>• **`217` adversarial near-QR negatives** (`80` corrupted QRs beyond RS correction radius + `137` 3D-warped non-QR grids & finder decoys) |
-| **Total** | **5 Independent Sources** | **`1,374`** | **`1,000` positive images (`1,916` QR instances) + `374` negative images (`353` strict non-QR family negatives)** |
-
-### Measurement Protocol
-- **Hardware & Input Parity**: All engines were measured sequentially on the same Apple Silicon macOS host. Both `qristal Native` and `@qristal/web` received **unresized native sensor pixels** (up to `4032x3024` `12.2 MP`, `48.8 MB` RGBA per frame)—zero pre-downscaling or per-suite tuning.
-- **Timing Scope**: Pure in-memory decode execution time (excluding disk I/O and PNG/JPEG container decompression).
-- **Zero-False-Positive Audit**: Every negative image (`353` strict non-QR + `21` MicroQR/rMQR/Model 1 variants = `374` total) is tested with full search enabled; any emitted ISO Model 2 payload counts as a false positive.
+| **`external-labeled` (Suite A)** | `ZXing-C++` (`86c0670f`) + `OpenCV` (`96c6dd1a`) + `BoofCV decoding` + `rqrr` (`a62fda57`) | **`399`** | • **`242` positive images (`281` QR instances)**, graded by **exact normalized payload multiset match** (`0` misdecodes permitted)<br>• **`157` real-world negatives** (`136` strict non-QR / Aztec / DataMatrix / MaxiCode / PDF417 / corrupted-ECC + `21` MicroQR / rMQR / Model-1 QR-adjacent variants) |
+| **`boofcv-camera` (Suite B)** | Peter Abeles `BoofCV V2` (`detection` subset, `metadata.jsonl` `557f1b4d...`, unresized camera JPEGs up to `4032x3024` `12.2 MP`) | **`461`** | • **`1,153` labeled 4-corner QR polygon instances** across 14 physical categories (`blurred`, `bright_spots`, `brightness`, `close`, `curved`, `damaged`, `glare`, `lots`, `monitor`, `nominal`, `noncompliant`, `pathological`, `rotations`, `shadows`)<br>• Graded via **maximum-weight bipartite 4-corner polygon matching** (`IoU >= 0.18` or centroid-in-quad) |
+| **`synthetic-*` (Suite C)** | Deterministic 3D ray-traced optical camera simulator ([`bench/synthetic-514.lock.json`](../bench/synthetic-514.lock.json)) | **`514`** | • **`297` positive images (`312` QR instances**: `298` within theoretical capacity + `14` beyond hard capacity), graded by **exact payload match**<br>• **`217` strict adversarial negatives** (`80` beyond-RS corrupted QRs + `137` 3D-warped non-QR grids & finder decoys) |
+| **Total** | **5 Pinned Sources** | **`1,374`** | **`1,000` positive images (`1,746` QR instances) + `374` negative images (`353` strict non-QR + `21` QR-adjacent)** |
 
 ---
 
-## 2. Master Competitor Comparison (`1,374` Images)
+## 2. Objective Architecture & Statistical Rigor (`bench/`)
 
-| Engine (Paradigm & Runtime) | External Weights | All Real-World Photos (`N=703`) | Suite A Single Exact (`N=229`) | ZXing `!` Hard (`N=12`) | BoofCV Single (`N=295`) | BoofCV All Photos (`N=461`) | BoofCV Multi Instances (`1,153`) | Suite C Physics (`297` / `283`) | Non-QR FPR (`N=353`) | Overall `P50` / `P95` (ms) |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`qristal v0.2 Web`** *(`@qristal/web` Wasm SIMD128, Offline)* | **`0 B`** | **`649/703 (92.3%)`** | **`223/229 (97.4%)`** | **`12/12 (100%)`** | **`259/295 (87.8%)`** | **`413/461 (89.6%)`** | **`900/1153 (78.1%)`** | **`244/297 (82.2%)` / `85.2%`** | **`0/353 (0.0%)`** | `40.0` / `854.8` |
-| **`qristal v0.2 Native`** *(ARM64 NEON, Offline)* | **`0 B`** | **`642/703 (91.3%)`** | **`223/229 (97.4%)`** | `11/12 (91.7%)` | **`254/295 (86.1%)`** | **`406/461 (88.1%)`** | **`882/1153 (76.5%)`** | **`241/297 (81.1%)` / `84.1%`** | **`0/353 (0.0%)`** | `46.4` / `878.9` |
-| **`qristal v0.2 Native`** *(`42ms` Realtime on `12.2MP`)* | **`0 B`** | `525/703 (74.7%)` | `199/229 (86.9%)` | `4/12 (33.3%)` | `209/295 (70.8%)` | `313/461 (67.9%)` | `456/1153 (39.5%)` | `174/297 (58.6%)` / `60.8%` | **`0/353 (0.0%)`** | **`36.5` / `65.2`** |
-| **`qristal v0.2 Web`** *(`42ms` Realtime on `12.2MP`)* | **`0 B`** | `513/703 (73.0%)` | `197/229 (86.0%)` | `4/12 (33.3%)` | `208/295 (70.5%)` | `303/461 (65.7%)` | `438/1153 (38.0%)` | `178/297 (59.9%)` / `62.2%` | **`0/353 (0.0%)`** | **`37.3` / `62.2`** |
-| **Apple Vision** *(macOS CoreML / ANE ML)* | OS Proprietary | `635/703 (90.3%)` | `218/229 (95.2%)` | `9/12 (75.0%)` | `252/295 (85.4%)` | `403/461 (87.4%)` | `642/1153 (55.7%)` | `180/297 (60.6%)` / `62.9%` | `0/353 (0.0%)` | `18.5` / `53.1` |
-| **YOLOv8s-seg + ZXing** *(PyTorch MPS + C++)* | `24.0 MB` | `575/703 (81.8%)` | `204/229 (89.1%)` | `3/12 (25.0%)` | `221/295 (74.9%)` | `358/461 (77.7%)` | `770/1153 (66.8%)` | `208/297 (70.0%)` / `73.1%` | `0/353 (0.0%)`* | `87.9` / `130.2` |
-| **ZXing-C++ v3.2.1 (`Full`)** *(Native C++20 SIMD)* | `0 B` | `574/703 (81.7%)` | `211/229 (92.1%)` | `2/12 (16.7%)` | `213/295 (72.2%)` | `350/461 (75.9%)` | `942/1153 (81.7%)` | `200/297 (67.3%)` / `70.3%` | `0/353 (0.0%)` | `1.1` / `35.0` |
-| **ZXing-C++ v3.2.1 (`Fast`)** *(Single-Scale C++20)* | `0 B` | `453/703 (64.4%)` | `205/229 (89.5%)` | `0/12 (0.0%)` | `112/295 (38.0%)` | `235/461 (51.0%)` | `781/1153 (67.7%)` | `188/297 (63.3%)` / `66.1%` | `0/353 (0.0%)` | `0.4` / `14.2` |
-| **Tencent WeChat QRCode** *(SSD-CNN + SR-CNN)* | `1.04 MB` | `532/703 (75.7%)` | `184/229 (80.3%)` | `4/12 (33.3%)` | `216/295 (73.2%)` | `337/461 (73.1%)` | `482/1153 (41.8%)` | `141/297 (47.5%)` / `49.5%` | `0/353 (0.0%)` | `17.1` / `173.2` |
-| **rqrr v0.9.3** *(Native Rust `quirc`-family)* | `0 B` | `367/703 (52.2%)` | `123/229 (53.7%)` | `2/12 (16.7%)` | `139/295 (47.1%)` | `234/461 (50.8%)` | `350/1153 (30.4%)` | `158/297 (53.2%)` / `55.5%` | `0/353 (0.0%)` | `3.5` / `110.1` |
-| **OpenCV v4.14 (`ArUco-QR`)** *(Native C++)* | `0 B` | `365/703 (51.9%)` | `115/229 (50.2%)` | `0/12 (0.0%)` | `144/295 (48.8%)` | `235/461 (51.0%)` | `692/1153 (60.0%)` | `121/297 (40.7%)` / `42.4%` | `0/353 (0.0%)` | `8.3` / `386.5` |
-| **OpenCV v4.14 (`Multi+Curved`)** *(Native C++)* | `0 B` | `356/703 (50.6%)` | `125/229 (54.6%)` | `2/12 (16.7%)` | `126/295 (42.7%)` | `215/461 (46.6%)` | `261/1153 (22.6%)` | `103/297 (34.7%)` / `36.0%` | `0/353 (0.0%)` | `41.5` / `710.0` |
-| **jsQR v1.4.0** *(Pure JavaScript)* | `0 B` | `262/703 (37.3%)` | `167/229 (72.9%)` | `1/12 (8.3%)` | `86/295 (29.2%)` | `92/461 (20.0%)` | `92/1153 (8.0%)` | `118/297 (39.7%)` / `41.3%` | `0/353 (0.0%)` | `33.1` / `1158.4` |
-
-*\*All 4 `qristal v0.2` profiles achieved **`0 / 374 (0.0%)`** false positives across the combined negative set (`353` non-QR + `21` QR-family near-variants).*
+1. **Bit-Identical Canonical `RGBA8` Input Parity**: Every image is decoded **once** with EXIF orientation applied (`sharp().rotate().ensureAlpha().raw()`) into a `SharedArrayBuffer` (`RGBA8`), and EXIF-rotated ground-truth polygons are transformed identically via `transformExifPolygons`. Both `@qristal/web` (`wasm32-simd128`) and `qristal` Native (`ImageView::rgba8` over `QRB2` binary pipes) evaluate the **exact same `RGBA8` bytes**, eliminating JPEG decoder drift between libjpeg-turbo and browser/Rust decoders.
+2. **Scenario-Derived Observation Completeness (`UNREACHED` Invariant)**: Required observations are derived strictly from the `1,374`-item manifest (`qristal-bench/src/lib.rs`). Any missing output row is classified as `UNREACHED`, kept in all denominators, and fails `check_ratchet`—deleting or skipping hard frames can never improve a score.
+3. **Bipartite 4-Corner Polygon Matching (`match_polygons_bipartite`)**: On multi-QR camera photos (`boofcv-camera`), duplicate overlapping emissions are collapsed first (`IoU >= 0.55`) and matched 1-to-1 against ground-truth 4-corner polygons by maximum-weight bipartite assignment (`duplicateOrExtraEmissions` tracked separately), preventing double-emission of an easy QR from masking a missed QR.
+4. **Throughput vs. Isolated Single-Core Latency**: In addition to 8-worker batch throughput (`throughputP50Ms` / `P95Ms`), `qristal-bench stream-rgba` measures isolated single-core (`SequentialPool`) `N = 3` median latency (`isolatedMedianP50Ms` / `P95Ms`) on every 32nd stratified frame (`43` frames across all suites).
+5. **Wall-Clock Execution Scope**: `bench/run-arena.mjs` completes in **`191.6 s`** (`~3.2 min`) on an 8-worker Apple Silicon host. This wall-clock duration covers **cryptographic SHA-256 merkle verification of 860 external files + EXIF `RGBA8` decoding of 1,374 images (including `461` unresized `12.2 MP` `48.8 MB/frame` photos) + full 4-profile `qristal` evaluation (`Native Offline`, `Native 42ms`, `Wasm Offline`, `Wasm 42ms`) + `N = 3` isolated single-core latency sampling + the 28-scene 4-way PDE ablation suite**. Third-party competitor rows (`ZXing-C++`, `Apple Vision`, `YOLOv8s-seg`, `WeChat`, `rqrr`, `OpenCV`, `jsQR`) are graded from pinned stage result caches rather than re-running PyTorch/CoreML inference on every commit.
+6. **Empirical Clopper-Pearson 95% FPR Confidence Bounds**: Zero observed false positives on a finite corpus does not imply $p_{\text{FP}} = 0$. `qristal-bench` reports exact one-sided 95% Clopper-Pearson upper bounds ($1 - 0.05^{1/N}$): **`0 / 353` → $\le 0.845\%$** on strict non-QR negatives and **`0 / 374` → $\le 0.798\%$** across all negatives.
 
 ---
 
-## 3. Suite B: BoofCV V2 14 Physical Categories (`461` Real-Camera Photos)
+## 3. Master Instance-Level Leaderboard (`1,374` Images / `1,746` Positive Instances)
 
-Photo-level decode rate (`>= 1` Reed-Solomon verified QR symbol per photo):
-
-| Category (Photos) | **`qristal v0.2 Web`** | **`qristal v0.2 Native`** | **Apple Vision** *(ANE)* | **YOLOv8s-seg** *(24MB)* | **WeChat** *(CNN+SR)* | **ZXing-C++** *(Full)* | **`rqrr`** *(Rust)* | **jsQR** *(JS)* |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`close`** *(Macro distortion, `40`)* | **`100.0%` (40/40)** | **`100.0%` (40/40)** | **`100.0%`** | **`100.0%`** | `65.0%` | `97.5%` | `82.5%` | `7.5%` |
-| **`lots`** *(12MP 60-QR walls, `7`)* | **`100.0%` (7/7)** | **`100.0%` (7/7)** | `57.1%` | `57.1%` | `0.0%` | **`100.0%`** | `85.7%` | `0.0%` |
-| **`monitor`** *(Screen Moiré, `17`)* | **`100.0%` (17/17)** | **`100.0%` (17/17)** | **`100.0%`** | `82.4%` | `82.4%` | **`100.0%`** | `17.6%` | `0.0%` |
-| **`pathological`** *(Artistic / decoys, `23`)* | **`100.0%` (23/23)** | **`100.0%` (23/23)** | `78.3%` | `60.9%` | `91.3%` | `43.5%` | `43.5%` | `47.8%` |
-| **`rotations`** *(3D rotations, `44`)* | **`100.0%` (44/44)** | **`100.0%` (44/44)** | **`100.0%`** | **`100.0%`** | **`100.0%`** | **`100.0%`** | **`100.0%`** | `2.3%` |
-| **`shadows`** *(Hard cast shadows, `14`)* | **`100.0%` (14/14)** | **`100.0%` (14/14)** | `92.9%` | `92.9%` | **`100.0%`** | `92.9%` | `71.4%` | `42.9%` |
-| **`brightness`** *(Extreme exposure, `28`)* | **`96.4%` (27/28)** | `92.9%` (26/28) | `92.9%` | `85.7%` | `78.6%` | **`96.4%`** | `57.1%` | `0.0%` |
-| **`nominal`** *(Standard handheld, `65`)* | `95.4%` (62/65) | **`96.9%` (63/65)** | **`96.9%`** | **`96.9%`** | `90.8%` | **`96.9%`** | `67.7%` | `52.3%` |
-| **`noncompliant`** *(Off-spec quiet/ratio, `16`)* | `93.8%` (15/16) | `87.5%` (14/16) | **`100.0%`** | `87.5%` | **`100.0%`** | `81.3%` | `12.5%` | `6.3%` |
-| **`bright_spots`** *(Localized spotlights, `32`)* | **`90.6%` (29/32)** | **`90.6%` (29/32)** | `87.5%` | `56.3%` | `56.3%` | `40.6%` | `46.9%` | `6.3%` |
-| **`curved`** *(Bottles & cans, `49`)* | `85.7%` (42/49) | `81.6%` (40/49) | **`91.8%`** | `71.4%` | `51.0%` | `71.4%` | `32.7%` | `28.6%` |
-| **`glare`** *(Specular reflection, `50`)* | `76.0%` (38/50) | `74.0%` (37/50) | **`82.0%`** | `64.0%` | `68.0%` | `56.0%` | `24.0%` | `18.0%` |
-| **`blurred`** *(Defocus & motion blur, `42`)* | `73.8%` (31/42) | `71.4%` (30/42) | `73.8%` | **`81.0%`** | `69.0%` | `73.8%` | `33.3%` | `23.8%` |
-| **`damaged`** *(Torn & occluded, `34`)* | **`70.6%` (24/34)** | `64.7%` (22/34) | `50.0%` | `26.5%` | `44.1%` | `29.4%` | `26.5%` | `2.9%` |
+| Engine (Paradigm & Weights) | Total Matched (`1,746`) | Suite A Exact (`281`) | BoofCV V2 Instances (`1,153`) | Suite C Within-Theory (`298`) | Suite C Beyond-Theory (`14`) | Strict Non-QR FPR (`353`, 95% UB) | All-Neg FPR (`374`, 95% UB) | Dup / Misdecode | `P50` / `P95` (ms) [Iso `P50`] |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`qristal v0.3 Native` (Offline, `0 B`)** | **`1,439 (82.42%)`** | **`273 (97.15%)`** | **`906 (78.58%)`** *(poly)* | **`257 (86.24%)`** | **`3 (21.4%)`** | **`0` (`≤ 0.845%`)** | **`0` (`≤ 0.798%`)** | **`0` / `0`** | `36.3` / `793.3` [`35.2`] |
+| **`qristal v0.3 Web` (Wasm SIMD128, `0 B`)** | **`1,430 (81.90%)`** | **`270 (96.09%)`** | **`902 (78.23%)`** *(poly)* | **`255 (85.57%)`** | **`3 (21.4%)`** | **`0` (`≤ 0.845%`)** | **`0` (`≤ 0.798%`)** | **`0` / `0`** | `48.5` / `1000.7` [—] |
+| **ZXing-C++ v3.2.1 (`Full`)** *(C++20, `0 B`)* | `1,420 (81.33%)` | `263 (93.59%)` | `942 (81.70%)` *(text)* | `214 (71.81%)` | `1 (7.1%)` | `0` (`≤ 0.845%`) | `21` (`5.61%`) | `1` / `1` | `1.1` / `34.9` [—] |
+| **YOLOv8s-seg + ZXing** *(`24.0 MB` ML)* | `1,246 (71.36%)` | `253 (90.04%)` | `770 (66.78%)` *(text)* | `222 (74.50%)` | `1 (7.1%)` | `0` (`≤ 0.845%`) | `18` (`4.81%`) | `1` / `1` | `88.0` / `130.1` [—] |
+| **Apple Vision** *(CoreML / ANE ML)* | `1,104 (63.23%)` | `267 (95.02%)` | `642 (55.68%)` *(text)* | `193 (64.77%)` | `2 (14.3%)` | `0` (`≤ 0.845%`) | `0` (`≤ 0.798%`) | `2` / `2` | `18.5` / `52.9` [—] |
+| **`qristal v0.3 Native` (`42ms` Realtime)** | **`884 (50.63%)`** | `244 (86.83%)` | `444 (38.51%)` *(poly)* | `194 (65.10%)` | `2 (14.3%)` | **`0` (`≤ 0.845%`)** | **`0` (`≤ 0.798%`)** | **`0` / `0`** | **`35.8` / `63.7` [`35.3`]** |
+| **Tencent WeChat QRCode** *(`1.04 MB` CNN+SR)* | `862 (49.37%)` | `224 (79.72%)` | `482 (41.80%)` *(text)* | `155 (52.01%)` | `1 (7.1%)` | `0` (`≤ 0.845%`) | `0` (`≤ 0.798%`) | `7` / `0` | `17.1` / `172.9` [—] |
+| **`qristal v0.3 Web` (`42ms` Realtime)** | `853 (48.85%)` | `239 (85.05%)` | `421 (36.51%)` *(poly)* | `191 (64.09%)` | `2 (14.3%)` | **`0` (`≤ 0.845%`)** | **`0` (`≤ 0.798%`)** | **`0` / `0`** | **`40.5` / `66.5` [—]** |
 
 ---
 
-## 4. Suite C: Selected Optical-Physics Cliff Axes
+## 4. Per-Category Instance Breakdown (`qristal v0.3.0 Native`, Polygon-Matched)
 
-| Optical Sweep Axis | **`qristal v0.2 Web`** | **Apple Vision** | **YOLOv8s-seg** | **WeChat CNN+SR** | **ZXing-C++ Full** | **`rqrr`** |
+### Suite A (`external-labeled`, `281` Exact-Payload Instances)
+
+| Category | `qristal v0.3 Native (Offline)` | `qristal v0.3 Native (42ms)` |
+| :--- | :---: | :---: |
+| **`boofcv/decoding-vcards-urls`** | **`26 / 26 (100.0%)`** | **`26 / 26 (100.0%)`** |
+| **`opencv/camera-pose-orientations`** | **`30 / 30 (100.0%)`** | **`30 / 30 (100.0%)`** |
+| **`opencv/close-lens-perspective`** | **`5 / 5 (100.0%)`** | **`5 / 5 (100.0%)`** |
+| **`opencv/curved-bottles-cylinders`** | **`8 / 8 (100.0%)`** | `2 / 8 (25.0%)` |
+| **`opencv/encode-modes`** | **`14 / 14 (100.0%)`** | **`14 / 14 (100.0%)`** |
+| **`opencv/monitor-real-moire`** | **`5 / 5 (100.0%)`** | **`5 / 5 (100.0%)`** |
+| **`opencv/multiple-camera-qr`** | **`35 / 37 (94.6%)`** | `33 / 37 (89.2%)` |
+| **`rqrr/camera-multi-and-mirrored`** | **`15 / 15 (100.0%)`** | `14 / 15 (93.3%)` |
+| **`zxing/qrcode-1-conformance-v40`** | **`23 / 23 (100.0%)`** | `22 / 23 (95.7%)` |
+| **`zxing/qrcode-2-field-issues`** | **`37 / 42 (88.1%)`** | `30 / 42 (71.4%)` |
+| **`zxing/qrcode-3-camera-shadow-tilt`** | **`52 / 52 (100.0%)`** | `45 / 52 (86.5%)` |
+| **`zxing/qrcode-4-camera-wrinkled`** | **`23 / 24 (95.8%)`** | `18 / 24 (75.0%)` |
+
+### Suite B (`boofcv-camera`, `1,153` Bipartite Polygon-Matched Instances Across `461` Photos)
+
+| BoofCV V2 Category | Ground-Truth Instances | `qristal v0.3 Native (Offline)` | `qristal v0.3 Native (42ms)` |
+| :--- | :---: | :---: | :---: |
+| **`close`** *(Macro lens distortion)* | `40` | **`40 / 40 (100.0%)`** | `38 / 40 (95.0%)` |
+| **`monitor`** *(Screen Moiré)* | `17` | **`17 / 17 (100.0%)`** | **`17 / 17 (100.0%)`** |
+| **`pathological`** *(Artistic / finder decoys)* | `23` | **`23 / 23 (100.0%)`** | `22 / 23 (95.7%)` |
+| **`shadows`** *(Hard cast shadows)* | `20` | **`20 / 20 (100.0%)`** | `16 / 20 (80.0%)` |
+| **`rotations`** *(3D orientations)* | `133` | **`131 / 133 (98.5%)`** | `128 / 133 (96.2%)` |
+| **`nominal`** *(Standard handheld)* | `78` | **`72 / 78 (92.3%)`** | `63 / 78 (80.8%)` |
+| **`noncompliant`** *(Off-spec quiet zone / ratio)* | `26` | **`23 / 26 (88.5%)`** | `11 / 26 (42.3%)` |
+| **`curved`** *(Bottles & cans)* | `59` | **`52 / 59 (88.1%)`** | `29 / 59 (49.2%)` |
+| **`brightness`** *(Extreme exposure)* | `85` | **`72 / 85 (84.7%)`** | `42 / 85 (49.4%)` |
+| **`bright_spots`** *(Localized spotlights)* | `97` | **`75 / 97 (77.3%)`** | `5 / 97 (5.2%)` |
+| **`glare`** *(Specular reflection)* | `53` | **`40 / 53 (75.5%)`** | `25 / 53 (47.2%)` |
+| **`damaged`** *(Torn & occluded)* | `40` | **`29 / 40 (72.5%)`** | `21 / 40 (52.5%)` |
+| **`lots`** *(12.2 MP 60-QR dense walls)* | `420` | **`276 / 420 (65.7%)`** | `0 / 420` *(offline batch wall)* |
+| **`blurred`** *(Defocus & motion blur)* | `62` | **`36 / 62 (58.1%)`** | `27 / 62 (43.5%)` |
+
+---
+
+## 5. Theoretical Ablation Suite (`Axes 22..25`) & Factorized PDE Analysis
+
+Reproduce directly via `./bench/target/release/qristal-bench ablation`:
+
+| Profile | Total (`28` Scenes) | `Axis 22` Multi-Crease Origami | `Axis 23` Scattered Glints (`10..34` B) | `Axis 24` Disjoint Phase Slip | `Axis 25` Steep Tilt + Motion Blur | Mean Latency |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **1–2. 3D Perspective Tilt (`0°..80°`, Dark + White `22`)** | **`21/22`** | `12/22` | **`22/22`** | `5/22` | `15/22` | `17/22` |
-| **3. Sub-Nyquist Spatial Resolution (`px/module`, `11`)** | **`9/11`** | `6/11` | `8/11` | **`9/11`** | `7/11` | `4/11` |
-| **4. Low-Light Poisson/Readout Noise SNR (`8`)** | **`6/8`** | **`6/8`** | `3/8` | `4/8` | `3/8` | `3/8` |
-| **5. Radial Barrel Lens Distortion `|k1|` (`6`)** | **`6/6`** | `4/6` | `4/6` | `3/6` | `3/6` | `3/6` |
-| **7. Partial Area Occlusion on EC-H (`8`)** | **`8/8`** | `5/8` | **`8/8`** | `6/8` | `6/8` | `5/8` |
-| **8. Destroyed Finder Patterns (`k = 3 -> 1`, `8`)** | **`8/8`** | `1/8` | `1/8` | `1/8` | `1/8` | `1/8` |
-| **11. Soft-LLR Specular Glints (`mid±38` on `t = 8`, `8`)** | **`8/8`** | `3/8` | `3/8` | `3/8` | `3/8` | `4/8` |
-| **15. Zero-Finder All-3-Lost Lattice (`k = 0`, `4`)** | **`3/4`** | `0/4` | `0/4` | `0/4` | `0/4` | `0/4` |
-| **16–18. Screen Moiré + Far-Field Tiny + Macro Shallow-DoF (`17`)** | **`17/17`** | `11/17` | `13/17` | `10/17` | `11/17` | `8/17` |
-| **19. Full-Contrast Hard Bit Flips (`16↔246` on `t = 8`, `7` — Control)** | **`5/7`** | **`5/7`** | **`5/7`** | **`5/7`** | **`5/7`** | **`5/7`** |
-| **20. High-Density `V16..V40` Tilt + Barrel (`6`)** | `3/6` | `0/6` | **`5/6`** | `0/6` | **`5/6`** | `0/6` |
+| `qristal v0.2.0` Offline | `13 / 28 (46.4%)` | `2 / 7` | `1 / 7` | `5 / 7` | `5 / 7` | `432.92 ms` |
+| **`qristal v0.3.0` Offline** | **`21 / 28 (75.0%)`** | `0 / 7`* | **`7 / 7 (100%)`** | **`7 / 7 (100%)`** | **`7 / 7 (100%)`** | **`247.82 ms`** |
+| `qristal v0.2.0` `42ms` Realtime | `5 / 28 (17.9%)` | `0 / 7` | `0 / 7` | `0 / 7` | `5 / 7` | `37.14 ms` |
+| **`qristal v0.3.0` `42ms` Realtime** | **`12 / 28 (42.9%)`** | `0 / 7` | **`5 / 7 (71.4%)`** | **`2 / 7 (28.6%)`** | **`5 / 7 (71.4%)`** | **`35.14 ms`** |
+| **`qristal v0.3.0` `16ms` Realtime** | **`5 / 28 (17.9%)`** | `0 / 7` | `0 / 7` | `0 / 7` | **`5 / 7 (71.4%)`** | **`16.21 ms`** |
 
-### Key Analytical Takeaways
-1. **Soft-Decision Coding Gain Verified (Axis 19 vs. Axis 11)**: On full-contrast hard bit flips (Axis 19, where corrupted modules carry zero analog reliability cue), every single tested engine stops at the exact algebraic hard-decision capacity cliff (`5/7` at `t = 8`). On soft specular glints (Axis 11, where residual contrast survives around `mid ± 38`), hard-decision decoders fail at `3/8..4/8` while `qristal`'s calibrated 5-tap LLR + `Chase-II / OSD-2` soft Reed-Solomon recovers **`8/8` (`100%`)**.
-2. **Surviving Partial & Missing Finders (Axes 8 & 15, `boofcv/damaged`)**: Every external engine—including all 3 ML models—collapses to `1/8` (`0/4` on Axis 15) as soon as one or more `7x7` finder patterns are destroyed, whereas `qristal`'s single-finder local Golay locking, shoulder DLT + alignment closure, and `k = 0` Bragg lattice seeding solve **`8/8`** on Axis 8, **`3/4`** on Axis 15, and **`70.6%`** (`#1` overall) on `boofcv/damaged`.
+### Factorized 4-Way PDE Regularizer Ablation & Honest Upstream Capture-Basin Finding
+`qristal-bench ablation` separately evaluates four `PdeRegularizerConfig` variants inside `SurfaceFieldSolver`:
+- `(A)` `v0.2` Cauchy `(1 + (g/0.32)^2)^-1` + `floor = 0.08` + Gauss-Seidel (`omega = 1.0`)
+- `(B)` True Geman-McClure `(1 + (g/0.46)^2)^-2` + `floor = 0.08` + Gauss-Seidel (`omega = 1.0`)
+- `(C)` True Geman-McClure + `floor = 0.032` + Gauss-Seidel (`omega = 1.0`)
+- `(D)` `v0.3` Unified True Geman-McClure + `floor = 0.032` + Damped Lexicographic SOR (`omega = 1.28` + `2` GS polish sweeps)
+
+**Empirical Finding**:
+1. When `SensorHighResAndSaliency` is prioritized ahead of `L1`-decoupled radiometric/topological rescue under the `650 ms` single-symbol ceiling, all four PDE variants `(A..D)` decode the same `2 / 7` mild two-crease scenes (`L1: 24°/18°`, `L2: 30°/22°`) while trading off `-2` scenes on `Axes 24..25`; prioritizing `L1/L2` radiometric & Flash-Cubical topological channels maximizes total recall (`21 / 28`, `1,439 / 1,746` on the full arena) at `185 ms` lower mean latency.
+2. More importantly, factorizing `(A..D)` proves that `Axis 22 L3..L7` (`36°..52°` intersecting 2- and 3-crease 3D origami folds) is **not** bottlenecked by the inner `65x65` PDE penalty tail: across 3–4 non-coplanar facets, 3-finder homography shifts the unanchored `BR` corner by **`4..9` modules** in camera space—exceeding `SurfaceFieldSolver`'s `±3.85`-module local Itoh capture basin before PDE relaxation begins. Multi-hinge camera-space piecewise-homography tree search is therefore identified as the dedicated `v0.4` geometric frontier.

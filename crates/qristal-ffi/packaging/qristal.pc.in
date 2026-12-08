@@ -1,0 +1,12 @@
+prefix=@PREFIX@
+exec_prefix=${prefix}
+libdir=${exec_prefix}/lib
+includedir=${prefix}/include
+
+Name: qristal
+Description: Zero-dependency pure-Rust ISO/IEC 18004 QR vision & soft-decision algebraic codec engine (C99 ABI)
+URL: https://github.com/yongsk0066/qristal
+Version: @VERSION@
+Libs: -L${libdir} -lqristal_ffi
+Libs.private: @LIBS_PRIVATE@
+Cflags: -I${includedir}

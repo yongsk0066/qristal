@@ -667,7 +667,15 @@ impl BudgetPolicy {
     pub const fn exhaustive_offline() -> Self {
         Self {
             deadline_us: 650_000,
-            max_hypothesis_evaluations: 64,
+            max_hypothesis_evaluations: 84,
+        }
+    }
+
+    #[inline]
+    pub const fn realtime_16ms() -> Self {
+        Self {
+            deadline_us: 16_000,
+            max_hypothesis_evaluations: 18,
         }
     }
 
@@ -681,9 +689,37 @@ impl BudgetPolicy {
 
     #[inline]
     pub const fn with_deadline_ms(ms: u64) -> Self {
-        Self {
-            deadline_us: ms.saturating_mul(1_000),
-            max_hypothesis_evaluations: 64,
+        Self::from_deadline_ms(ms, 1)
+    }
+
+    /// Canonical deadline policy constructor shared across Native CLI, C99 FFI, WebAssembly, and Benchmark hosts:
+    /// - `deadline_ms == 0`: exhaustive offline (`650ms` single-symbol / `1500ms` multi-symbol)
+    /// - `deadline_ms > 0`: exact `deadline_ms * 1_000` microsecond monotonic ceiling (never rounding `16ms` up to `42ms`!)
+    #[inline]
+    pub const fn from_deadline_ms(deadline_ms: u64, max_symbols: usize) -> Self {
+        if deadline_ms == 0 {
+            if max_symbols > 1 {
+                Self {
+                    deadline_us: 1_500_000,
+                    max_hypothesis_evaluations: 640,
+                }
+            } else {
+                Self::exhaustive_offline()
+            }
+        } else {
+            let eval_cap = if max_symbols > 1 {
+                256
+            } else if deadline_ms <= 20 {
+                18
+            } else if deadline_ms <= 45 {
+                36
+            } else {
+                64
+            };
+            Self {
+                deadline_us: deadline_ms.saturating_mul(1_000),
+                max_hypothesis_evaluations: eval_cap,
+            }
         }
     }
 }
@@ -694,11 +730,21 @@ pub struct BudgetTracker<'a> {
     deadline_abs_us: u64,
     max_evals: usize,
     evals: AtomicUsize,
+    abort_flag: Option<&'a core::sync::atomic::AtomicBool>,
 }
 
 impl<'a> BudgetTracker<'a> {
     #[inline]
     pub fn new(clock: &'a dyn MonotonicClock, policy: BudgetPolicy) -> Self {
+        Self::with_abort(clock, policy, None)
+    }
+
+    #[inline]
+    pub fn with_abort(
+        clock: &'a dyn MonotonicClock,
+        policy: BudgetPolicy,
+        abort_flag: Option<&'a core::sync::atomic::AtomicBool>,
+    ) -> Self {
         let start_us = clock.now_us();
         Self {
             clock,
@@ -706,7 +752,14 @@ impl<'a> BudgetTracker<'a> {
             deadline_abs_us: start_us.saturating_add(policy.deadline_us),
             max_evals: policy.max_hypothesis_evaluations,
             evals: AtomicUsize::new(0),
+            abort_flag,
         }
+    }
+
+    #[inline]
+    pub fn is_aborted(&self) -> bool {
+        self.abort_flag
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
     }
 
     #[inline]
@@ -716,12 +769,16 @@ impl<'a> BudgetTracker<'a> {
 
     #[inline]
     pub fn remaining_us(&self) -> u64 {
-        self.deadline_abs_us.saturating_sub(self.clock.now_us())
+        if self.is_aborted() {
+            0
+        } else {
+            self.deadline_abs_us.saturating_sub(self.clock.now_us())
+        }
     }
 
     #[inline]
     pub fn has_time_budget(&self) -> bool {
-        self.clock.now_us() < self.deadline_abs_us
+        !self.is_aborted() && self.clock.now_us() < self.deadline_abs_us
     }
 
     /// Strict monotonic budget check: requires BOTH remaining evaluation quota AND at least `est_cost_us`
@@ -956,6 +1013,20 @@ mod tests {
         assert_eq!(tracker.remaining_us(), 0);
         assert!(!tracker.has_budget());
         assert!(!tracker.can_afford_us(1));
+
+        // Verify 16ms vs 42ms distinct canonical policy conversion & cooperative AtomicBool abort!
+        let p16 = BudgetPolicy::from_deadline_ms(16, 1);
+        assert_eq!(p16.deadline_us, 16_000);
+        assert_eq!(p16.max_hypothesis_evaluations, 18);
+        clock.0.store(1_000, Ordering::Relaxed);
+        let abort = core::sync::atomic::AtomicBool::new(false);
+        let abortable = BudgetTracker::with_abort(&clock, p16, Some(&abort));
+        assert!(abortable.can_afford_us(15_000));
+        assert!(!abortable.can_afford_us(17_000));
+        abort.store(true, Ordering::Relaxed);
+        assert!(abortable.is_aborted());
+        assert_eq!(abortable.remaining_us(), 0);
+        assert!(!abortable.has_budget());
     }
 
     #[test]

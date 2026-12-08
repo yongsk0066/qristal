@@ -1,13 +1,17 @@
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use qristal_codec::{encode_str, EcLevel, EncodeOptions, Version};
-use qristal_hal::{BudgetPolicy, ImageView, PixelFormat, StdClock};
+use qristal_hal::{BudgetPolicy, ImageView, NativeWorkStealingPool, PixelFormat, StdClock};
+use qristal_trace::NullTraceSink;
 use qristal_vision::{DecodeConfig, VisionEngine};
 
 pub struct QristalEngine {
     inner: VisionEngine,
     clock: StdClock,
+    pool: NativeWorkStealingPool,
+    abort: AtomicBool,
 }
 
 #[repr(C)]
@@ -72,7 +76,20 @@ pub extern "C" fn qristal_engine_create() -> *mut QristalEngine {
     Box::into_raw(Box::new(QristalEngine {
         inner: VisionEngine::new(),
         clock: StdClock::new(),
+        pool: NativeWorkStealingPool::default(),
+        abort: AtomicBool::new(false),
     }))
+}
+
+/// Thread-safe cooperative cancellation signal for an in-flight `qristal_decode_image` call.
+///
+/// # Safety
+/// `engine` must be a valid live `QristalEngine*` pointer or null.
+#[no_mangle]
+pub unsafe extern "C" fn qristal_engine_request_abort(engine: *mut QristalEngine) {
+    if !engine.is_null() {
+        unsafe { (*engine).abort.store(true, Ordering::Relaxed) };
+    }
 }
 
 /// # Safety
@@ -123,19 +140,22 @@ pub unsafe extern "C" fn qristal_decode_image(
     };
 
     let max_syms = (max_symbols as usize).clamp(1, 256);
-    let budget = if deadline_ms == 0 {
-        BudgetPolicy::exhaustive_offline()
-    } else if deadline_ms <= 45 && max_syms == 1 {
-        BudgetPolicy::realtime_42ms()
-    } else {
-        BudgetPolicy::with_deadline_ms(u64::from(deadline_ms))
-    };
+    let budget = BudgetPolicy::from_deadline_ms(u64::from(deadline_ms), max_syms);
     let cfg = DecodeConfig {
         budget,
         max_symbols: max_syms,
         allow_landmark_fast_path: true,
     };
-    let res = eng.inner.decode(view, &cfg, &eng.clock);
+    eng.abort.store(false, Ordering::Relaxed);
+    let mut sink = NullTraceSink;
+    let res = eng.inner.decode_with_pool_trace_and_abort(
+        view,
+        &cfg,
+        &eng.clock,
+        &eng.pool,
+        &mut sink,
+        Some(&eng.abort),
+    );
 
     let mut sym_vec = Vec::with_capacity(res.symbols.len());
     let mut owned = Vec::with_capacity(res.symbols.len());

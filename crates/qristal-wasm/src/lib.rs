@@ -1,11 +1,12 @@
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use qristal_codec::{encode_bytes, encode_str, EcLevel, EncodeOptions, EncodedQr, Version};
 #[cfg(target_arch = "wasm32")]
 use qristal_hal::MonotonicClock;
 #[cfg(not(target_arch = "wasm32"))]
 use qristal_hal::StdClock;
-use qristal_hal::{BudgetPolicy, ImageView};
+use qristal_hal::{BudgetPolicy, ImageView, SequentialPool};
 use qristal_trace::{
     DecodeTraceSnapshot, NullTraceSink, RecordingTraceSink, RsBlockTrace, SegmentTrace,
 };
@@ -381,8 +382,17 @@ pub extern "C" fn qristal_prepare_gray(width: usize, height: usize) -> *mut u8 {
 /// - `with_trace`: `0` for `NullTraceSink` (`0.00ms` overhead), `1` for full `DecodeTraceSnapshot`
 ///
 /// Returns byte length of serialized `QRS1` wire buffer at `qristal_result_ptr()`.
+static WASM_ABORT: AtomicBool = AtomicBool::new(false);
+
+/// Cooperatively preempts any in-flight `qristal_decode` call at the next sub-millisecond rung checkpoint.
+#[no_mangle]
+pub extern "C" fn qristal_request_abort() {
+    WASM_ABORT.store(true, Ordering::Relaxed);
+}
+
 #[no_mangle]
 pub extern "C" fn qristal_decode(deadline_ms: u32, max_symbols: u32, with_trace: u32) -> usize {
+    WASM_ABORT.store(false, Ordering::Relaxed);
     ARENA.with_borrow_mut(|a| {
         let (w, h) = (a.frame_w, a.frame_h);
         let view_opt = if a.is_gray_input {
@@ -396,13 +406,7 @@ pub extern "C" fn qristal_decode(deadline_ms: u32, max_symbols: u32, with_trace:
         };
 
         let max_syms = (max_symbols as usize).clamp(1, 256);
-        let budget = if deadline_ms == 0 {
-            BudgetPolicy::exhaustive_offline()
-        } else if deadline_ms <= 45 && max_syms == 1 {
-            BudgetPolicy::realtime_42ms()
-        } else {
-            BudgetPolicy::with_deadline_ms(u64::from(deadline_ms))
-        };
+        let budget = BudgetPolicy::from_deadline_ms(u64::from(deadline_ms), max_syms);
         let cfg = DecodeConfig {
             budget,
             max_symbols: max_syms,
@@ -413,15 +417,30 @@ pub extern "C" fn qristal_decode(deadline_ms: u32, max_symbols: u32, with_trace:
         let clock = WasmHostClock;
         #[cfg(not(target_arch = "wasm32"))]
         let clock = StdClock::new();
+        let pool = SequentialPool;
 
         if with_trace != 0 {
             let mut sink = RecordingTraceSink::new();
-            let res = a.engine.decode_with_trace(view, &cfg, &clock, &mut sink);
+            let res = a.engine.decode_with_pool_trace_and_abort(
+                view,
+                &cfg,
+                &clock,
+                &pool,
+                &mut sink,
+                Some(&WASM_ABORT),
+            );
             let snap = sink.into_snapshot();
             serialize_decode_wire(&mut a.result_buf, &res, Some(&snap));
         } else {
             let mut sink = NullTraceSink;
-            let res = a.engine.decode_with_trace(view, &cfg, &clock, &mut sink);
+            let res = a.engine.decode_with_pool_trace_and_abort(
+                view,
+                &cfg,
+                &clock,
+                &pool,
+                &mut sink,
+                Some(&WASM_ABORT),
+            );
             serialize_decode_wire(&mut a.result_buf, &res, None);
         }
         a.result_buf.len()

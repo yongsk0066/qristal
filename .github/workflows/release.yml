@@ -1,0 +1,319 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  gate:
+    name: Release Gate (Lockstep, Zero-Deps, Tests & Ablation Ratchet)
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+
+      - name: Verify Version Lockstep & Supply-Chain Hygiene
+        id: meta
+        run: |
+          cargo_ver=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          npm_ver=$(node -p "require('./packages/web/package.json').version")
+          jsr_ver=$(node -p "require('./packages/web/jsr.json').version")
+          echo "Cargo=${cargo_ver} npm=${npm_ver} jsr=${jsr_ver}"
+          test "${cargo_ver}" = "${npm_ver}"
+          test "${cargo_ver}" = "${jsr_ver}"
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            tag_ver="${GITHUB_REF#refs/tags/v}"
+            test "${cargo_ver}" = "${tag_ver}"
+          fi
+          echo "version=${cargo_ver}" >> "${GITHUB_OUTPUT}"
+
+          # Verify zero third-party Rust crates in both Cargo.lock and bench/Cargo.lock
+          test "$(grep -c '^name = "' Cargo.lock)" -eq "$(grep -c '^name = "qristal-' Cargo.lock)"
+          test "$(grep -c '^name = "' bench/Cargo.lock)" -eq "$(grep -c '^name = "qristal-' bench/Cargo.lock)"
+
+      - name: Verify Bare-Metal #![no_std] Core Crates
+        run: |
+          cargo check -p qristal-trace -p qristal-hal -p qristal-codec --no-default-features
+          cargo check --target wasm32-unknown-unknown -p qristal-trace -p qristal-hal -p qristal-codec --no-default-features
+
+      - name: Run Workspace & Benchmark Grader Release Tests
+        run: |
+          cargo test --workspace --release
+          cargo test --manifest-path bench/Cargo.toml --release
+
+      - name: Run Theoretical Ablation Ratchet Gate (Axes 22..25)
+        run: |
+          cargo build --manifest-path bench/Cargo.toml --release
+          ./bench/target/release/qristal-bench ablation --out ablation-gate.json
+          node -e '
+            const fs = require("node:fs");
+            const rep = JSON.parse(fs.readFileSync("ablation-gate.json", "utf8"));
+            const off = rep.profiles.offline.decoded;
+            const rt42 = rep.profiles.realtime_42ms.decoded;
+            console.log(`Ablation gate: offline=${off}/28, realtime_42ms=${rt42}/28`);
+            if (off < 20 || rt42 < 10) {
+              throw new Error(`Ablation ratchet regression: offline=${off}, rt42=${rt42}`);
+            }
+          '
+          rm -f ablation-gate.json
+
+  build-native:
+    name: Build Archive (${{ matrix.target }})
+    needs: gate
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            archive: tar.gz
+            libs_private: "-lpthread -ldl -lm"
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+            archive: tar.gz
+            libs_private: "-lpthread -lm"
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            archive: tar.gz
+            libs_private: "-lpthread -ldl -lm"
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            archive: tar.gz
+            libs_private: "-lpthread -lm"
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            archive: tar.gz
+            libs_private: "-lpthread -lm"
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            archive: zip
+            libs_private: "-lws2_32 -luserenv -lbcrypt -lntdll"
+          - target: aarch64-pc-windows-msvc
+            os: windows-latest
+            archive: zip
+            libs_private: "-lws2_32 -luserenv -lbcrypt -lntdll"
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install musl-tools (Linux musl)
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Build qristal-cli & qristal-ffi
+        run: |
+          if [ "${{ matrix.target }}" = "x86_64-unknown-linux-musl" ]; then
+            cargo build --release --target ${{ matrix.target }} -p qristal-cli
+            cargo rustc --release --target ${{ matrix.target }} -p qristal-ffi --crate-type staticlib
+          else
+            cargo build --release --target ${{ matrix.target }} -p qristal-cli -p qristal-ffi
+          fi
+        shell: bash
+
+      - name: Package FHS Release Archive
+        shell: bash
+        run: |
+          ver="${{ needs.gate.outputs.version }}"
+          target="${{ matrix.target }}"
+          pkg="qristal-v${ver}-${target}"
+          mkdir -p "${pkg}/bin" "${pkg}/include" "${pkg}/lib/pkgconfig" "${pkg}/lib/cmake/qristal"
+
+          cp LICENSE-MIT LICENSE-APACHE README.md "${pkg}/"
+          cp crates/qristal-ffi/include/qristal.h "${pkg}/include/"
+          cp crates/qristal-ffi/packaging/qristalConfig.cmake "${pkg}/lib/cmake/qristal/"
+          sed \
+            -e 's|@PREFIX@|${pcfiledir}/../..|g' \
+            -e "s|@VERSION@|${ver}|g" \
+            -e "s|@LIBS_PRIVATE@|${{ matrix.libs_private }}|g" \
+            crates/qristal-ffi/packaging/qristal.pc.in > "${pkg}/lib/pkgconfig/qristal.pc"
+
+          out_dir="target/${target}/release"
+          if [ "${{ matrix.archive }}" = "zip" ]; then
+            cp "${out_dir}/qristal.exe" "${pkg}/bin/"
+            cp "${out_dir}/qristal_ffi.dll" "${pkg}/bin/"
+            cp "${out_dir}/qristal_ffi.dll.lib" "${pkg}/lib/" || true
+            cp "${out_dir}/qristal_ffi.lib" "${pkg}/lib/" || true
+            powershell -Command "Compress-Archive -Path '${pkg}' -DestinationPath '${pkg}.zip'"
+          else
+            cp "${out_dir}/qristal" "${pkg}/bin/"
+            cp "${out_dir}/libqristal_ffi.a" "${pkg}/lib/"
+            if [ -f "${out_dir}/libqristal_ffi.so" ]; then
+              cp "${out_dir}/libqristal_ffi.so" "${pkg}/lib/"
+            fi
+            if [ -f "${out_dir}/libqristal_ffi.dylib" ]; then
+              cp "${out_dir}/libqristal_ffi.dylib" "${pkg}/lib/"
+            fi
+            tar -czf "${pkg}.tar.gz" "${pkg}"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: archive-${{ matrix.target }}
+          path: qristal-v*.${{ matrix.archive }}
+          if-no-files-found: error
+
+  build-macos-universal:
+    name: Build macOS Universal2 Archive
+    needs: [gate, build-native]
+    runs-on: macos-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: archive-aarch64-apple-darwin
+          path: arm64
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: archive-x86_64-apple-darwin
+          path: x64
+
+      - name: Assemble universal2 Fat Binaries via lipo
+        run: |
+          ver="${{ needs.gate.outputs.version }}"
+          tar -xzf "arm64/qristal-v${ver}-aarch64-apple-darwin.tar.gz" -C arm64
+          tar -xzf "x64/qristal-v${ver}-x86_64-apple-darwin.tar.gz" -C x64
+
+          arm_dir="arm64/qristal-v${ver}-aarch64-apple-darwin"
+          x64_dir="x64/qristal-v${ver}-x86_64-apple-darwin"
+          uni_dir="qristal-v${ver}-universal2-apple-darwin"
+          cp -R "${arm_dir}" "${uni_dir}"
+
+          lipo -create "${arm_dir}/bin/qristal" "${x64_dir}/bin/qristal" -output "${uni_dir}/bin/qristal"
+          lipo -create "${arm_dir}/lib/libqristal_ffi.dylib" "${x64_dir}/lib/libqristal_ffi.dylib" -output "${uni_dir}/lib/libqristal_ffi.dylib"
+          lipo -create "${arm_dir}/lib/libqristal_ffi.a" "${x64_dir}/lib/libqristal_ffi.a" -output "${uni_dir}/lib/libqristal_ffi.a"
+          tar -czf "${uni_dir}.tar.gz" "${uni_dir}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: archive-universal2-apple-darwin
+          path: qristal-v*-universal2-apple-darwin.tar.gz
+          if-no-files-found: error
+
+  github-release:
+    name: Attest & Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [gate, build-native, build-macos-universal]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: archive-*
+          path: dist-artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd dist-artifacts
+          sha256sum qristal-v* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Attest Build Provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: 'dist-artifacts/qristal-v*'
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          tag="v${{ needs.gate.outputs.version }}"
+          gh release create "${tag}" dist-artifacts/* \
+            --title "qristal ${tag}" \
+            --generate-notes
+
+  publish-crates:
+    name: Publish Rust Crates to crates.io
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [gate, github-release]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Topological Publish to crates.io
+        if: env.CARGO_REGISTRY_TOKEN != ''
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          for crate in qristal-trace qristal-hal qristal-codec qristal-vision qristal-ffi qristal-cli; do
+            echo "Publishing ${crate}..."
+            cargo publish -p "${crate}"
+            sleep 20
+          done
+
+  publish-web:
+    name: Build & Publish @qristal/web (npm & JSR)
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [gate, github-release]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          registry-url: 'https://registry.npmjs.org'
+
+      - name: Build Wasm SIMD128 & @qristal/web Dist
+        env:
+          RUSTFLAGS: -C target-feature=+simd128
+        run: |
+          cargo build --profile wasm-release --target wasm32-unknown-unknown -p qristal-wasm
+          cp target/wasm32-unknown-unknown/wasm-release/qristal_wasm.wasm packages/web/wasm/qristal_wasm.wasm
+          npm --prefix packages/web run build
+          npm --prefix packages/web test
+
+      - name: Publish to npm with Provenance
+        if: env.NODE_AUTH_TOKEN != ''
+        working-directory: packages/web
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: npm publish --access public --provenance
+
+      - name: Publish to JSR via OIDC
+        run: npx --yes jsr publish --cwd packages/web --allow-dirty

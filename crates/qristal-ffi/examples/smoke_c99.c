@@ -44,6 +44,9 @@ int main(void) {
         return 1;
     }
 
+    /* Verify cooperative abort handle is callable and resets cleanly at start of next decode */
+    qristal_engine_request_abort(eng);
+
     QristalDecodeResult* dec = qristal_decode_image(
         eng,
         gray,
@@ -51,7 +54,7 @@ int main(void) {
         side,
         side,
         QRISTAL_PIXEL_GRAY8,
-        42,
+        16,
         1
     );
 

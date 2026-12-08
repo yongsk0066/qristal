@@ -40,6 +40,7 @@ interface QristalWasmExports {
   qristal_prepare_rgba(width: number, height: number): number;
   qristal_prepare_gray(width: number, height: number): number;
   qristal_decode(deadlineMs: number, maxSymbols: number, withTrace: number): number;
+  qristal_request_abort?: () => void;
   qristal_prepare_input(len: number): number;
   qristal_encode(
     len: number,
@@ -169,6 +170,13 @@ export class QristalWebEngine {
     const len = this.exports.qristal_decode(deadlineMs, maxSymbols, withTrace);
     const ptr = this.exports.qristal_result_ptr();
     return parseDecodeWire(this.exports.memory.buffer, ptr, len);
+  }
+
+  /**
+   * Signals cooperative preemption to abort an in-flight decode at the next sub-millisecond rung check.
+   */
+  requestAbort(): void {
+    this.exports.qristal_request_abort?.();
   }
 
   /**

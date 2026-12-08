@@ -1,0 +1,15 @@
+[package]
+name = "qristal-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Zero-dependency objective grader, in-memory RGBA8 streaming evaluator, and ablation harness for qristal"
+
+[dependencies]
+qristal-trace = { path = "../../../crates/qristal-trace" }
+qristal-hal = { path = "../../../crates/qristal-hal" }
+qristal-codec = { path = "../../../crates/qristal-codec" }
+qristal-vision = { path = "../../../crates/qristal-vision" }
+qristal-sim = { path = "../qristal-sim" }

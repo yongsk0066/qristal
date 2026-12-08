@@ -2,6 +2,7 @@
 
 extern crate alloc;
 
+pub mod binary_nullspace;
 pub mod charset;
 pub mod decode;
 #[rustfmt::skip]
@@ -13,6 +14,11 @@ pub mod gf_rs;
 mod jis_table;
 pub mod tables;
 
+pub use binary_nullspace::{
+    decode_coupled_disjoint_basins, try_disjoint_phase_slip_recovery,
+    try_rs_binary_nullspace_block, DisjointBasinCandidate, RecoveryCertificate,
+    MAX_COUPLED_PARITY_ROWS, MIN_BLOCK_CODIMENSION_BITS, MIN_COUPLED_CODIMENSION_BITS,
+};
 pub use decode::{
     decode_soft_grid, extract_soft_version_info, parse_iso18004_bitstream,
     probe_format_plausibility, rank_soft_format_candidates, DecodedFormat, DecodedQrPayload,
@@ -125,8 +131,8 @@ mod tests {
         for sym_idx in 0..26usize {
             let (r, c) = coords[sym_idx * 8 + (sym_idx % 8)];
             let idx = usize::from(r) * enc.size + usize::from(c);
-            // Flip sign with weak glint magnitude (`|LLR| = 0.7` vs clean `8.0`)
-            grid.llr[idx] = if grid.llr[idx] < 0.0 { 0.7 } else { -0.7 };
+            // Flip sign with moderate magnitude (`|LLR| = 1.7 > 1.45` nullspace cutoff vs clean `8.0`) so OSD-2 MRB search is exercised!
+            grid.llr[idx] = if grid.llr[idx] < 0.0 { 1.7 } else { -1.7 };
         }
 
         let dec =
@@ -164,5 +170,204 @@ mod tests {
         let dec = decode_soft_grid(&mirrored, true)
             .expect("mirrored QR should decode via §6.10 transpose");
         assert_eq!(dec.text, "https://qristal.dev/mirror-symmetry");
+    }
+
+    #[test]
+    fn binary_nullspace_recovers_34_scattered_bit_erasures_without_osd_and_rejects_noise() {
+        let enc = encode_str(
+            "AXIS23-BINARY-NULLSPACE",
+            EncodeOptions {
+                ec_level: EcLevel::M,
+                version: Version::new(2),
+                mask: Some(0),
+                emit_utf8_eci: false,
+            },
+        )
+        .unwrap();
+        let mut grid = grid_from_encoded(&enc);
+        let coords = tables::zigzag_data_coords(enc.version);
+
+        // Erase 1 bit (`LLR = 0.0`) in 34 distinct RS bytes (`> 4 * t` where `t = 8` bytes, `16` EC bytes = `128` parity bits)
+        for sym_idx in 0..34usize {
+            let (r, c) = coords[sym_idx * 8 + (sym_idx % 8)];
+            grid.llr[usize::from(r) * enc.size + usize::from(c)] = 0.0;
+        }
+
+        // Must recover even with `allow_osd = false` (Rung 0 / Rung 1 realtime fast path!)
+        let dec = decode_soft_grid(&grid, false)
+            .expect("binary nullspace should recover 34 scattered single-bit erasures");
+        assert_eq!(dec.text, "AXIS23-BINARY-NULLSPACE");
+        assert_eq!(dec.rs_blocks[0].method, "binary-nullspace");
+
+        // Adversarial Neyman-Pearson check: 200 pseudo-random noise blocks with 95 erased bits must NEVER hallucinate!
+        let mut seed = 0x9E37_79B9_u32;
+        let mut out_buf = [0u8; 44];
+        for _ in 0..200 {
+            let mut blk = [0u8; 44];
+            let mut bllr = [0.0_f32; 44 * 8];
+            for i in 0..(44 * 8) {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let bit = (seed >> 31) & 1;
+                if bit == 1 {
+                    blk[i >> 3] |= 1u8 << (7 - (i & 7));
+                }
+                bllr[i] = if i < 95 {
+                    0.0
+                } else if bit == 1 {
+                    -6.0
+                } else {
+                    6.0
+                };
+            }
+            assert!(!try_rs_binary_nullspace_block(
+                &blk,
+                16,
+                &bllr,
+                &mut out_buf
+            ));
+        }
+    }
+
+    #[test]
+    fn coupled_disjoint_basin_nullspace_recovers_multi_block_phase_slip() {
+        let enc = encode_str(
+            "https://qristal.dev/axis24-coupled-basin",
+            EncodeOptions {
+                ec_level: EcLevel::M,
+                version: Version::new(5),
+                mask: Some(3),
+                emit_utf8_eci: false,
+            },
+        )
+        .unwrap();
+        let clean = grid_from_encoded(&enc);
+        let n = enc.size; // 37
+
+        // Simulate a +1 module horizontal cycle-slip on the right half (`c >= 19`, excluding top-right 8x8 finder+format)
+        let mut slipped_llr = clean.llr.clone();
+        for r in 0..n {
+            for c in 19..n {
+                let in_tr_finder = r < 9 && c + 8 >= n;
+                if !in_tr_finder {
+                    let src_c = (c + 1).min(n - 1);
+                    slipped_llr[r * n + c] = clean.llr[r * n + src_c];
+                }
+            }
+        }
+        let base_grid = SoftGrid::new(n, slipped_llr).unwrap();
+        assert!(
+            decode_soft_grid(&base_grid, true).is_none(),
+            "45%-area phase slip exceeds byte-level V5-M capacity"
+        );
+
+        // Shift `base_grid` back by `c - 1` and partition into 4 disjoint vertical strips (`c = 19` is strip 2 boundary!)
+        let mut unshifted_llr = alloc::vec![0.0_f32; n * n];
+        for r in 0..n {
+            for c in 0..n {
+                unshifted_llr[r * n + c] = base_grid.llr[r * n + c.saturating_sub(1)];
+            }
+        }
+        let shifted_grid = SoftGrid::new(n, unshifted_llr).unwrap();
+
+        let mut masks = alloc::vec![alloc::vec![0u8; n * n]; 4];
+        for r in 0..n {
+            for c in 0..n {
+                let in_finder = (r < 9 && c < 9) || (r < 9 && c + 8 >= n) || (r + 8 >= n && c < 9);
+                if !in_finder {
+                    let sc = (c * 4) / n;
+                    masks[sc][r * n + c] = 1;
+                }
+            }
+        }
+        let cands: Vec<DisjointBasinCandidate<'_>> = masks
+            .iter()
+            .map(|m| DisjointBasinCandidate {
+                mask: m,
+                shifted_grid: &shifted_grid,
+            })
+            .collect();
+
+        let recovered = decode_coupled_disjoint_basins(&base_grid, &cands)
+            .expect("coupled multi-block basin nullspace should recover 1-module slip");
+        assert_eq!(recovered.text, "https://qristal.dev/axis24-coupled-basin");
+
+        // Also verify full automatic `try_disjoint_phase_slip_recovery` without knowing seam or direction!
+        let auto_rec = try_disjoint_phase_slip_recovery(&base_grid)
+            .expect("automatic phase-slip recovery should find direction and seam");
+        assert_eq!(auto_rec.text, "https://qristal.dev/axis24-coupled-basin");
+    }
+
+    #[test]
+    fn v40_h_81_blocks_coupled_basin_bounds_parity_rows_and_recovers_slip() {
+        let enc = encode_str(
+            "V40-H-81-BLOCK-COUPLED-BASIN-COMPLEXITY-BOUND",
+            EncodeOptions {
+                ec_level: EcLevel::H,
+                version: Version::new(40),
+                mask: Some(2),
+                emit_utf8_eci: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            tables::BlockLayout::for_version(enc.version, EcLevel::H).total_blocks,
+            81
+        );
+        let clean = grid_from_encoded(&enc);
+        let n = enc.size; // 177x177
+
+        // Slip right 35% of the V40-H matrix (`c >= 115`, excluding top-right finder+format)
+        let mut slipped_llr = clean.llr.clone();
+        for r in 0..n {
+            for c in 115..n {
+                if !(r < 10 && c + 10 >= n) {
+                    slipped_llr[r * n + c] = clean.llr[r * n + (c + 1).min(n - 1)];
+                }
+            }
+        }
+        let base_grid = SoftGrid::new(n, slipped_llr).unwrap();
+
+        let mut unshifted_llr = alloc::vec![0.0_f32; n * n];
+        for r in 0..n {
+            for c in 0..n {
+                unshifted_llr[r * n + c] = base_grid.llr[r * n + c.saturating_sub(1)];
+            }
+        }
+        let shifted_grid = SoftGrid::new(n, unshifted_llr).unwrap();
+
+        let mut masks = alloc::vec![alloc::vec![0u8; n * n]; 4];
+        for r in 0..n {
+            for c in 0..n {
+                let in_finder =
+                    (r < 10 && c < 10) || (r < 10 && c + 10 >= n) || (r + 10 >= n && c < 10);
+                if !in_finder {
+                    let strip = if c < 55 {
+                        0
+                    } else if c < 115 {
+                        1
+                    } else if c < 146 {
+                        2
+                    } else {
+                        3
+                    };
+                    masks[strip][r * n + c] = 1;
+                }
+            }
+        }
+        let cands: Vec<DisjointBasinCandidate<'_>> = masks
+            .iter()
+            .map(|m| DisjointBasinCandidate {
+                mask: m,
+                shifted_grid: &shifted_grid,
+            })
+            .collect();
+
+        let recovered = decode_coupled_disjoint_basins(&base_grid, &cands).expect(
+            "V40-H 81-block coupled basin solver should recover via bounded 1,024-row subset",
+        );
+        assert_eq!(
+            recovered.text,
+            "V40-H-81-BLOCK-COUPLED-BASIN-COMPLEXITY-BOUND"
+        );
     }
 }

@@ -18,37 +18,56 @@ env:
 
 jobs:
   quality:
-    name: "Format, Clippy, Docs & #![no_std]"
+    name: "Format, Clippy, Docs, #![no_std] & Bench Grader"
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
         with:
+          targets: wasm32-unknown-unknown
           components: rustfmt, clippy
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Verify Zero Third-Party Crate Dependencies
+      - name: Verify Zero Third-Party Crate Dependencies & Version Lockstep
         run: |
           total_pkgs=$(grep -c '^name = "' Cargo.lock)
           own_pkgs=$(grep -c '^name = "qristal-' Cargo.lock)
-          echo "Workspace packages in Cargo.lock: ${own_pkgs} / ${total_pkgs}"
+          echo "Core Cargo.lock packages: ${own_pkgs} / ${total_pkgs}"
           test "${total_pkgs}" -eq "${own_pkgs}"
 
-      - name: Check Rust Formatting
-        run: cargo fmt --all -- --check
+          bench_total=$(grep -c '^name = "' bench/Cargo.lock)
+          bench_own=$(grep -c '^name = "qristal-' bench/Cargo.lock)
+          echo "Bench Cargo.lock packages: ${bench_own} / ${bench_total}"
+          test "${bench_total}" -eq "${bench_own}"
 
-      - name: Run Clippy (-D warnings)
-        run: cargo clippy --workspace --all-targets -- -D warnings
+          cargo_ver=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          grep -q "\"version\": \"${cargo_ver}\"" packages/web/package.json
+          grep -q "\"version\": \"${cargo_ver}\"" packages/web/jsr.json
+
+      - name: Check Rust Formatting (Core & Bench)
+        run: |
+          cargo fmt --all -- --check
+          cargo fmt --manifest-path bench/Cargo.toml --all -- --check
+
+      - name: Run Clippy (-D warnings, Core & Bench)
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy --manifest-path bench/Cargo.toml --all-targets -- -D warnings
 
       - name: Build Rustdoc (-D warnings)
         env:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --workspace --no-deps
 
-      - name: Verify #![no_std] Core Crates
-        run: cargo check -p qristal-trace -p qristal-hal -p qristal-codec --no-default-features
+      - name: Verify #![no_std] Core Crates (Host & Bare-Metal wasm32-unknown-unknown)
+        run: |
+          cargo check -p qristal-trace -p qristal-hal -p qristal-codec --no-default-features
+          cargo build --target wasm32-unknown-unknown -p qristal-trace -p qristal-hal -p qristal-codec --no-default-features
+
+      - name: Run Standalone Benchmark Grader & Simulator Unit Tests
+        run: cargo test --manifest-path bench/Cargo.toml --release
 
   native:
     name: Native (${{ matrix.os }}) & C99 FFI
@@ -70,13 +89,13 @@ jobs:
       - name: Build Native CLI & C99 FFI
         run: cargo build --release -p qristal-cli -p qristal-ffi
 
-      - name: CLI Encode -> Scan Round-Trip Smoke Test
+      - name: CLI Encode -> Scan Round-Trip Smoke Test (16ms & 42ms)
         shell: bash
         run: |
-          ./target/release/qristal encode "qristal-ci-cli-roundtrip" --ec Q --out ci_qr.pgm
-          out=$(./target/release/qristal scan ci_qr.pgm --deadline-ms 42 --json)
+          ./target/release/qristal encode "qristal-ci-cli-roundtrip-v03" --ec Q --out ci_qr.pgm
+          out=$(./target/release/qristal scan ci_qr.pgm --deadline-ms 16 --json)
           echo "${out}"
-          echo "${out}" | grep -q '"text":"qristal-ci-cli-roundtrip"'
+          echo "${out}" | grep -q '"text":"qristal-ci-cli-roundtrip-v03"'
           rm -f ci_qr.pgm
 
       - name: C99 FFI Strict Compile & Execute Smoke Test (POSIX)
@@ -118,8 +137,13 @@ jobs:
           cargo build --profile wasm-release --target wasm32-unknown-unknown -p qristal-wasm
           cp target/wasm32-unknown-unknown/wasm-release/qristal_wasm.wasm packages/web/wasm/qristal_wasm.wasm
 
-      - name: Typecheck @qristal/web (tsc --noEmit)
-        run: npx --yes --package=typescript@5.8.2 tsc -p packages/web/tsconfig.json --noEmit
+      - name: Typecheck & Build @qristal/web (dist/*.js + dist/*.d.ts)
+        run: |
+          npx --yes --package=typescript@5.8.2 tsc -p packages/web/tsconfig.json --noEmit
+          npm --prefix packages/web run build
 
-      - name: Run @qristal/web End-to-End Smoke Test
-        run: node packages/web/test/smoke.ts
+      - name: Run @qristal/web End-to-End Smoke Tests (src & dist) & Dry-Run Pack
+        working-directory: packages/web
+        run: |
+          npm test
+          npm pack --dry-run

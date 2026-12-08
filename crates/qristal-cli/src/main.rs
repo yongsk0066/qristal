@@ -335,13 +335,7 @@ fn cmd_scan(args: &[String]) -> i32 {
         return 1;
     };
 
-    let budget = if deadline_ms == 0 {
-        BudgetPolicy::exhaustive_offline()
-    } else if deadline_ms <= 45 && max_symbols == 1 {
-        BudgetPolicy::realtime_42ms()
-    } else {
-        BudgetPolicy::with_deadline_ms(deadline_ms)
-    };
+    let budget = BudgetPolicy::from_deadline_ms(deadline_ms, max_symbols);
     let cfg = DecodeConfig {
         budget,
         max_symbols,
@@ -468,13 +462,7 @@ fn cmd_bench_pack(args: &[String]) -> i32 {
     let lines: Vec<String> = pool.map_indexed(&frames, |_idx, f| {
         let stride = f.width * f.format.bytes_per_pixel();
         let view = ImageView::with_stride(f.pixels, f.width, f.height, stride, f.format).unwrap();
-        let budget = if deadline_ms == 0 {
-            BudgetPolicy::exhaustive_offline()
-        } else if deadline_ms <= 45 && f.max_symbols == 1 {
-            BudgetPolicy::realtime_42ms()
-        } else {
-            BudgetPolicy::with_deadline_ms(deadline_ms)
-        };
+        let budget = BudgetPolicy::from_deadline_ms(deadline_ms, f.max_symbols);
         let cfg = DecodeConfig {
             budget,
             max_symbols: f.max_symbols,

@@ -8,7 +8,7 @@ function assert(condition: unknown, message: string): asserts condition {
 
 async function main(): Promise<void> {
   const engine = await QristalWebEngine.create();
-  const payload = 'https://github.com/yongsk0066/qristal — 結晶 QR v0.2.0';
+  const payload = 'https://github.com/yongsk0066/qristal — 結晶 QR v0.3.0';
 
   const enc = engine.encode(payload, { ecLevel: 'Q' });
   assert(enc.size >= 21, 'encoded QR matrix size must be >= 21');

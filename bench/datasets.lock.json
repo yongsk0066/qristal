@@ -1,0 +1,48 @@
+{
+  "schemaVersion": 1,
+  "description": "Cryptographically pinned external public QR evaluation corpus (860 real-camera & cross-symbology images)",
+  "externalImageCount": 860,
+  "externalMerkleSha256": "7b845620cafd9a04f3fc879424a848217fece569e006fe7d95e563c52a2de8fd",
+  "sources": {
+    "zxing-cpp": {
+      "repository": "https://github.com/zxing-cpp/zxing-cpp.git",
+      "commit": "86c0670f57efd1a28073a11da0929d6c6f8e3f8c",
+      "sparsePaths": [
+        "test/samples/qrcode-1",
+        "test/samples/qrcode-2",
+        "test/samples/qrcode-3",
+        "test/samples/qrcode-4",
+        "test/samples/none-1",
+        "test/samples/none-2",
+        "test/samples/aztec-1",
+        "test/samples/datamatrix-1",
+        "test/samples/maxicode-1",
+        "test/samples/microqrcode-1",
+        "test/samples/rmqrcode-1",
+        "test/samples/pdf417-1"
+      ]
+    },
+    "opencv_extra": {
+      "repository": "https://github.com/opencv/opencv_extra.git",
+      "commit": "96c6dd1a08a956792a004edaa6cd8773022a864d",
+      "sparsePaths": [
+        "testdata/cv/qrcode"
+      ]
+    },
+    "rqrr": {
+      "repository": "https://github.com/WanzenBug/rqrr.git",
+      "commit": "a62fda575254a1de532c8eaf5785c3d74f4eeb1a",
+      "sparsePaths": [
+        "tests"
+      ]
+    },
+    "boofcv-v2": {
+      "repository": "https://huggingface.co/datasets/qr-benchmark/boofcv-v2",
+      "metadataJsonlSha256": "08eafb15af413dfdf9382867188c0dc1e5381b9bf3c9bcf8ef2da8ca22d1a921",
+      "photoCount": 487,
+      "detectionCameraCount": 461,
+      "decodingLabeledCount": 26,
+      "detectionInstances": 1153
+    }
+  }
+}
