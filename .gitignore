@@ -4,5 +4,6 @@
 /packages/*/*.wasm
 /bench/.cache/
 /bench/target/
+/formal/.cache/
 .DS_Store
 *.log

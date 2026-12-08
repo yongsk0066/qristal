@@ -4,8 +4,11 @@ use alloc::vec;
 use alloc::vec::Vec;
 use qristal_trace::{RsBlockTrace, SegmentTrace};
 
+use crate::binary_nullspace::{try_rs_walsh_quotient_optical_block, ModuleOpticalContext};
 use crate::charset::{decode_byte_segment, decode_kanji_13bit, is_supported_eci};
-use crate::gf_rs::decode_rs_block_soft;
+use crate::gf_rs::{
+    decode_rs_block_adaptive_rescue, decode_rs_block_bounded_distance, RsBlockOutcome,
+};
 use crate::tables::{
     character_count_bits, fixed_function_bit, format_copy2_coord, mask_bit, zigzag_data_coords,
     BlockLayout, EcLevel, Version, ALPHANUMERIC_CHARS, FORMAT_COPY1_COORDS, FORMAT_INFO_MASK,
@@ -636,8 +639,19 @@ pub fn parse_iso18004_bitstream(
 
 /// Complete Soft-Decision ISO/IEC 18004 QR Grid Decoder (`Soft-ML BCH + Golay + Deinterleave + OSD-2 RS + MDL Bitstream`),
 /// including ISO/IEC 18004 §6.10 mirror-transpose symmetry recovery.
+#[inline]
 pub fn decode_soft_grid(grid: &SoftGrid, allow_osd: bool) -> Option<DecodedQrPayload> {
-    if let Some(dec) = decode_soft_grid_single_orientation(grid, allow_osd) {
+    decode_soft_grid_with_context(&ModuleOpticalContext::plain(grid), allow_osd)
+}
+
+/// Unified GASI Optical–Algebraic Soft-Grid Decoder accepting optional pose-local `5x5` PSF,
+/// rectified camera reflectance `y`, and frame-wide `VerificationLedger`.
+pub fn decode_soft_grid_with_context(
+    ctx: &ModuleOpticalContext<'_>,
+    allow_osd: bool,
+) -> Option<DecodedQrPayload> {
+    let grid = ctx.base_grid;
+    if let Some(dec) = decode_soft_grid_single_orientation(ctx, allow_osd) {
         return Some(dec);
     }
     // ISO/IEC 18004 §6.10 Mirror-Transpose Fallback: check transposed format plausibility in `< 0.2us`
@@ -657,16 +671,19 @@ pub fn decode_soft_grid(grid: &SoftGrid, allow_osd: bool) -> Option<DecodedQrPay
                 }
             }
             let t_grid = SoftGrid { size, llr: t_llr };
-            return decode_soft_grid_single_orientation(&t_grid, t_allow_osd);
+            let mut t_ctx = ModuleOpticalContext::with_ledger(&t_grid, ctx.ledger);
+            t_ctx.bounded_distance_only = ctx.bounded_distance_only;
+            return decode_soft_grid_single_orientation(&t_ctx, t_allow_osd);
         }
     }
     None
 }
 
 fn decode_soft_grid_single_orientation(
-    grid: &SoftGrid,
+    ctx: &ModuleOpticalContext<'_>,
     allow_osd: bool,
 ) -> Option<DecodedQrPayload> {
+    let grid = ctx.base_grid;
     let version = Version::from_matrix_size(grid.size)?;
     let size = grid.size;
 
@@ -799,14 +816,18 @@ fn decode_soft_grid_single_orientation(
             }
         }
 
+        let use_2d_psf_first = fmt_allow_osd && fmt.hamming_errors <= 1 && ctx.has_optical_psf();
+
         let mut all_blocks_ok = true;
         let mut data_codewords = Vec::with_capacity(layout.total_data_codewords);
         let mut rs_traces = Vec::with_capacity(num_blocks);
         let mut total_rs_fixed = 0usize;
+        let mut block_stream_map: Option<Vec<Vec<usize>>> = None;
 
         for bi in 0..num_blocks {
             let (d_cnt, tot_cnt) = layout.block_spec(bi);
-            if let Some(out) = decode_rs_block_soft(
+            // Phase A: Deterministic bounded-distance & Chase-II recovery (`0` VerificationLedger burn)
+            let mut outcome = decode_rs_block_bounded_distance(
                 &block_bufs[bi],
                 ec_len,
                 &block_er[bi],
@@ -814,7 +835,73 @@ fn decode_soft_grid_single_orientation(
                 &block_wm[bi],
                 &block_bllr[bi],
                 fmt_allow_osd,
-            ) {
+            );
+
+            // Phase B: Adaptive 4-Lane Walsh-Quotient 2D PSF / GF(2) Nullspace / OSD-2 rescue,
+            // aborting immediately at `bi` on failure so misaligned multi-block poses never scan `bi+1..B`!
+            if outcome.is_none() && !ctx.bounded_distance_only {
+                if use_2d_psf_first {
+                    let bmap = block_stream_map.get_or_insert_with(|| {
+                        let mut m: Vec<Vec<usize>> = (0..num_blocks)
+                            .map(|k| vec![0usize; layout.block_spec(k).1])
+                            .collect();
+                        let mut sp = 0usize;
+                        for col in 0..max_data_len {
+                            for k in 0..num_blocks {
+                                if col < layout.block_spec(k).0 {
+                                    m[k][col] = sp;
+                                    sp += 1;
+                                }
+                            }
+                        }
+                        for col in 0..ec_len {
+                            for k in 0..num_blocks {
+                                let dc = layout.block_spec(k).0;
+                                m[k][dc + col] = sp;
+                                sp += 1;
+                            }
+                        }
+                        m
+                    });
+                    let mut bit_coords = Vec::with_capacity(tot_cnt * 8);
+                    for &sp_idx in &bmap[bi] {
+                        bit_coords.extend_from_slice(&coords[(sp_idx * 8)..((sp_idx + 1) * 8)]);
+                    }
+                    let mut walsh_corr = vec![0u8; tot_cnt];
+                    if try_rs_walsh_quotient_optical_block(
+                        &block_bufs[bi],
+                        ec_len,
+                        &block_bllr[bi],
+                        &bit_coords,
+                        fmt.mask,
+                        ctx,
+                        &mut walsh_corr,
+                    ) {
+                        let fixed = block_bufs[bi]
+                            .iter()
+                            .zip(walsh_corr.iter())
+                            .filter(|&(a, b)| a != b)
+                            .count();
+                        outcome = Some(RsBlockOutcome {
+                            corrected: walsh_corr,
+                            errors_fixed: fixed,
+                            method: "walsh-quotient-4lane",
+                        });
+                    }
+                }
+
+                if outcome.is_none() {
+                    outcome = decode_rs_block_adaptive_rescue(
+                        &block_bufs[bi],
+                        ec_len,
+                        &block_bllr[bi],
+                        fmt_allow_osd,
+                        ctx.ledger,
+                    );
+                }
+            }
+
+            if let Some(out) = outcome {
                 total_rs_fixed += out.errors_fixed;
                 data_codewords.extend_from_slice(&out.corrected[..d_cnt]);
                 rs_traces.push(RsBlockTrace {

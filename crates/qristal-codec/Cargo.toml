@@ -12,11 +12,12 @@ description = "#![no_std] ISO/IEC 18004 Model 2 QR encoder, soft OSD-2 Reed-Solo
 
 [features]
 default = ["decode", "encode"]
-std = ["qristal-trace/std"]
+std = ["qristal-trace/std", "qristal-hal/std"]
 decode = []
 encode = []
 
 [dependencies]
+qristal-hal = { path = "../qristal-hal", default-features = false }
 qristal-trace = { path = "../qristal-trace", default-features = false }
 
 [lints]

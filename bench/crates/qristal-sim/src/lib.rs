@@ -39,7 +39,9 @@ pub struct DisjointBasinSlip {
     pub seam_angle_deg: f64,
     /// Seam position in `[0, 1]`.
     pub seam_hinge: f64,
-    /// Discontinuous shift in module units `(du_mod, dv_mod)` applied on the positive side of the seam.
+    /// Optional upper seam position in `[0, 1]` for an interior pinched pleat `[0 | slip | 0]`.
+    pub seam_end_hinge: Option<f64>,
+    /// Discontinuous shift in module units `(du_mod, dv_mod)` applied inside the slipped basin.
     pub slip_du_modules: f64,
     pub slip_dv_modules: f64,
 }
@@ -812,7 +814,11 @@ pub fn render_scene(req: &SceneReq) -> SceneResp {
             let in_finder = (u < finder_cut && v < finder_cut)
                 || (u > 1.0 - finder_cut && v < finder_cut)
                 || (u < finder_cut && v > 1.0 - finder_cut);
-            if proj > seam && !in_finder {
+            let in_band = match slip.seam_end_hinge {
+                Some(end_h) => proj > seam && proj < (end_h - 0.5),
+                None => proj > seam,
+            };
+            if in_band && !in_finder {
                 u += slip.slip_du_modules / (n as f64);
                 v += slip.slip_dv_modules / (n as f64);
             }
@@ -1552,6 +1558,7 @@ pub fn build_theoretical_ablation_suite() -> Vec<AblationScene> {
             disjoint_basin_slip: Some(DisjointBasinSlip {
                 seam_angle_deg: ang,
                 seam_hinge: hinge,
+                seam_end_hinge: None,
                 slip_du_modules: du,
                 slip_dv_modules: dv,
             }),
@@ -1632,4 +1639,344 @@ pub fn build_theoretical_ablation_suite() -> Vec<AblationScene> {
     }
 
     scenes
+}
+
+/// Builds the 14-scene 2nd-Generation GASI Theoretical Ablation Suite (`Axes 26..27`):
+/// - `Axis 26`: High-Version Multi-Block (`V10-H`: 8 blocks, `V20-H`: 25 blocks) Localized Disjoint-Basin
+///   Crease Slip where prefix-4 block truncation (`MAX_COUPLED_PARITY_ROWS`) fails to span the crease.
+/// - `Axis 27`: Sub-Nyquist (`1.15..1.85 px/module`) Heavy 2D Isotropic Optical Blur + Scattered Glints
+///   testing 4-Lane Sparse Walsh-Quotient 2D PSF disambiguation over RS nullspace candidates.
+pub fn build_gasi_second_gen_ablation_suite() -> Vec<AblationScene> {
+    let mut scenes = Vec::with_capacity(14);
+
+    // Axis 26 (7 levels): High-Version Multi-Block (`V20-H`: 25 RS blocks) Interior Pinched Pleat `[0 | ±1 | 0]`
+    // Cannot be solved by single half-plane splicing (`[0 | ±1]`), and prefix-4 block truncation (`1,024` rows)
+    // misses blocks spanning the interior strip — directly testing `BlockSchurQuotientSolver` across all 25 blocks!
+    let v20_payload =
+        "HTTPS://QRISTAL.DEV/GASI/AXIS26/MULTIBLOCK-SCHUR-QUOTIENT-V20H-25BLOCKS-PROOF";
+    let v20_qr = encode_str(
+        v20_payload,
+        EncodeOptions {
+            ec_level: EcLevel::H,
+            version: Version::new(20),
+            mask: Some(2),
+            emit_utf8_eci: false,
+        },
+    )
+    .expect("valid V20-H QR");
+    let axis26_specs: &[(f64, f64, f64, f64, f64)] = &[
+        (0.0, 0.26, 0.50, 1.0, 0.0),
+        (0.0, 0.50, 0.74, 1.0, 0.0),
+        (0.0, 0.26, 0.74, -1.0, 0.0),
+        (90.0, 0.26, 0.50, 0.0, 1.0),
+        (90.0, 0.50, 0.74, 0.0, 1.0),
+        (90.0, 0.26, 0.74, 0.0, -1.0),
+        (0.0, 0.50, 0.74, -1.0, 0.0),
+    ];
+    for (idx, &(ang, h0, h1, du, dv)) in axis26_specs.iter().enumerate() {
+        let req = SceneReq {
+            width: 920,
+            height: 920,
+            matrix_n: v20_qr.size,
+            matrix: v20_qr.modules.clone(),
+            box_size: 0.76,
+            pitch_deg: 4.0,
+            yaw_deg: -3.0,
+            blur_sigma: 0.35,
+            noise_sigma: 1.2,
+            background: 1,
+            seed: 2600 + idx as u32,
+            disjoint_basin_slip: Some(DisjointBasinSlip {
+                seam_angle_deg: ang,
+                seam_hinge: h0,
+                seam_end_hinge: Some(h1),
+                slip_du_modules: du,
+                slip_dv_modules: dv,
+            }),
+            ..SceneReq::default()
+        };
+        let resp = render_scene(&req);
+        scenes.push(AblationScene {
+            id: format!("ablation-axis26-L{}", idx + 1),
+            axis: "axis26_multiblock_schur_quotient",
+            level: idx + 1,
+            description: format!(
+                "V20-H (25 RS blocks) interior pleat [{h0:.2}..{h1:.2}] @ {ang:.0}°, slip ({du:+.1}, {dv:+.1}) mod"
+            ),
+            expected_payload: v20_payload.to_owned(),
+            width: req.width,
+            height: req.height,
+            corners: resp.corners,
+            rgba: gray_to_rgba8(&resp.gray),
+        });
+    }
+
+    // Axis 27 (7 levels): Sub-Nyquist / Low-PPM (`1.38..2.25 px/module`) + 2D PSF Blur + Scattered Glints
+    let v2_payload = "https://qristal.dev/w27";
+    let v2_qr = encode_str(
+        v2_payload,
+        EncodeOptions {
+            ec_level: EcLevel::H,
+            version: Version::new(3),
+            mask: Some(3),
+            emit_utf8_eci: false,
+        },
+    )
+    .expect("valid V3-H QR");
+    let coords = zigzag_data_coords(v2_qr.version);
+    let step = (coords.len() / 32).max(1);
+    let mut glint_splats = Vec::with_capacity(28);
+    for g in 0..28 {
+        let (mr, mc) = coords[(g * step + 5) % coords.len()];
+        glint_splats.push(Splat {
+            u: (f64::from(mc) + 0.5) / (v2_qr.size as f64),
+            v: (f64::from(mr) + 0.5) / (v2_qr.size as f64),
+            radius: 0.44 / (v2_qr.size as f64),
+            luminance: 253.0,
+            opacity: 0.97,
+        });
+    }
+    let axis27_specs: &[(usize, f64, usize)] = &[
+        (112, 0.85, 16),
+        (98, 0.90, 18),
+        (88, 0.95, 20),
+        (80, 1.00, 22),
+        (72, 1.05, 24),
+        (66, 1.10, 26),
+        (60, 1.15, 28),
+    ];
+    for (idx, &(dim, b_sig, n_glints)) in axis27_specs.iter().enumerate() {
+        let req = SceneReq {
+            width: dim,
+            height: dim,
+            matrix_n: v2_qr.size,
+            matrix: v2_qr.modules.clone(),
+            box_size: 0.70,
+            blur_sigma: b_sig,
+            noise_sigma: 2.2,
+            background: 1,
+            seed: 2700 + idx as u32,
+            splats: glint_splats[..n_glints].to_vec(),
+            ..SceneReq::default()
+        };
+        let resp = render_scene(&req);
+        scenes.push(AblationScene {
+            id: format!("ablation-axis27-L{}", idx + 1),
+            axis: "axis27_low_ppm_2d_blur_glint",
+            level: idx + 1,
+            description: format!(
+                "V2-H {dim}x{dim} low-ppm + 2D PSF sigma={b_sig:.2}px + {n_glints} glints"
+            ),
+            expected_payload: v2_payload.to_owned(),
+            width: req.width,
+            height: req.height,
+            corners: resp.corners,
+            rgba: gray_to_rgba8(&resp.gray),
+        });
+    }
+
+    scenes
+}
+
+/// Fast deterministic SplitMix64 PRNG for reproducible adversarial negative generation.
+#[inline]
+fn splitmix64(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// Deterministically synthesizes one strict non-QR / cross-symbology / 3-finder BCH-impostor
+/// `Gray8` frame (`width x height`, `0 MB` disk footprint) across 4 adversarial families:
+/// 0. `1d_barcode_dense`: EAN-13 / Code-128 multi-bar 1D symbologies with rotated perspective & digits.
+/// 1. `aztec_datamatrix_impostor`: Aztec concentric bullseye rings & DataMatrix L-border grids.
+/// 2. `qr_shell_noncodeword_impostor`: Authentic `V1..V8` 3-finder + alignment + timing + valid BCH(15,5)
+///    format shell filled with non-RS random/periodic data modules + uncertain glint erasures (`|LLR| ~ 0`)
+///    to directly attack the RS & nullspace decoders.
+/// 3. `periodic_grating_typography`: 2D periodic architectural grids, checkerboards, and dense text blocks.
+pub fn generate_adversarial_negative_gray8(idx: usize) -> (&'static str, usize, usize, Vec<u8>) {
+    let mut rng = 0xD1B5_4A32_D192_ED03_u64 ^ ((idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    let family = idx & 3;
+    let w = 384usize;
+    let h = 384usize;
+    let bg = 218u8.saturating_add((splitmix64(&mut rng) % 28) as u8);
+    let ink = 16u8.saturating_add((splitmix64(&mut rng) % 26) as u8);
+    let mut gray = vec![bg; w * h];
+
+    let angle = (((splitmix64(&mut rng) % 360) as f64) - 180.0).to_radians() * 0.35;
+    let ca = angle.cos();
+    let sa = angle.sin();
+    let cx = (w as f64) * 0.5;
+    let cy = (h as f64) * 0.5;
+
+    match family {
+        0 => {
+            // 1D high-density barcode bars + guard bars + fake caption ticks
+            let n_bars = 64 + (splitmix64(&mut rng) % 48) as usize;
+            let bar_w = (2.2 + ((splitmix64(&mut rng) % 25) as f64) * 0.08).max(1.8);
+            let total_w = (n_bars as f64) * bar_w;
+            let bar_h = 120.0 + (splitmix64(&mut rng) % 90) as f64;
+            let mut pattern = vec![false; n_bars];
+            for (bi, slot) in pattern.iter_mut().enumerate() {
+                *slot =
+                    if bi < 3 || bi + 3 >= n_bars || (bi >= n_bars / 2 - 1 && bi <= n_bars / 2 + 1)
+                    {
+                        bi % 2 == 0
+                    } else {
+                        (splitmix64(&mut rng) & 1) != 0
+                    };
+            }
+            for y in 0..h {
+                let dy = (y as f64) - cy;
+                for x in 0..w {
+                    let dx = (x as f64) - cx;
+                    let rx = dx * ca + dy * sa;
+                    let ry = -dx * sa + dy * ca;
+                    if ry.abs() <= bar_h * 0.5 && rx.abs() <= total_w * 0.5 {
+                        let bi = (((rx + total_w * 0.5) / bar_w).floor() as usize).min(n_bars - 1);
+                        if pattern[bi] {
+                            gray[y * w + x] = ink;
+                        }
+                    }
+                }
+            }
+        }
+        1 => {
+            // Aztec concentric bullseye + DataMatrix L-border non-QR 2D matrix symbology
+            let grid_n = 23 + ((splitmix64(&mut rng) % 10) as usize) * 2;
+            let pitch = 7.0 + ((splitmix64(&mut rng) % 20) as f64) * 0.15;
+            let half = (grid_n as f64) * pitch * 0.5;
+            let is_aztec = (idx >> 2) & 1 == 0;
+            let mut mat = vec![false; grid_n * grid_n];
+            let mid = (grid_n / 2) as isize;
+            for r in 0..grid_n {
+                for c in 0..grid_n {
+                    let cheb = (r as isize - mid).abs().max((c as isize - mid).abs());
+                    mat[r * grid_n + c] = if is_aztec && cheb <= 5 {
+                        // Aztec bullseye has 1:1:1:1:1 concentric square rings (NOT QR 3-corner 1:1:3:1:1!)
+                        cheb % 2 == 0
+                    } else if !is_aztec && (r == grid_n - 1 || c == 0) {
+                        true
+                    } else if !is_aztec && (r == 0 || c == grid_n - 1) {
+                        (r + c) % 2 == 0
+                    } else {
+                        (splitmix64(&mut rng) & 1) != 0
+                    };
+                }
+            }
+            for y in 0..h {
+                let dy = (y as f64) - cy;
+                for x in 0..w {
+                    let dx = (x as f64) - cx;
+                    let rx = dx * ca + dy * sa + half;
+                    let ry = -dx * sa + dy * ca + half;
+                    if rx >= 0.0 && ry >= 0.0 && rx < half * 2.0 && ry < half * 2.0 {
+                        let mc = ((rx / pitch).floor() as usize).min(grid_n - 1);
+                        let mr = ((ry / pitch).floor() as usize).min(grid_n - 1);
+                        if mat[mr * grid_n + mc] {
+                            gray[y * w + x] = ink;
+                        }
+                    }
+                }
+            }
+        }
+        2 => {
+            // Authentic 3-Finder + Timing + Alignment + Valid BCH(15,5) Format Shell + Non-Codeword Body!
+            let ver_num = 1 + ((idx / 4) % 6) as u8;
+            let ec = EcLevel::ALL[(idx / 24) % 4];
+            let mask_id = ((idx / 96) % 8) as u8;
+            let shell = encode_str(
+                "SEED",
+                EncodeOptions {
+                    ec_level: ec,
+                    version: Version::new(ver_num),
+                    mask: Some(mask_id),
+                    emit_utf8_eci: false,
+                },
+            )
+            .expect("valid shell QR");
+            let n = shell.size;
+            let mut modules = shell.modules;
+            let data_coords = zigzag_data_coords(shell.version);
+            // Replace ALL data & EC modules with structured/random bits guaranteed far from the seed codeword
+            // (`>= 45%` bit flips across every interleaved block) plus mid-gray (`128`) erasure patches!
+            let mut mid_gray_mask = vec![false; n * n];
+            let period = 2 + (splitmix64(&mut rng) % 7) as usize;
+            for (bi, &(r_u8, c_u8)) in data_coords.iter().enumerate() {
+                let cell = usize::from(r_u8) * n + usize::from(c_u8);
+                let rnd_bit = if (idx / 4) & 1 == 0 {
+                    ((splitmix64(&mut rng) >> 11) & 1) as u8
+                } else {
+                    u8::from((bi % period) < (period / 2)) ^ ((splitmix64(&mut rng) & 1) as u8)
+                };
+                modules[cell] ^= 1 ^ (rnd_bit & 1);
+                if bi % 9 == 0 {
+                    mid_gray_mask[cell] = true; // Force uncertain `LLR ~ 0` bits so nullspace solver triggers!
+                }
+            }
+            let pitch = (250.0 / (n as f64)).clamp(4.0, 10.0);
+            let half = (n as f64) * pitch * 0.5;
+            for y in 0..h {
+                let dy = (y as f64) - cy;
+                for x in 0..w {
+                    let dx = (x as f64) - cx;
+                    let rx = dx * ca + dy * sa + half;
+                    let ry = -dx * sa + dy * ca + half;
+                    if rx >= 0.0 && ry >= 0.0 && rx < half * 2.0 && ry < half * 2.0 {
+                        let mc = ((rx / pitch).floor() as usize).min(n - 1);
+                        let mr = ((ry / pitch).floor() as usize).min(n - 1);
+                        let cell = mr * n + mc;
+                        if mid_gray_mask[cell] {
+                            gray[y * w + x] = 126;
+                        } else if modules[cell] != 0 {
+                            gray[y * w + x] = ink;
+                        }
+                    }
+                }
+            }
+        }
+        _ => {
+            // 2D periodic architectural / checkerboard / dense receipt typography grating
+            let px_period = 5.0 + ((splitmix64(&mut rng) % 14) as f64);
+            let py_period = 5.0 + ((splitmix64(&mut rng) % 14) as f64);
+            let mode = (idx >> 2) % 3;
+            for y in 0..h {
+                let dy = (y as f64) - cy;
+                for x in 0..w {
+                    let dx = (x as f64) - cx;
+                    let rx = dx * ca + dy * sa + 200.0;
+                    let ry = -dx * sa + dy * ca + 200.0;
+                    let gx = (rx / px_period).floor() as isize;
+                    let gy = (ry / py_period).floor() as isize;
+                    let dark = match mode {
+                        0 => ((gx + gy) & 1) == 0 && (gx.abs() < 22 && gy.abs() < 22),
+                        1 => (gx % 3 == 0 || gy % 4 == 0) && ((gx ^ gy) & 3 != 0),
+                        _ => {
+                            // Pseudo-text lines with glyph blocks
+                            (gy & 1 == 0)
+                                && (((gx as u64).wrapping_mul(0x517C_C1B7) ^ (gy as u64)) & 3 != 0)
+                        }
+                    };
+                    if dark {
+                        gray[y * w + x] = ink;
+                    }
+                }
+            }
+        }
+    }
+
+    // Add deterministic mild sensor shot noise (`±5` levels)
+    for px in &mut gray {
+        let jitter = ((splitmix64(&mut rng) % 11) as i16) - 5;
+        *px = (*px as i16 + jitter).clamp(0, 255) as u8;
+    }
+
+    match family {
+        0 => ("1d_barcode_dense", w, h, gray),
+        1 => ("aztec_datamatrix_impostor", w, h, gray),
+        2 => ("qr_shell_noncodeword_impostor", w, h, gray),
+        _ => ("periodic_grating_typography", w, h, gray),
+    }
 }

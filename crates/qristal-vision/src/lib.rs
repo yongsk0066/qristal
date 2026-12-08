@@ -265,4 +265,49 @@ mod tests {
             res_neg.timings
         );
     }
+
+    #[test]
+    fn interleaved_multi_engine_instances_never_collide_on_thread_local_pyramid() {
+        let clock = StdClock::new();
+        let cfg = DecodeConfig::default();
+        let mut eng_a = VisionEngine::new();
+        let mut eng_b = VisionEngine::new();
+
+        // Small non-QR frame (`190x199 = 37,810` px) forcing full Retinex/HDR pyramid build on `eng_b`
+        let small = vec![127u8; 190 * 199];
+        // Larger QR frame (`640x480 = 307,200` px) evaluated on `eng_a` at what used to be matching per-instance generation `2..3`
+        let enc = encode_str("MULTI-ENGINE-GEN-SAFETY", EncodeOptions::default()).unwrap();
+        let mut large = vec![255u8; 640 * 480];
+        let scale = 6usize;
+        let ox = 160usize;
+        let oy = 90usize;
+        for r in 0..enc.size {
+            for c in 0..enc.size {
+                if enc.modules[r * enc.size + c] != 0 {
+                    for dy in 0..scale {
+                        for dx in 0..scale {
+                            large[(oy + r * scale + dy) * 640 + (ox + c * scale + dx)] = 18;
+                        }
+                    }
+                }
+            }
+        }
+        // Also test a `640x480` non-QR frame so `eng_a` exercises `ensure_retinex_and_hdr` at full `307,200` px!
+        let large_neg = vec![96u8; 640 * 480];
+
+        let _ = eng_a.decode(ImageView::gray8(&small, 190, 199).unwrap(), &cfg, &clock);
+        for _ in 0..3 {
+            let _ = eng_b.decode(ImageView::gray8(&small, 190, 199).unwrap(), &cfg, &clock);
+        }
+        let r_qr = eng_a.decode(ImageView::gray8(&large, 640, 480).unwrap(), &cfg, &clock);
+        assert_eq!(r_qr.symbols.len(), 1);
+        assert_eq!(r_qr.symbols[0].payload.text, "MULTI-ENGINE-GEN-SAFETY");
+
+        let r_neg = eng_a.decode(
+            ImageView::gray8(&large_neg, 640, 480).unwrap(),
+            &cfg,
+            &clock,
+        );
+        assert!(r_neg.symbols.is_empty());
+    }
 }

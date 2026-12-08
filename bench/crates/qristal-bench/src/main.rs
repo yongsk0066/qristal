@@ -12,11 +12,15 @@ use std::time::Instant;
 
 use qristal_bench::json::{parse_json, write_escaped_str, JsonValue};
 use qristal_bench::{
-    check_ratchet, grade_engine, normalize_payload, GroundTruth, ItemObservation, ManifestItem,
-    PredictedSymbol, Quad2f,
+    analyze_affine_payload_observability, check_ratchet, clopper_pearson_upper95_pct,
+    decode_hex_bytes, encode_hex_bytes, grade_engine, normalize_payload, GroundTruth,
+    ItemObservation, ManifestItem, PredictedSymbol, Quad2f,
 };
 use qristal_hal::{BudgetPolicy, ImageView, NativeWorkStealingPool, SequentialPool, StdClock};
-use qristal_sim::build_theoretical_ablation_suite;
+use qristal_sim::{
+    build_gasi_second_gen_ablation_suite, build_theoretical_ablation_suite,
+    generate_adversarial_negative_gray8,
+};
 use qristal_trace::NullTraceSink;
 use qristal_vision::{with_thread_pde_config, DecodeConfig, PdeRegularizerConfig, VisionEngine};
 
@@ -86,12 +90,18 @@ fn run_stream_rgba(args: &[String]) -> Result<(), String> {
     let mut magic = [0u8; 4];
     reader
         .read_exact(&mut magic)
-        .map_err(|e| format!("failed reading QRB2 header: {e}"))?;
-    if &magic != b"QRB2" {
-        return Err(format!("invalid stream magic: {magic:?} (expected QRB2)"));
-    }
+        .map_err(|e| format!("failed reading QRB2/QRB3 header: {e}"))?;
+    let is_qrb3 = match &magic {
+        b"QRB2" => false,
+        b"QRB3" => true,
+        _ => {
+            return Err(format!(
+                "invalid stream magic: {magic:?} (expected QRB2 or QRB3)"
+            ))
+        }
+    };
 
-    let mut rgba_buf: Vec<u8> = Vec::new();
+    let mut pixel_buf: Vec<u8> = Vec::new();
     let mut id_buf: Vec<u8> = Vec::new();
 
     loop {
@@ -118,20 +128,35 @@ fn run_stream_rgba(args: &[String]) -> Result<(), String> {
         let height = read_u32(&mut reader).map_err(|e| e.to_string())? as usize;
         let max_symbols = read_u32(&mut reader).map_err(|e| e.to_string())? as usize;
         let measure_isolated = read_u8(&mut reader).map_err(|e| e.to_string())? != 0;
-        let rgba_len = read_u32(&mut reader).map_err(|e| e.to_string())? as usize;
-        if rgba_len != width * height * 4 {
+        let pix_fmt = if is_qrb3 {
+            read_u8(&mut reader).map_err(|e| e.to_string())?
+        } else {
+            1u8 // QRB2 is always RGBA8
+        };
+        let bpp = match pix_fmt {
+            0 => 1usize,
+            1 => 4usize,
+            other => return Err(format!("unsupported QRB3 pixel format {other} for {id}")),
+        };
+        let buf_len = read_u32(&mut reader).map_err(|e| e.to_string())? as usize;
+        if buf_len != width * height * bpp {
             return Err(format!(
-                "RGBA8 length mismatch for {id}: got {rgba_len}, expected {}",
-                width * height * 4
+                "pixel buffer length mismatch for {id}: got {buf_len}, expected {}",
+                width * height * bpp
             ));
         }
-        rgba_buf.resize(rgba_len, 0);
+        pixel_buf.resize(buf_len, 0);
         reader
-            .read_exact(&mut rgba_buf)
-            .map_err(|e| format!("rgba payload read error for {id}: {e}"))?;
+            .read_exact(&mut pixel_buf)
+            .map_err(|e| format!("pixel payload read error for {id}: {e}"))?;
 
-        let view = ImageView::rgba8(&rgba_buf, width, height)
-            .ok_or_else(|| format!("invalid ImageView::rgba8 for {id} ({width}x{height})"))?;
+        let view = if pix_fmt == 0 {
+            ImageView::gray8(&pixel_buf, width, height)
+                .ok_or_else(|| format!("invalid ImageView::gray8 for {id} ({width}x{height})"))?
+        } else {
+            ImageView::rgba8(&pixel_buf, width, height)
+                .ok_or_else(|| format!("invalid ImageView::rgba8 for {id} ({width}x{height})"))?
+        };
         let cfg = build_decode_config(deadline_ms, max_symbols);
 
         let t0 = Instant::now();
@@ -179,7 +204,9 @@ fn run_stream_rgba(args: &[String]) -> Result<(), String> {
             }
             line.push_str("{\"text\":");
             write_escaped_str(&mut line, &sym.payload.text);
-            line.push_str(",\"channel\":");
+            line.push_str(",\"rawBytesHex\":\"");
+            line.push_str(&encode_hex_bytes(&sym.payload.raw_bytes));
+            line.push_str("\",\"channel\":");
             write_escaped_str(&mut line, sym.channel);
             line.push_str(&format!(
                 ",\"corners\":[[{:.3},{:.3}],[{:.3},{:.3}],[{:.3},{:.3}],[{:.3},{:.3}]]}}",
@@ -480,6 +507,73 @@ fn run_ablation(args: &[String]) -> Result<(), String> {
         JsonValue::Object(pde_factor_json),
     );
     root.insert("profiles".to_owned(), JsonValue::Object(profile_reports));
+
+    // 2nd-Generation GASI Ablation (`Axes 26..27`: High-Version Multi-Block Schur & Low-PPM 2D Optical Glints)
+    let gasi_scenes = build_gasi_second_gen_ablation_suite();
+    let mut gasi_profiles = BTreeMap::new();
+    for &(profile_name, deadline_ms) in profiles {
+        let cfg = build_decode_config(deadline_ms, 1);
+        let mut ax_map: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
+        let mut hits = 0usize;
+        let mut sum_ms = 0.0f64;
+        for sc in &gasi_scenes {
+            let view = ImageView::rgba8(&sc.rgba, sc.width, sc.height).unwrap();
+            let t0 = Instant::now();
+            let mut sink = NullTraceSink;
+            let res = engine.decode_with_pool_and_trace(view, &cfg, &clock, &pool, &mut sink);
+            sum_ms += t0.elapsed().as_secs_f64() * 1000.0;
+            let hit = res.symbols.iter().any(|s| {
+                normalize_payload(&s.payload.text) == normalize_payload(&sc.expected_payload)
+            });
+            if !res.symbols.is_empty() && !hit {
+                return Err(format!(
+                    "CRITICAL: GASI ablation misdecode on {} under {profile_name}",
+                    sc.id
+                ));
+            }
+            let e = ax_map.entry(sc.axis).or_insert((0, 0));
+            e.1 += 1;
+            if hit {
+                e.0 += 1;
+                hits += 1;
+            }
+        }
+        eprintln!(
+            "[qristal-bench gasi-2nd-gen] {:14} -> {:2} / {:2} ({:5.1}%), mean {:.2} ms",
+            profile_name,
+            hits,
+            gasi_scenes.len(),
+            (hits as f64 / gasi_scenes.len().max(1) as f64) * 100.0,
+            sum_ms / (gasi_scenes.len().max(1) as f64)
+        );
+        for (ax, (h, tot)) in &ax_map {
+            eprintln!("   - {:36}: {} / {}", ax, h, tot);
+        }
+        let mut axes_obj = BTreeMap::new();
+        for (ax, (h, tot)) in ax_map {
+            let mut m = BTreeMap::new();
+            m.insert("decoded".to_owned(), JsonValue::Number(h as f64));
+            m.insert("total".to_owned(), JsonValue::Number(tot as f64));
+            axes_obj.insert(ax.to_owned(), JsonValue::Object(m));
+        }
+        let mut p_obj = BTreeMap::new();
+        p_obj.insert("decoded".to_owned(), JsonValue::Number(hits as f64));
+        p_obj.insert(
+            "total".to_owned(),
+            JsonValue::Number(gasi_scenes.len() as f64),
+        );
+        p_obj.insert(
+            "meanMs".to_owned(),
+            JsonValue::Number(sum_ms / (gasi_scenes.len().max(1) as f64)),
+        );
+        p_obj.insert("axes".to_owned(), JsonValue::Object(axes_obj));
+        gasi_profiles.insert(profile_name.to_owned(), JsonValue::Object(p_obj));
+    }
+    root.insert(
+        "gasiSecondGenAblation".to_owned(),
+        JsonValue::Object(gasi_profiles),
+    );
+
     let json_doc = JsonValue::Object(root).to_json_pretty();
 
     if let Some(path) = out_path {
@@ -576,6 +670,10 @@ fn run_grade(args: &[String]) -> Result<(), String> {
             .and_then(JsonValue::as_str)
             .unwrap_or("default")
             .to_owned();
+        let cluster_id = item
+            .get("clusterId")
+            .and_then(JsonValue::as_str)
+            .map(ToOwned::to_owned);
         let kind = item
             .get("kind")
             .and_then(JsonValue::as_str)
@@ -584,6 +682,7 @@ fn run_grade(args: &[String]) -> Result<(), String> {
         let ground_truth = match kind {
             "negative_strict" => GroundTruth::NegativeStrictNonQr,
             "negative_qr_adjacent" => GroundTruth::NegativeQrAdjacent,
+            "exploratory_unsolved" => GroundTruth::ExploratoryUnsolved,
             "exact_payloads" => {
                 let arr = item
                     .get("expectedPayloads")
@@ -595,6 +694,58 @@ fn run_grade(args: &[String]) -> Result<(), String> {
                     .map(ToOwned::to_owned)
                     .collect();
                 GroundTruth::ExactPayloads(payloads)
+            }
+            "exact_payload_bytes_hex" => {
+                let arr = item
+                    .get("expectedBytesHex")
+                    .and_then(JsonValue::as_array)
+                    .ok_or_else(|| format!("item {id} missing expectedBytesHex"))?;
+                let mut byte_list = Vec::with_capacity(arr.len());
+                for hv in arr {
+                    let hs = hv.as_str().ok_or_else(|| {
+                        format!("item {id} expectedBytesHex entry must be string")
+                    })?;
+                    let b = decode_hex_bytes(hs)
+                        .ok_or_else(|| format!("item {id} invalid hex in expectedBytesHex"))?;
+                    byte_list.push(b);
+                }
+                GroundTruth::ExactPayloadBytesHex(byte_list)
+            }
+            "tamper_safety" => {
+                let benign = item
+                    .get("benign")
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(false);
+                let base_payload = item
+                    .get("basePayload")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                GroundTruth::TamperSafety {
+                    benign,
+                    base_payload,
+                }
+            }
+            "localization_boxes" => {
+                let has_qr = item.get("hasQr").and_then(JsonValue::as_bool);
+                let mut boxes = Vec::new();
+                if let Some(b_arr) = item.get("boxes").and_then(JsonValue::as_array) {
+                    for bv in b_arr {
+                        if let Some(coords) = bv.as_array() {
+                            if coords.len() >= 4 {
+                                if let (Some(x1), Some(y1), Some(x2), Some(y2)) = (
+                                    coords[0].as_f64(),
+                                    coords[1].as_f64(),
+                                    coords[2].as_f64(),
+                                    coords[3].as_f64(),
+                                ) {
+                                    boxes.push([x1, y1, x2, y2]);
+                                }
+                            }
+                        }
+                    }
+                }
+                GroundTruth::LocalizationBoxes { boxes, has_qr }
             }
             "polygon_detection" => {
                 let expected_count = item
@@ -621,6 +772,7 @@ fn run_grade(args: &[String]) -> Result<(), String> {
             id,
             suite,
             category,
+            cluster_id,
             ground_truth,
         });
     }
@@ -655,14 +807,23 @@ fn run_grade(args: &[String]) -> Result<(), String> {
                         .and_then(JsonValue::as_str)
                         .unwrap_or("")
                         .to_owned();
+                    let raw_bytes = sv
+                        .get("rawBytesHex")
+                        .and_then(JsonValue::as_str)
+                        .and_then(decode_hex_bytes);
                     let corners = sv.get("corners").and_then(parse_quad_json);
-                    symbols.push(PredictedSymbol { text, corners });
+                    symbols.push(PredictedSymbol {
+                        text,
+                        raw_bytes,
+                        corners,
+                    });
                 }
             } else if let Some(txt_arr) = row.get("texts").and_then(JsonValue::as_array) {
                 for tv in txt_arr {
                     if let Some(t) = tv.as_str() {
                         symbols.push(PredictedSymbol {
                             text: t.to_owned(),
+                            raw_bytes: None,
                             corners: None,
                         });
                     }
@@ -723,13 +884,273 @@ fn run_grade(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn run_stress_fpr(args: &[String]) -> Result<(), String> {
+    let mut count = 10_000usize;
+    let mut deadline_ms = 0u64;
+    let mut workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(8)
+        .min(12);
+    let mut out_path: Option<String> = None;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--count" => {
+                i += 1;
+                count = args
+                    .get(i)
+                    .ok_or("missing --count")?
+                    .parse::<usize>()
+                    .map_err(|e| e.to_string())?;
+            }
+            "--deadline-ms" => {
+                i += 1;
+                deadline_ms = args
+                    .get(i)
+                    .ok_or("missing --deadline-ms")?
+                    .parse::<u64>()
+                    .map_err(|e| e.to_string())?;
+            }
+            "--threads" => {
+                i += 1;
+                workers = args
+                    .get(i)
+                    .ok_or("missing --threads")?
+                    .parse::<usize>()
+                    .map_err(|e| e.to_string())?
+                    .max(1);
+            }
+            "--out" => {
+                i += 1;
+                out_path = Some(args.get(i).ok_or("missing --out")?.clone());
+            }
+            other => return Err(format!("unknown stress-fpr flag: {other}")),
+        }
+        i += 1;
+    }
+
+    let t_start = Instant::now();
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let cfg = build_decode_config(deadline_ms, 4);
+
+    let thread_results: Vec<Vec<(&'static str, usize, bool, f64)>> = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            handles.push(s.spawn(|| {
+                let mut engine = VisionEngine::new();
+                let clock = StdClock::new();
+                let seq = SequentialPool;
+                let mut local = Vec::new();
+                loop {
+                    let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if idx >= count {
+                        break;
+                    }
+                    let (family, w, h, gray) = generate_adversarial_negative_gray8(idx);
+                    let view = ImageView::gray8(&gray, w, h).expect("valid Gray8 negative");
+                    let t0 = Instant::now();
+                    let mut sink = NullTraceSink;
+                    let res =
+                        engine.decode_with_pool_and_trace(view, &cfg, &clock, &seq, &mut sink);
+                    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    let fp = res.symbols.iter().any(|sym| {
+                        !sym.payload.text.is_empty() || !sym.payload.raw_bytes.is_empty()
+                    });
+                    local.push((family, idx, fp, ms));
+                }
+                local
+            }));
+        }
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+
+    let wall_s = t_start.elapsed().as_secs_f64();
+    let mut total_fp = 0usize;
+    let mut fam_counts: BTreeMap<&'static str, (usize, usize)> = BTreeMap::new();
+    let mut latencies = Vec::with_capacity(count);
+    for chunk in thread_results {
+        for (fam, idx, fp, ms) in chunk {
+            let slot = fam_counts.entry(fam).or_insert((0, 0));
+            slot.1 += 1;
+            if fp {
+                slot.0 += 1;
+                total_fp += 1;
+                eprintln!("[STRESS-FPR VIOLATION] false positive on idx={idx} ({fam})");
+            }
+            latencies.push(ms);
+        }
+    }
+    latencies.sort_by(|a, b| a.total_cmp(b));
+    let mean_ms = if latencies.is_empty() {
+        0.0
+    } else {
+        latencies.iter().sum::<f64>() / (latencies.len() as f64)
+    };
+    let ub95 = clopper_pearson_upper95_pct(total_fp, count);
+    eprintln!(
+        "[qristal-bench stress-fpr] {total_fp} / {count} FP (95% Clopper-Pearson UB <= {ub95:.5}%), wall {wall_s:.2}s ({:.0} img/s), mean {mean_ms:.2} ms",
+        (count as f64) / wall_s.max(1e-6)
+    );
+
+    let mut fam_json = BTreeMap::new();
+    for (fam, (fp, tot)) in fam_counts {
+        let mut m = BTreeMap::new();
+        m.insert("falsePositives".to_owned(), JsonValue::Number(fp as f64));
+        m.insert("total".to_owned(), JsonValue::Number(tot as f64));
+        m.insert(
+            "fprUpper95Pct".to_owned(),
+            JsonValue::Number(clopper_pearson_upper95_pct(fp, tot)),
+        );
+        fam_json.insert(fam.to_owned(), JsonValue::Object(m));
+    }
+
+    let mut root = BTreeMap::new();
+    root.insert("schemaVersion".to_owned(), JsonValue::Number(1.0));
+    root.insert("totalNegatives".to_owned(), JsonValue::Number(count as f64));
+    root.insert(
+        "falsePositives".to_owned(),
+        JsonValue::Number(total_fp as f64),
+    );
+    root.insert("fprUpper95Pct".to_owned(), JsonValue::Number(ub95));
+    root.insert("wallSeconds".to_owned(), JsonValue::Number(wall_s));
+    root.insert(
+        "imagesPerSecond".to_owned(),
+        JsonValue::Number((count as f64) / wall_s.max(1e-6)),
+    );
+    root.insert("meanMs".to_owned(), JsonValue::Number(mean_ms));
+    root.insert("families".to_owned(), JsonValue::Object(fam_json));
+
+    let doc = JsonValue::Object(root).to_json_pretty();
+    if let Some(path) = out_path {
+        if let Some(parent) = std::path::Path::new(&path).parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+        }
+        fs::write(&path, doc).map_err(|e| e.to_string())?;
+    } else {
+        print!("{doc}");
+    }
+
+    if total_fp > 0 {
+        return Err(format!(
+            "stress-fpr failed: {total_fp} / {count} false positives"
+        ));
+    }
+    Ok(())
+}
+
+fn run_gict_analyze(args: &[String]) -> Result<(), String> {
+    let mut version = 5u8;
+    let mut ec = qristal_codec::EcLevel::H;
+    let mut mask = 0u8;
+    let mut payload_bytes = 26usize;
+    let mut trials = 4_000usize;
+    let mut out_path: Option<String> = None;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--version" => {
+                i += 1;
+                version = args
+                    .get(i)
+                    .ok_or("missing --version")?
+                    .parse::<u8>()
+                    .map_err(|e| e.to_string())?;
+            }
+            "--ec" => {
+                i += 1;
+                ec = match args.get(i).ok_or("missing --ec")?.as_str() {
+                    "L" | "l" => qristal_codec::EcLevel::L,
+                    "M" | "m" => qristal_codec::EcLevel::M,
+                    "Q" | "q" => qristal_codec::EcLevel::Q,
+                    "H" | "h" => qristal_codec::EcLevel::H,
+                    other => return Err(format!("invalid --ec {other} (expected L|M|Q|H)")),
+                };
+            }
+            "--mask" => {
+                i += 1;
+                mask = args
+                    .get(i)
+                    .ok_or("missing --mask")?
+                    .parse::<u8>()
+                    .map_err(|e| e.to_string())?;
+            }
+            "--payload-bytes" => {
+                i += 1;
+                payload_bytes = args
+                    .get(i)
+                    .ok_or("missing --payload-bytes")?
+                    .parse::<usize>()
+                    .map_err(|e| e.to_string())?;
+            }
+            "--trials" => {
+                i += 1;
+                trials = args
+                    .get(i)
+                    .ok_or("missing --trials")?
+                    .parse::<usize>()
+                    .map_err(|e| e.to_string())?;
+            }
+            "--out" => {
+                i += 1;
+                out_path = Some(args.get(i).ok_or("missing --out path")?.clone());
+            }
+            other => return Err(format!("unknown gict-analyze flag: {other}")),
+        }
+        i += 1;
+    }
+
+    let t0 = Instant::now();
+    let report = analyze_affine_payload_observability(version, ec, mask, payload_bytes, trials)?;
+    let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    eprintln!(
+        "[qristal-bench gict-analyze] V{}-{} mask={} ({}B={}b, {} trials, {:.1} ms): affine={}, micro_cons exact={:.6} vs MC={:.6}, micro_incons exact={:.6} vs MC={:.6}, UB_unconstrained={:.3e}, UB_C_T={:.3e}, full_recover={:.1}%",
+        report.version,
+        report.ec_level,
+        report.mask,
+        report.payload_bytes,
+        report.payload_bits,
+        report.mc_trials,
+        wall_ms,
+        report.affine_linearity_verified,
+        report.micro_consistent_patch.exact_edge_silence_prob,
+        report.micro_consistent_patch.empirical_edge_silence_rate,
+        report.micro_inconsistent_patch.exact_edge_silence_prob,
+        report.micro_inconsistent_patch.empirical_edge_silence_rate,
+        report.unconstrained_union_bound_silence,
+        report.topological_ct_union_bound_silence,
+        report.empirical_full_quotient_rank_rate * 100.0,
+    );
+
+    let doc = report.to_json_value().to_json_pretty();
+    if let Some(path) = out_path {
+        if let Some(parent) = std::path::Path::new(&path).parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+        }
+        fs::write(&path, doc).map_err(|e| e.to_string())?;
+    } else {
+        print!("{doc}");
+    }
+    Ok(())
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let res = match args.first().map(String::as_str) {
-        Some("stream-rgba") => run_stream_rgba(&args[1..]),
+        Some("stream-rgba" | "stream-qrb3") => run_stream_rgba(&args[1..]),
         Some("ablation") => run_ablation(&args[1..]),
         Some("grade") => run_grade(&args[1..]),
-        _ => Err("usage: qristal-bench <stream-rgba | ablation | grade> [options]".to_owned()),
+        Some("stress-fpr") => run_stress_fpr(&args[1..]),
+        Some("gict-analyze") => run_gict_analyze(&args[1..]),
+        _ => Err(
+            "usage: qristal-bench <stream-rgba | stream-qrb3 | ablation | grade | stress-fpr | gict-analyze> [options]"
+                .to_owned(),
+        ),
     };
     if let Err(err) = res {
         eprintln!("qristal-bench error: {err}");

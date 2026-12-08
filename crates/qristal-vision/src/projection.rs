@@ -157,7 +157,10 @@ pub(crate) fn score_projection_on_slice(
         return [0.0, 0.0];
     }
     PROJECTOR.with_borrow_mut(|p| {
-        if p.frame_generation != generation {
+        if p.frame_generation != generation
+            || p.mip1_width != (width >> 1)
+            || p.mip1_height != (height >> 1)
+        {
             p.pyramid_ready = false;
             p.frame_generation = generation;
         }

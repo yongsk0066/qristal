@@ -41,7 +41,9 @@ use crate::landmark_mesh::{
     build_pure_radial_barrel_grid, build_unified_landmark_mesh, detect_camera_space_alignments,
     propose_two_finder_poses, refine_two_finder_pose_in_camera_space,
 };
-use crate::llr_sampler::{evaluate_rectified_samplers, RectifiedGeom};
+use crate::llr_sampler::{
+    evaluate_rectified_samplers, evaluate_rectified_samplers_with_basins_and_code, RectifiedGeom,
+};
 use crate::manifold_calib::ManifoldCalibrator;
 use crate::pose_graph::{
     invert_3x3, map_homography, sort_corners_ccw, HYPOTHESIS_STRIDE, POSE_GRAPH,
@@ -284,7 +286,11 @@ impl VisionEngine {
         let height = sensor_scale.l0_h;
         let pixels = width * height;
 
-        self.generation = self.generation.wrapping_add(1).max(1);
+        static NEXT_FRAME_GENERATION: core::sync::atomic::AtomicU64 =
+            core::sync::atomic::AtomicU64::new(2_000_000);
+        self.generation = NEXT_FRAME_GENERATION
+            .fetch_add(2_000_000, core::sync::atomic::Ordering::Relaxed)
+            .max(2_000_000);
         let gen = self.generation;
         clear_pose_memo();
         self.scheduler.clear();
@@ -1825,16 +1831,32 @@ impl VisionEngine {
                         4,
                     );
                     for (idx, pose) in poses.into_iter().enumerate() {
-                        let ht = HypothesisTask::new(
-                            HypothesisKind::ThreeFinder(pose),
-                            SamplePlane::AuxDenoisedL0,
-                            "tier3-octagonal-ring-5db",
-                            gen.wrapping_add(600_000 + idx as u64 * 17),
-                            false,
-                            0.68 - (idx as f64 * 0.05),
-                        );
-                        if is_task_spatially_distinct(&ht, accepted_l0_quads) {
-                            self.scheduler.push_hypothesis(ht);
+                        let low_ppm_ring = pose.avg_finder_px / 7.0 <= 3.1;
+                        if low_ppm_ring {
+                            let ht_raw = HypothesisTask::new(
+                                HypothesisKind::ThreeFinder(pose),
+                                SamplePlane::RawL0,
+                                "tier3-subnyquist-ring-raw",
+                                gen.wrapping_add(602_000 + idx as u64 * 17),
+                                true,
+                                0.67 - (idx as f64 * 0.05),
+                            );
+                            if is_task_spatially_distinct(&ht_raw, accepted_l0_quads) {
+                                self.scheduler.push_hypothesis(ht_raw);
+                            }
+                        }
+                        if !low_ppm_ring || pose.avg_finder_px / 7.0 >= 2.1 {
+                            let ht = HypothesisTask::new(
+                                HypothesisKind::ThreeFinder(pose),
+                                SamplePlane::AuxDenoisedL0,
+                                "tier3-octagonal-ring-5db",
+                                gen.wrapping_add(600_000 + idx as u64 * 17),
+                                false,
+                                0.68 - (idx as f64 * 0.05),
+                            );
+                            if is_task_spatially_distinct(&ht, accepted_l0_quads) {
+                                self.scheduler.push_hypothesis(ht);
+                            }
                         }
                     }
                 }
@@ -3589,17 +3611,26 @@ fn eval_rung3_phase_field_and_cylinder(
             if ptr.is_null() {
                 None
             } else {
-                Some((sf.warped_slice().to_vec(), sf.grid_coords_slice().to_vec()))
+                let (basins, topo_code) =
+                    sf.extract_topological_basins_and_code(best_hom.geom.qr_size);
+                Some((
+                    sf.warped_slice().to_vec(),
+                    sf.grid_coords_slice().to_vec(),
+                    basins,
+                    topo_code,
+                ))
             }
         });
-        if let Some((pw, coords)) = comp_res {
-            if let Some(out) = evaluate_rectified_samplers(
+        if let Some((pw, coords, basins, topo_code)) = comp_res {
+            if let Some(out) = evaluate_rectified_samplers_with_basins_and_code(
                 &pw,
                 best_hom.geom,
                 false,
                 true,
                 missing_finders,
                 budget,
+                &basins,
+                topo_code,
             ) {
                 if let Some(dec) = out.payload {
                     return Some(build_mesh_hit_details(
@@ -3636,17 +3667,26 @@ fn eval_rung3_phase_field_and_cylinder(
             if ptr.is_null() {
                 None
             } else {
-                Some((sf.warped_slice().to_vec(), sf.grid_coords_slice().to_vec()))
+                let (basins, topo_code) =
+                    sf.extract_topological_basins_and_code(best_hom.geom.qr_size);
+                Some((
+                    sf.warped_slice().to_vec(),
+                    sf.grid_coords_slice().to_vec(),
+                    basins,
+                    topo_code,
+                ))
             }
         });
-        if let Some((pw, coords)) = phase_res {
-            if let Some(out) = evaluate_rectified_samplers(
+        if let Some((pw, coords, basins, topo_code)) = phase_res {
+            if let Some(out) = evaluate_rectified_samplers_with_basins_and_code(
                 &pw,
                 best_hom.geom,
                 false,
                 true,
                 missing_finders,
                 budget,
+                &basins,
+                topo_code,
             ) {
                 if let Some(dec) = out.payload {
                     return Some(build_mesh_hit_details(
@@ -3764,17 +3804,26 @@ fn eval_rung3_phase_field_and_cylinder(
                     if ptr.is_null() {
                         None
                     } else {
-                        Some((sf.warped_slice().to_vec(), sf.grid_coords_slice().to_vec()))
+                        let (basins, topo_code) =
+                            sf.extract_topological_basins_and_code(target_hom.geom.qr_size);
+                        Some((
+                            sf.warped_slice().to_vec(),
+                            sf.grid_coords_slice().to_vec(),
+                            basins,
+                            topo_code,
+                        ))
                     }
                 });
-                if let Some((pw, coords)) = comp_res {
-                    if let Some(out) = evaluate_rectified_samplers(
+                if let Some((pw, coords, basins, topo_code)) = comp_res {
+                    if let Some(out) = evaluate_rectified_samplers_with_basins_and_code(
                         &pw,
                         target_hom.geom,
                         c_idx > 0,
                         false,
                         false,
                         budget,
+                        &basins,
+                        topo_code,
                     ) {
                         if let Some(dec) = out.payload {
                             let mut hom_c = target_hom;

@@ -423,6 +423,12 @@ pub struct SurfaceFieldSolver {
     pub pde_config: PdeRegularizerConfig,
     pub last_hodge_u: HodgeHolonomyReport,
     pub last_hodge_v: HodgeHolonomyReport,
+    pub last_min_wx: Vec<f32>,
+    pub last_min_wy: Vec<f32>,
+    pub last_phase_mag: Vec<f32>,
+    pub last_active: Vec<bool>,
+    pub last_norm_offset: f32,
+    pub last_norm_pitch: f32,
 }
 
 #[inline]
@@ -493,6 +499,283 @@ impl SurfaceFieldSolver {
 
     pub fn grid_coords_ptr(&self) -> *const f32 {
         self.grid_coords.as_ptr()
+    }
+
+    /// Extracts pairwise-disjoint QR module basin masks (`qr_size * qr_size` `u8` grids, `2..=12` components)
+    /// from the `65x65` Level-2 surface lattice.
+    #[inline]
+    pub fn extract_topological_basins(&self, qr_size: usize) -> Vec<Vec<u8>> {
+        self.extract_topological_basins_and_code(qr_size).0
+    }
+
+    /// Extracts both pairwise-disjoint QR module basin masks (`\Omega_1..\Omega_R`) AND the physical
+    /// 0-cochain `F_2^R` Topological Geometry Code (`C_T = ker T`, `TopologicalConstraintSet`) from the
+    /// `65x65` Geman-McClure & Discrete Hodge surface lattice under a binary shift candidate `z \in {0, 1}^R`:
+    /// - **Rule T1 (`pin_zero`, Heuristic Dirichlet Prior)**: Pins basins smoothly connected (`min_w >= 0.45`,
+    ///   mean phase residual `<= 0.16` mod) to any of the three `8x8` corner finder landmarks (`z_j = 0`).
+    ///   Evaluated in Tier 1 with full end-to-end Tier-2 unpinned fallback (`global_q`) if violated.
+    /// - **Rule T2 (`couple_equal`, 0-Cochain Smooth Coboundary `(d_0 z)(e_{ab}) = 0`)**: Under binary
+    ///   shift hypothesis `\Delta p_j = z_j \delta` (`z_j \in {0, 1}`), integer shift continuity `\Delta p_a = \Delta p_b`
+    ///   across a smooth non-crease boundary (`>= 3` shared edges with `mean min_w >= 0.52`) reduces
+    ///   identically to `z_a \oplus z_b = 0`. (Note: 1-cochain triangle curl `d_1(d_0 z) = 0` holds
+    ///   identically on all 0-cell potentials by Lean 4 Theorem 8 `zero_cochain_triangle_coboundary`.)
+    pub fn extract_topological_basins_and_code(
+        &self,
+        qr_size: usize,
+    ) -> (Vec<Vec<u8>>, qristal_codec::TopologicalConstraintSet) {
+        const PN: usize = 65;
+        const EDGE_CUT_RATIO: f32 = 0.22;
+        const MIN_BASIN_NODES: usize = 6;
+        let empty_code = qristal_codec::TopologicalConstraintSet::empty();
+        if !(21..=177).contains(&qr_size)
+            || self.last_min_wx.len() < PN * PN
+            || self.last_min_wy.len() < PN * PN
+            || self.last_active.len() < PN * PN
+            || self.last_norm_pitch <= 0.0
+        {
+            return (Vec::new(), empty_code);
+        }
+
+        let p_max = (PN - 1) as f32;
+        let x_lo =
+            ((self.last_norm_offset * p_max).floor() as isize).clamp(0, (PN - 1) as isize) as usize;
+        let x_hi = (((self.last_norm_offset + (qr_size as f32) * self.last_norm_pitch) * p_max)
+            .ceil() as isize)
+            .clamp(0, (PN - 1) as isize) as usize;
+        let y_lo = x_lo;
+        let y_hi = x_hi;
+
+        let in_box = |px: usize, py: usize| -> bool {
+            (x_lo..=x_hi).contains(&px) && (y_lo..=y_hi).contains(&py)
+        };
+        let is_act =
+            |px: usize, py: usize| -> bool { in_box(px, py) && self.last_active[py * PN + px] };
+
+        let mut comp_id = vec![u16::MAX; PN * PN];
+        let mut comp_sizes: Vec<usize> = Vec::new();
+        let mut queue: Vec<usize> = Vec::with_capacity(PN * PN);
+
+        for sy in y_lo..=y_hi {
+            for sx in x_lo..=x_hi {
+                let sidx = sy * PN + sx;
+                if comp_id[sidx] != u16::MAX || !self.last_active[sidx] {
+                    continue;
+                }
+                let cid = comp_sizes.len() as u16;
+                comp_id[sidx] = cid;
+                queue.clear();
+                queue.push(sidx);
+                let mut head = 0usize;
+                while head < queue.len() {
+                    let u = queue[head];
+                    head += 1;
+                    let ux = u % PN;
+                    let uy = u / PN;
+                    if ux < x_hi
+                        && is_act(ux + 1, uy)
+                        && comp_id[u + 1] == u16::MAX
+                        && self.last_min_wx[u] >= EDGE_CUT_RATIO
+                    {
+                        comp_id[u + 1] = cid;
+                        queue.push(u + 1);
+                    }
+                    if ux > x_lo
+                        && is_act(ux - 1, uy)
+                        && comp_id[u - 1] == u16::MAX
+                        && self.last_min_wx[u - 1] >= EDGE_CUT_RATIO
+                    {
+                        comp_id[u - 1] = cid;
+                        queue.push(u - 1);
+                    }
+                    if uy < y_hi
+                        && is_act(ux, uy + 1)
+                        && comp_id[u + PN] == u16::MAX
+                        && self.last_min_wy[u] >= EDGE_CUT_RATIO
+                    {
+                        comp_id[u + PN] = cid;
+                        queue.push(u + PN);
+                    }
+                    if uy > y_lo
+                        && is_act(ux, uy - 1)
+                        && comp_id[u - PN] == u16::MAX
+                        && self.last_min_wy[u - PN] >= EDGE_CUT_RATIO
+                    {
+                        comp_id[u - PN] = cid;
+                        queue.push(u - PN);
+                    }
+                }
+                comp_sizes.push(queue.len());
+            }
+        }
+
+        // Retain significant topological basins (`>= 6` active `65x65` lattice nodes)
+        let mut remap = vec![u16::MAX; comp_sizes.len()];
+        let mut kept = 0u16;
+        for (cid, &sz) in comp_sizes.iter().enumerate() {
+            if sz >= MIN_BASIN_NODES {
+                remap[cid] = kept;
+                kept += 1;
+            }
+        }
+        let n_basins = usize::from(kept);
+        if !(2..=12).contains(&n_basins) {
+            return (Vec::new(), empty_code);
+        }
+
+        // Multi-source Voronoi BFS across inactive/tiny nodes so glare gaps assign cleanly to nearest basin
+        queue.clear();
+        for idx in 0..(PN * PN) {
+            let c = comp_id[idx];
+            if c != u16::MAX && remap[usize::from(c)] != u16::MAX {
+                comp_id[idx] = remap[usize::from(c)];
+                queue.push(idx);
+            } else {
+                comp_id[idx] = u16::MAX;
+            }
+        }
+        let mut head = 0usize;
+        while head < queue.len() {
+            let u = queue[head];
+            head += 1;
+            let cid = comp_id[u];
+            let ux = u % PN;
+            let uy = u / PN;
+            for (nx, ny) in [
+                (ux.wrapping_sub(1), uy),
+                (ux + 1, uy),
+                (ux, uy.wrapping_sub(1)),
+                (ux, uy + 1),
+            ] {
+                if nx < PN && ny < PN {
+                    let v = ny * PN + nx;
+                    if comp_id[v] == u16::MAX {
+                        comp_id[v] = cid;
+                        queue.push(v);
+                    }
+                }
+            }
+        }
+
+        let px_of_mod = |m: f32| -> usize {
+            (((self.last_norm_offset + m * self.last_norm_pitch) * p_max).round() as isize)
+                .clamp(0, (PN - 1) as isize) as usize
+        };
+
+        let mut masks = vec![vec![0u8; qr_size * qr_size]; n_basins];
+        let mut counts = vec![0usize; n_basins];
+        for r in 0..qr_size {
+            let py = px_of_mod(r as f32 + 0.5);
+            for c in 0..qr_size {
+                // Keep the three 8x8 corner finder+separator anchors fixed at `(0, 0)`
+                if (r < 8 && c < 8) || (r < 8 && c + 8 >= qr_size) || (r + 8 >= qr_size && c < 8) {
+                    continue;
+                }
+                let px = px_of_mod(c as f32 + 0.5);
+                let bid = usize::from(comp_id[py * PN + px]);
+                if bid < n_basins {
+                    masks[bid][r * qr_size + c] = 1;
+                    counts[bid] += 1;
+                }
+            }
+        }
+
+        let mut final_remap = vec![usize::MAX; n_basins];
+        let mut kept_masks = Vec::with_capacity(n_basins);
+        for (bid, (m, cnt)) in masks.into_iter().zip(counts).enumerate() {
+            if cnt >= 8 {
+                final_remap[bid] = kept_masks.len();
+                kept_masks.push(m);
+            }
+        }
+        let n_final = kept_masks.len();
+        if n_final < 2 {
+            return (kept_masks, empty_code);
+        }
+
+        // ==================== PHYSICAL TOPOLOGICAL GEOMETRY CODE EXTRACTION (T1 / T2 / T3) ====================
+        let mut topo = qristal_codec::TopologicalConstraintSet::empty();
+
+        // Compute per-basin mean residual phase magnitude (when recorded)
+        let has_phase = self.last_phase_mag.len() >= PN * PN;
+        let mut phase_sum = [0.0_f32; 12];
+        let mut phase_cnt = [0usize; 12];
+        if has_phase {
+            for py in y_lo..=y_hi {
+                for px in x_lo..=x_hi {
+                    let idx = py * PN + px;
+                    if !self.last_active[idx] {
+                        continue;
+                    }
+                    let c0 = usize::from(comp_id[idx]);
+                    if c0 < n_basins && final_remap[c0] < 12 {
+                        let fb = final_remap[c0];
+                        phase_sum[fb] += self.last_phase_mag[idx];
+                        phase_cnt[fb] += 1;
+                    }
+                }
+            }
+        }
+
+        // Rule T1: Finder-Corner Smooth Anchor Pinning (`z_j = 0`)
+        let nf = qr_size as f32;
+        for (fc_mod, fr_mod) in [(3.5_f32, 3.5_f32), (nf - 3.5, 3.5), (3.5, nf - 3.5)] {
+            let fpx = px_of_mod(fc_mod);
+            let fpy = px_of_mod(fr_mod);
+            let fidx = fpy * PN + fpx;
+            let c0 = usize::from(comp_id[fidx]);
+            if c0 < n_basins && final_remap[c0] < n_final {
+                let fb = final_remap[c0];
+                let local_smooth = self.last_min_wx[fidx.min(PN * PN - 2)] >= 0.45
+                    && self.last_min_wy[fidx.min(PN * (PN - 1) - 1)] >= 0.45;
+                let low_res = !has_phase
+                    || (phase_cnt[fb] > 0 && (phase_sum[fb] / (phase_cnt[fb] as f32)) <= 0.16);
+                if local_smooth && low_res {
+                    topo.pin_zero(fb);
+                }
+            }
+        }
+
+        // Rule T2: Intra-Facet Smooth Boundary Coupling (`z_a \oplus z_b = 0`)
+        let mut pair_edges = [[0u16; 12]; 12];
+        let mut pair_wsum = [[0.0_f32; 12]; 12];
+        for py in y_lo..=y_hi {
+            for px in x_lo..=x_hi {
+                let idx = py * PN + px;
+                let ca = usize::from(comp_id[idx]);
+                if ca >= n_basins || final_remap[ca] >= 12 {
+                    continue;
+                }
+                let fa = final_remap[ca];
+                if px < x_hi {
+                    let cb = usize::from(comp_id[idx + 1]);
+                    if cb < n_basins && final_remap[cb] < 12 && final_remap[cb] != fa {
+                        let fb = final_remap[cb];
+                        let (lo, hi) = if fa < fb { (fa, fb) } else { (fb, fa) };
+                        pair_edges[lo][hi] = pair_edges[lo][hi].saturating_add(1);
+                        pair_wsum[lo][hi] += self.last_min_wx[idx];
+                    }
+                }
+                if py < y_hi {
+                    let cb = usize::from(comp_id[idx + PN]);
+                    if cb < n_basins && final_remap[cb] < 12 && final_remap[cb] != fa {
+                        let fb = final_remap[cb];
+                        let (lo, hi) = if fa < fb { (fa, fb) } else { (fb, fa) };
+                        pair_edges[lo][hi] = pair_edges[lo][hi].saturating_add(1);
+                        pair_wsum[lo][hi] += self.last_min_wy[idx];
+                    }
+                }
+            }
+        }
+        for a in 0..n_final.min(12) {
+            for b in (a + 1)..n_final.min(12) {
+                let cnt = pair_edges[a][b];
+                if cnt >= 3 && (pair_wsum[a][b] / f32::from(cnt)) >= 0.52 {
+                    topo.couple_equal(a, b);
+                }
+            }
+        }
+
+        (kept_masks, topo)
     }
 
     /// Instant soft-ML Golay(18,6) version decoder on `V7..V40` directly from source grayscale
@@ -752,6 +1035,13 @@ impl SurfaceFieldSolver {
         }
 
         let gn = SURFACE_GRID_N;
+        self.last_min_wx.clear();
+        self.last_min_wy.clear();
+        self.last_phase_mag.clear();
+        self.last_active.clear();
+        let denom_out = (output_size.saturating_sub(1).max(1)) as f32;
+        self.last_norm_offset = (content_offset as f32) / denom_out;
+        self.last_norm_pitch = (module_pitch as f32) / denom_out;
         if (!use_existing_grid || self.grid_coords.len() != gn * gn * 2)
             && !self.init_grid_from_inv_hom(output_size)
         {
@@ -1339,6 +1629,19 @@ impl SurfaceFieldSolver {
             let tl_px =
                 (((work_offset_f + 3.5 * work_pitch_f) / p_step_px).round() as usize).min(PN - 1);
 
+            self.last_min_wx.resize(PN * PN, 1.0);
+            self.last_min_wx.fill(1.0);
+            self.last_min_wy.resize(PN * PN, 1.0);
+            self.last_min_wy.fill(1.0);
+            self.last_phase_mag.resize(PN * PN, 0.0);
+            self.last_phase_mag.fill(0.0);
+            self.last_active.resize(PN * PN, false);
+            self.last_active.fill(false);
+            let mut cut_ux = [false; PN * PN];
+            let mut cut_uy = [false; PN * PN];
+            let mut cut_vx = [false; PN * PN];
+            let mut cut_vy = [false; PN * PN];
+
             for iter in 0..iters {
                 sum_su.fill(0.0);
                 sum_cu.fill(0.0);
@@ -1675,10 +1978,6 @@ impl SurfaceFieldSolver {
                 // Decouples PDE smoothing ONLY across curl-free global `H^1` holonomy branch cuts winding
                 // around genuine interior glare/occlusion holes (`d_1 omega = 0` locally yet `\oint omega != 0`
                 // around `interior_hole_count > 0`), never across hole-free `C^0` origami creases!
-                let mut cut_ux = [false; PN * PN];
-                let mut cut_uy = [false; PN * PN];
-                let mut cut_vx = [false; PN * PN];
-                let mut cut_vy = [false; PN * PN];
                 if iter == 0 {
                     self.last_hodge_u = compute_hodge_curl_and_holonomy_with_cuts(
                         &raw_u,
@@ -1800,6 +2099,15 @@ impl SurfaceFieldSolver {
                                 wy_v[idx] = wy_v[idx].min(min_edge_w * 0.25);
                             }
                         }
+                        if wu_cell[idx] > 0.0 || wv_cell[idx] > 0.0 {
+                            self.last_active[idx] = true;
+                        }
+                        if iter <= (iters * 2) / 3 {
+                            let rx = wx_u[idx].min(wx_v[idx]) / reg_l2;
+                            let ry = wy_u[idx].min(wy_v[idx]) / reg_l2;
+                            self.last_min_wx[idx] = self.last_min_wx[idx].min(rx);
+                            self.last_min_wy[idx] = self.last_min_wy[idx].min(ry);
+                        }
                     }
                 }
                 for gs in 0..16 {
@@ -1861,6 +2169,9 @@ impl SurfaceFieldSolver {
                 }
 
                 // Subsample `65x65` (`PN = 2*gn - 1`) directly at even lattice indices `(gx * 2, gy * 2)` onto `33x33`!
+                for idx in 0..(PN * PN) {
+                    self.last_phase_mag[idx] = s_du[idx].hypot(s_dv[idx]);
+                }
                 let gain = 0.85_f32;
                 let mut max_step = 0.0_f32;
                 for gy in 0..gn {
@@ -2077,5 +2388,54 @@ mod tests {
         let rep_split = compute_hodge_curl_and_holonomy(&exact_phase, &split_weights, pn, 1.0);
         assert_eq!(rep_split.active_island_count, 2);
         assert!(rep_split.has_topological_obstruction());
+    }
+
+    #[test]
+    fn extract_topological_basins_splits_crease_and_preserves_smooth_domain() {
+        const PN: usize = 65;
+        let qr_size = 33usize; // V4
+        let mut solver = SurfaceFieldSolver {
+            last_min_wx: vec![1.0_f32; PN * PN],
+            last_min_wy: vec![1.0_f32; PN * PN],
+            last_active: vec![true; PN * PN],
+            last_norm_offset: 0.05,
+            last_norm_pitch: 0.90 / (qr_size as f32),
+            ..Default::default()
+        };
+
+        // 1. Smooth single-component domain -> returns empty Vec (zero spurious splits!)
+        assert!(solver.extract_topological_basins(qr_size).is_empty());
+
+        // 2. Vertical interior pinched pleat (`px = 20` and `px = 42` severed by Geman-McClure crease `w < 0.22`)
+        //    -> partitions QR body into 3 pairwise-disjoint topological basins (`[left | center_pleat | right]`)!
+        for py in 0..PN {
+            solver.last_min_wx[py * PN + 20] = 0.04;
+            solver.last_min_wx[py * PN + 42] = 0.04;
+        }
+        let (basins, topo) = solver.extract_topological_basins_and_code(qr_size);
+        assert_eq!(
+            basins.len(),
+            3,
+            "expected 3 topological basins, got {}",
+            basins.len()
+        );
+        // Rule T1: Outer left (`TL`/`BL`) and outer right (`TR`) smooth finder-anchored basins must be pinned to `0`,
+        // leaving ONLY the interior pleat (`basin 1`) unpinned (`anchor_pinned_mask == 0b101`)!
+        assert_eq!(
+            topo.anchor_pinned_mask, 0b101,
+            "Rule T1 must pin outer finder-anchored basins 0 and 2 while leaving interior pleat 1 free"
+        );
+        for cell in 0..(qr_size * qr_size) {
+            let r = cell / qr_size;
+            let c = cell % qr_size;
+            let sum: u8 = basins.iter().map(|m| m[cell]).sum();
+            let in_finder =
+                (r < 8 && c < 8) || (r < 8 && c + 8 >= qr_size) || (r + 8 >= qr_size && c < 8);
+            if in_finder {
+                assert_eq!(sum, 0, "8x8 finder anchor must stay excluded");
+            } else {
+                assert_eq!(sum, 1, "non-finder modules must partition disjointly");
+            }
+        }
     }
 }

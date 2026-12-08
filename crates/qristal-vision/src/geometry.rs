@@ -1,7 +1,10 @@
 use alloc::vec;
 use alloc::vec::Vec;
 use qristal_codec::tables::{Version, ALIGNMENT_CENTERS, VERSION_WORDS};
-use qristal_codec::{decode_soft_grid, probe_format_plausibility, DecodedQrPayload, SoftGrid};
+use qristal_codec::{
+    decode_soft_grid, decode_soft_grid_with_context, probe_format_plausibility, DecodedQrPayload,
+    ModuleOpticalContext, SoftGrid,
+};
 use qristal_trace::Point2f;
 
 use crate::llr_sampler::RectifiedGeom;
@@ -2239,38 +2242,51 @@ pub fn try_nyquist_direct_lattice(
         let mid = (d_acc + l_acc) / 6.0;
         let half_s = ((l_acc - d_acc) / 6.0).max(8.0);
 
+        let mut raw_mod = vec![0.0_f32; qr_n * qr_n];
         let mut llr = vec![0.0_f32; qr_n * qr_n];
         for r in 0..qr_n {
             for c in 0..qr_n {
                 let lum = smp(c as f64 + 0.5, r as f64 + 0.5);
+                raw_mod[r * qr_n + c] = lum;
                 llr[r * qr_n + c] = (((lum - mid) / half_s) * 5.0).clamp(-12.0, 12.0);
             }
         }
-        let Some(soft) = SoftGrid::new(qr_n, llr) else {
+        let Some(base_soft) = SoftGrid::new(qr_n, llr) else {
             continue;
         };
-        if !probe_format_plausibility(&soft) {
-            continue;
-        }
-        let (st_m, st_tot) = soft.structure_match_ratio(0.2);
-        if st_tot == 0
-            || (st_m as f64) < (st_tot as f64) * 0.62
-            || soft.corner_finder_match_ratio(0.2) < 0.62
-        {
-            continue;
-        }
-        if let Some(dec) = decode_soft_grid(&soft, false) {
-            if let Some(hom) = build_planar_homography(pose, ver, None, None) {
-                return Some((dec, hom, soft));
+        let tobit_soft = crate::llr_sampler::calibrate_raw_modules_to_llr(&raw_mod, qr_n, 1);
+        let psf_opt =
+            crate::llr_sampler::estimate_module_psf_5x5_and_reflectance(&raw_mod, qr_n, true);
+
+        for cand_soft in [tobit_soft, Some(base_soft)].into_iter().flatten() {
+            if !probe_format_plausibility(&cand_soft) {
+                continue;
             }
-        }
-        if qr_n <= 45
-            && (st_m as f64) >= (st_tot as f64) * 0.74
-            && soft.corner_finder_match_ratio(0.2) >= 0.72
-        {
-            if let Some(dec) = decode_soft_grid(&soft, true) {
+            let (st_m, st_tot) = cand_soft.structure_match_ratio(0.2);
+            if st_tot == 0
+                || (st_m as f64) < (st_tot as f64) * 0.60
+                || cand_soft.corner_finder_match_ratio(0.2) < 0.60
+            {
+                continue;
+            }
+            if let Some(dec) = decode_soft_grid(&cand_soft, false) {
                 if let Some(hom) = build_planar_homography(pose, ver, None, None) {
-                    return Some((dec, hom, soft));
+                    return Some((dec, hom, cand_soft));
+                }
+            }
+            if qr_n <= 49
+                && (st_m as f64) >= (st_tot as f64) * 0.68
+                && cand_soft.corner_finder_match_ratio(0.2) >= 0.66
+            {
+                let ctx = if let Some((ref y_obs, ref psf)) = psf_opt {
+                    ModuleOpticalContext::with_optical(&cand_soft, Some(y_obs), Some(psf), None)
+                } else {
+                    ModuleOpticalContext::plain(&cand_soft)
+                };
+                if let Some(dec) = decode_soft_grid_with_context(&ctx, true) {
+                    if let Some(hom) = build_planar_homography(pose, ver, None, None) {
+                        return Some((dec, hom, cand_soft));
+                    }
                 }
             }
         }

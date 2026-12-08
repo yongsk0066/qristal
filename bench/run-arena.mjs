@@ -28,6 +28,13 @@ const REPO_ROOT = resolve(BENCH_DIR, '..');
 const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp']);
 
 function parseArgs(argv) {
+  const tierIdx = argv.indexOf('--tier');
+  if (tierIdx !== -1 && argv[tierIdx + 1] && argv[tierIdx + 1] !== 'regression') {
+    execFileSync(process.execPath, [join(BENCH_DIR, 'run-grand.mjs'), ...argv], {
+      stdio: 'inherit',
+    });
+    process.exit(0);
+  }
   const opts = {
     cacheDir: process.env.QRISTAL_BENCH_CACHE || null,
     outPath: join(BENCH_DIR, 'baselines', 'v0.3.0-benchmark.json'),
@@ -38,7 +45,9 @@ function parseArgs(argv) {
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (a === '--cache-dir') opts.cacheDir = resolve(argv[++i]);
+    if (a === '--tier') {
+      i += 1; // handled above ('regression' continues here)
+    } else if (a === '--cache-dir') opts.cacheDir = resolve(argv[++i]);
     else if (a === '--out') opts.outPath = resolve(argv[++i]);
     else if (a === '--workers') opts.workers = Math.max(1, Number(argv[++i]));
     else if (a === '--isolated-stride') opts.isolatedStride = Math.max(0, Number(argv[++i]));

@@ -32,14 +32,14 @@ All upstream dataset commits, metadata digests, and the 860-file external corpus
 
 | Engine (Paradigm & Weights) | Total Matched (`1,746`) | Suite A Exact (`281`) | BoofCV V2 Instances (`1,153`) | Suite C Within-Theory (`298`) | Suite C Beyond-Theory (`14`) | Strict Non-QR FPR (`353`, 95% UB) | All-Neg FPR (`374`, 95% UB) | Dup / Misdecode | `P50` / `P95` (ms) [Iso `P50`] |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`qristal v0.3 Native` (Offline, `0 B`)** | **`1,439 (82.42%)`** | **`273 (97.15%)`** | **`906 (78.58%)`** *(poly)* | **`257 (86.24%)`** | **`3 (21.4%)`** | **`0` (`≤ 0.845%`)** | **`0` (`≤ 0.798%`)** | **`0` / `0`** | `36.3` / `793.3` [`35.2`] |
-| **`qristal v0.3 Web` (Wasm SIMD128, `0 B`)** | **`1,430 (81.90%)`** | **`270 (96.09%)`** | **`902 (78.23%)`** *(poly)* | **`255 (85.57%)`** | **`3 (21.4%)`** | **`0` (`≤ 0.845%`)** | **`0` (`≤ 0.798%`)** | **`0` / `0`** | `48.5` / `1000.7` [—] |
+| **`qristal v0.3 Native` (Offline, `0 B`)** | **`1,440 (82.47%)`** | **`272 (96.80%)`** | **`908 (78.75%)`** *(poly)* | **`257 (86.24%)`** | **`3 (21.4%)`** | **`0` (`≤ 0.845%`)** | **`0` (`≤ 0.798%`)** | **`0` / `0`** | `35.7` / `751.8` [`34.1`] |
+| **`qristal v0.3 Web` (Wasm SIMD128, `0 B`)** | **`1,431 (81.96%)`** | **`270 (96.09%)`** | **`903 (78.32%)`** *(poly)* | **`255 (85.57%)`** | **`3 (21.4%)`** | **`0` (`≤ 0.845%`)** | **`0` (`≤ 0.798%`)** | **`0` / `0`** | `46.6` / `932.9` [—] |
 | **ZXing-C++ v3.2.1 (`Full`)** *(C++20, `0 B`)* | `1,420 (81.33%)` | `263 (93.59%)` | `942 (81.70%)` *(text)* | `214 (71.81%)` | `1 (7.1%)` | `0` (`≤ 0.845%`) | `21` (`5.61%`) | `1` / `1` | `1.1` / `34.9` [—] |
 | **YOLOv8s-seg + ZXing** *(`24.0 MB` ML)* | `1,246 (71.36%)` | `253 (90.04%)` | `770 (66.78%)` *(text)* | `222 (74.50%)` | `1 (7.1%)` | `0` (`≤ 0.845%`) | `18` (`4.81%`) | `1` / `1` | `88.0` / `130.1` [—] |
 | **Apple Vision** *(CoreML / ANE ML)* | `1,104 (63.23%)` | `267 (95.02%)` | `642 (55.68%)` *(text)* | `193 (64.77%)` | `2 (14.3%)` | `0` (`≤ 0.845%`) | `0` (`≤ 0.798%`) | `2` / `2` | `18.5` / `52.9` [—] |
-| **`qristal v0.3 Native` (`42ms` Realtime)** | **`884 (50.63%)`** | `244 (86.83%)` | `444 (38.51%)` *(poly)* | `194 (65.10%)` | `2 (14.3%)` | **`0` (`≤ 0.845%`)** | **`0` (`≤ 0.798%`)** | **`0` / `0`** | **`35.8` / `63.7` [`35.3`]** |
+| **`qristal v0.3 Native` (`42ms` Realtime)** | **`880 (50.40%)`** | `244 (86.83%)` | `439 (38.07%)` *(poly)* | `195 (65.44%)` | `2 (14.3%)` | **`0` (`≤ 0.845%`)** | **`0` (`≤ 0.798%`)** | **`0` / `0`** | **`35.3` / `61.8` [`33.5`]** |
 | **Tencent WeChat QRCode** *(`1.04 MB` CNN+SR)* | `862 (49.37%)` | `224 (79.72%)` | `482 (41.80%)` *(text)* | `155 (52.01%)` | `1 (7.1%)` | `0` (`≤ 0.845%`) | `0` (`≤ 0.798%`) | `7` / `0` | `17.1` / `172.9` [—] |
-| **`qristal v0.3 Web` (`42ms` Realtime)** | `853 (48.85%)` | `239 (85.05%)` | `421 (36.51%)` *(poly)* | `191 (64.09%)` | `2 (14.3%)` | **`0` (`≤ 0.845%`)** | **`0` (`≤ 0.798%`)** | **`0` / `0`** | **`40.5` / `66.5` [—]** |
+| **`qristal v0.3 Web` (`42ms` Realtime)** | **`856 (49.03%)`** | `240 (85.41%)` | `423 (36.69%)` *(poly)* | `191 (64.09%)` | `2 (14.3%)` | **`0` (`≤ 0.845%`)** | **`0` (`≤ 0.798%`)** | **`0` / `0`** | **`40.9` / `70.3` [—]** |
 
 ---
 
@@ -105,3 +105,32 @@ Reproduce directly via `./bench/target/release/qristal-bench ablation`:
 **Empirical Finding**:
 1. When `SensorHighResAndSaliency` is prioritized ahead of `L1`-decoupled radiometric/topological rescue under the `650 ms` single-symbol ceiling, all four PDE variants `(A..D)` decode the same `2 / 7` mild two-crease scenes (`L1: 24°/18°`, `L2: 30°/22°`) while trading off `-2` scenes on `Axes 24..25`; prioritizing `L1/L2` radiometric & Flash-Cubical topological channels maximizes total recall (`21 / 28`, `1,439 / 1,746` on the full arena) at `185 ms` lower mean latency.
 2. More importantly, factorizing `(A..D)` proves that `Axis 22 L3..L7` (`36°..52°` intersecting 2- and 3-crease 3D origami folds) is **not** bottlenecked by the inner `65x65` PDE penalty tail: across 3–4 non-coplanar facets, 3-finder homography shifts the unanchored `BR` corner by **`4..9` modules** in camera space—exceeding `SurfaceFieldSolver`'s `±3.85`-module local Itoh capture basin before PDE relaxation begins. Multi-hinge camera-space piecewise-homography tree search is therefore identified as the dedicated `v0.4` geometric frontier.
+
+---
+
+## 6. `20,689`-Frame Grand Benchmark (`QRB3` Public Datasets, Adversarial Stress FPR & 2nd-Gen GASI/GICT)
+
+Reproduce via `node bench/run-grand.mjs --tier standard` (committed baseline: [`bench/baselines/v0.3.1-grand-standard.json`](../bench/baselines/v0.3.1-grand-standard.json)):
+
+- **Overall Track-1 Exact Payload Recall**: **`6,773 / 10,611 (63.83%)`** (`+21` net solves over pre-GASI `v0.3.0` `6,752 / 10,611`), **`0` misdecodes** across all `10,611` positive frames, cluster-adjusted mean recall **`68.24%`** (`1,561` source clusters, 95% LB $\ge 67.14\%$).
+- **Adversarial Non-QR & 3-Finder BCH Impostor Stress FPR (`qristal-bench stress-fpr`)**: **`0 / 10,000` false positives** (exact one-sided 95% Clopper-Pearson upper bound **$\le 0.02995\%$**, `153 img/s`, mean `51.77 ms`) across 5 procedural adversarial families (`qr_shell_noncodeword_impostor` with 3 authentic `7x7` finders + valid BCH(15,5) format bits + random non-RS payload modules, checkerboards, dense text/barcodes, architectural grids, and micro-QR/DataMatrix near-misses).
+
+### Head-to-Head Public Benchmark Comparison (`QR Scan Difficulty` & `Broken QR 104`)
+
+| Public Corpus & Scale / Subset | **`qristal v0.3` (`0 B` ML)** | Huawei HMS | Google ML Kit | Apple Vision | WeChat CNN+SR | ZXing-C++ |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`QSD` 17-Factor Ladders `@1280px` (`/1,335`)** | **`1,162 (#1)`** | `1,158` | `1,069` | `1,101` | `1,071` | `1,072` |
+| **`QSD` Multi-Scale `@1920px` (`/1,400`)** | **`1,334`** | `1,367` | `1,365` | `1,341` | `1,335` | `1,303` |
+| **`QSD` Multi-Scale `@1280px` (`/1,400`)** | **`1,337`** | `1,364` | `1,347` | `1,323` | `1,346` | `1,301` |
+| **`QSD` Multi-Scale `@640px` (`/1,400`)** | **`1,214`** | `1,249` | `1,144` | `1,065` | `1,307` | `1,071` |
+| **`QSD` Multi-Scale `@320px` (`/1,400`)** | **`552`** | `589` | `431` | `321` | `609` | `358` |
+| **`QSD` Multi-Scale `@224px` (`/1,400`)** | **`235`** | `234` | `148` | `73` | `239` | `104` |
+| **`Broken QR 104` Checkable (`/26`)** | **`19 / 26`** | — | — | `21 / 26` *(CIDetector `18`)* | `14 / 26` | — |
+| **`Broken QR 104` Exploratory Unsolved (`/78`)** | **`16 / 78`** *(excluded from Track-1 recall)* | — | — | — | — | — |
+| **`QR-DN1.0` Real Screen-Camera (`/2,250`)** | **`920 / 2,250`** (`one=156, voted=400, quad=364`) | — | — | — | — | — |
+
+### 2nd-Gen GASI + GICT Ablation (`Axes 26..27`) & Exact Affine Payload Observability (`gict-analyze`)
+
+- **`Axis 26` (Multi-Block `V15..V25` Interior Pleat `BlockSchurQuotientSolver`)**: **`7 / 7 (100%)`** offline, `1 / 7` at `42 ms`.
+- **`Axis 27` (Sub-Nyquist `1.35..2.05 px/mod` 2D PSF Blur + Glints, 4-Lane `Walsh–Quotient`)**: **`3 / 7 (42.9%)`** across **all three profiles** (`offline`, `42 ms`, and `16 ms` at `13.57 ms` mean latency).
+- **`qristal-bench gict-analyze` (`V5-H`, ISO Byte-Mode $\mathbb{F}_2$-Affine Map $q(p) = a \oplus L p$)**: Verifies exact $\mathbb{F}_2$-affine linearity across all `1,369` modules, exact `0.000000` silence probability on fixed-header/pad-inconsistent patches (`0 / 4,000` empirical), exact $2^{-5} = 0.031250$ silence probability on rank-5 payload micro-patches (`0.036250` empirical over `4,000` trials), `4 / 4` MDS Spatial Witness blocks on every localized single-facet pleat, and `100.0%` end-to-end `BlockSchurQuotientSolver` recovery.

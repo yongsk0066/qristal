@@ -584,6 +584,53 @@ pub fn decode_rs_block_soft(
     bit_llrs: &[f32],
     allow_osd: bool,
 ) -> Option<RsBlockOutcome> {
+    decode_rs_block_soft_with_ledger(
+        block,
+        ec_count,
+        erasures,
+        reliabilities,
+        weak_masks,
+        bit_llrs,
+        allow_osd,
+        None,
+    )
+}
+
+pub fn decode_rs_block_soft_with_ledger(
+    block: &[u8],
+    ec_count: usize,
+    erasures: &[u8],
+    reliabilities: &[f32],
+    weak_masks: &[u8],
+    bit_llrs: &[f32],
+    allow_osd: bool,
+    ledger: Option<&qristal_hal::VerificationLedger>,
+) -> Option<RsBlockOutcome> {
+    decode_rs_block_bounded_distance(
+        block,
+        ec_count,
+        erasures,
+        reliabilities,
+        weak_masks,
+        bit_llrs,
+        allow_osd,
+    )
+    .or_else(|| decode_rs_block_adaptive_rescue(block, ec_count, bit_llrs, allow_osd, ledger))
+}
+
+/// Phase A of Two-Phase Multi-Block GICT Decoding:
+/// Runs strictly deterministic bounded-distance & erasure stages (`zero-syndrome`, `berlekamp-massey`,
+/// `erasure-forney`, `GMD`, `chase-ii`, `hybrid-chase-erasure`) with ZERO adaptive GF(2) nullspace
+/// construction and ZERO `VerificationLedger` probability mass consumption.
+pub fn decode_rs_block_bounded_distance(
+    block: &[u8],
+    ec_count: usize,
+    erasures: &[u8],
+    reliabilities: &[f32],
+    weak_masks: &[u8],
+    _bit_llrs: &[f32],
+    allow_osd: bool,
+) -> Option<RsBlockOutcome> {
     let block_len = block.len();
     if block_len == 0 || ec_count == 0 || ec_count >= block_len || block_len > 255 || ec_count > 68
     {
@@ -802,11 +849,34 @@ pub fn decode_rs_block_soft(
         }
     }
 
+    None
+}
+
+/// Phase B of Two-Phase Multi-Block GICT Decoding:
+/// Invokes adaptive GF(2) bit-level nullspace and `OSD-2` recovery ONLY after Phase A has verified
+/// that the overall multi-block symbol has `<= max_heavy_rescues` failing blocks.
+pub fn decode_rs_block_adaptive_rescue(
+    block: &[u8],
+    ec_count: usize,
+    bit_llrs: &[f32],
+    allow_osd: bool,
+    ledger: Option<&qristal_hal::VerificationLedger>,
+) -> Option<RsBlockOutcome> {
+    let block_len = block.len();
+    if block_len == 0 || ec_count == 0 || ec_count >= block_len || block_len > 255 || ec_count > 68
+    {
+        return None;
+    }
+    let mut corrected = vec![0u8; block_len];
+    let count_diff =
+        |a: &[u8], b: &[u8]| -> usize { a.iter().zip(b.iter()).filter(|&(x, y)| x != y).count() };
+
     if bit_llrs.len() >= block_len * 8
-        && crate::binary_nullspace::try_rs_binary_nullspace_block(
+        && crate::binary_nullspace::try_rs_binary_nullspace_block_with_ledger(
             block,
             ec_count,
             &bit_llrs[..block_len * 8],
+            ledger,
             &mut corrected,
         )
     {

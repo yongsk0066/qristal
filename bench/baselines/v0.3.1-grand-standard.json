@@ -1,0 +1,2349 @@
+{
+  "schemaVersion": 1,
+  "tier": "standard",
+  "deadlineMs": 0,
+  "wallClockSeconds": 470.5,
+  "totalEvaluatedFrames": 20689,
+  "uniqueDeduplicatedSourceHashes": 5089,
+  "shardLocks": {
+    "broken104Sha256": "6ce9278d6db1621764069e425c5c2d8d41dbd98f4c44b6a8b2e744e3b2fbe55d",
+    "qsdTiersSha256": "97d2044aeb1843ef99e573cdabd77aadd298e3e27204964986c92a6125a3a1fe",
+    "qsdLaddersSha256": "0c5274427a3a0f3012b473098e64e72cb0634489075fdcec5355e0ed385dd07d",
+    "qrDn10TestSha256": "38d768acf17a4c6b544940c4e6ed24242c097aef8814f2aeb71cf8096399deed",
+    "qrDn10SourcePayloadsSha256": "fc8de97daa6bd03171e1801a1268baac5b6b69027ecd3995905962418dcda7d2"
+  },
+  "ratchetPassed": true,
+  "qristalSummary": {
+    "allFalsePositives": 0,
+    "allFprUpper95Pct": 100,
+    "allNegatives": 0,
+    "categories": {
+      "broken-qr-104:checkable-26": {
+        "allFalsePositives": 0,
+        "allNegatives": 0,
+        "duplicateOrExtraEmissions": 0,
+        "expectedInstances": 26,
+        "exploratoryDiscoveries": 0,
+        "exploratoryItems": 0,
+        "localizationBoxesHit": 0,
+        "localizationBoxesTotal": 0,
+        "matchedInstances": 19,
+        "misdecodes": 0,
+        "polygonMatchedInstances": 19,
+        "strictFalsePositives": 0,
+        "strictNegatives": 0,
+        "tamperHallucinations": 0,
+        "tamperItems": 0,
+        "totalItems": 26,
+        "unreachedItems": 0
+      },
+      "broken-qr-104:exploratory-unsolved-78": {
+        "allFalsePositives": 0,
+        "allNegatives": 0,
+        "duplicateOrExtraEmissions": 0,
+        "expectedInstances": 0,
+        "exploratoryDiscoveries": 16,
+        "exploratoryItems": 78,
+        "localizationBoxesHit": 0,
+        "localizationBoxesTotal": 0,
+        "matchedInstances": 0,
+        "misdecodes": 0,
+        "polygonMatchedInstances": 0,
+        "strictFalsePositives": 0,
+        "strictNegatives": 0,
+        "tamperHallucinations": 0,
+        "tamperItems": 0,
+        "totalItems": 78,
+        "unreachedItems": 0
+      },
+      "qr-dn1.0:extracted_one": {
+        "allFalsePositives": 0,
+        "allNegatives": 0,
+        "duplicateOrExtraEmissions": 0,
+        "expectedInstances": 750,
+        "exploratoryDiscoveries": 0,
+        "exploratoryItems": 0,
+        "localizationBoxesHit": 0,
+        "localizationBoxesTotal": 0,
+        "matchedInstances": 156,
+        "misdecodes": 0,
+        "polygonMatchedInstances": 156,
+        "strictFalsePositives": 0,
+        "strictNegatives": 0,
+        "tamperHallucinations": 0,
+        "tamperItems": 0,
+        "totalItems": 750,
+        "unreachedItems": 0
+      },
+      "qr-dn1.0:extracted_quad": {
+        "allFalsePositives": 0,
+        "allNegatives": 0,
+        "duplicateOrExtraEmissions": 0,
+        "expectedInstances": 750,
+        "exploratoryDiscoveries": 0,
+        "exploratoryItems": 0,
+        "localizationBoxesHit": 0,
+        "localizationBoxesTotal": 0,
+        "matchedInstances": 364,
+        "misdecodes": 0,
+        "polygonMatchedInstances": 364,
+        "strictFalsePositives": 0,
+        "strictNegatives": 0,
+        "tamperHallucinations": 0,
+        "tamperItems": 0,
+        "totalItems": 750,
+        "unreachedItems": 0
+      },
+      "qr-dn1.0:extracted_voted": {
+        "allFalsePositives": 0,
+        "allNegatives": 0,
+        "duplicateOrExtraEmissions": 0,
+        "expectedInstances": 750,
+        "exploratoryDiscoveries": 0,
+        "exploratoryItems": 0,
+        "localizationBoxesHit": 0,
+        "localizationBoxesTotal": 0,
+        "matchedInstances": 400,
+        "misdecodes": 0,
+        "polygonMatchedInstances": 400,
+        "strictFalsePositives": 0,
+        "strictNegatives": 0,
+        "tamperHallucinations": 0,
+        "tamperItems": 0,
+        "totalItems": 750,
+        "unreachedItems": 0
+      },
+      "qsd-ladders-1280:blur": {
+        "allFalsePositives": 0,
+        "allNegatives": 0,
+        "duplicateOrExtraEmissions": 0,
+        "expectedInstances": 96,
+        "exploratoryDiscoveries": 0,
+        "exploratoryItems": 0,
+        "localizationBoxesHit": 0,
+        "localizationBoxesTotal": 0,
+        "matchedInstances": 68,
+        "misdecodes": 0,
+        "polygonMatchedInstances": 68,
+        "strictFalsePositives": 0,
+        "strictNegatives": 0,
+        "tamperHallucinations": 0,
+        "tamperItems": 0,
+        "totalItems": 96,
+        "unreachedItems": 0
+      },
+      "qsd-ladders-1280:colors": {
+        "allFalsePositives": 0,
+        "allNegatives": 0,
+        "duplicateOrExtraEmissions": 0,
+        "expectedInstances": 16,
+        "exploratoryDiscoveries": 0,
+        "exploratoryItems": 0,
+        "localizationBoxesHit": 0,
+        "localizationBoxesTotal": 0,
+        "matchedInstances": 16,
+        "misdecodes": 0,
+        "polygonMatchedInstances": 16,
+        "strictFalsePositives": 0,
+        "strictNegatives": 0,
+        "tamperHallucinations": 0,
+        "tamperItems": 0,
+        "totalItems": 16,
+        "unreachedItems": 0
+      },
+      "qsd-ladders-1280:contrast": {
+        "allFalsePositives": 0,
+        "allNegatives": 0,
+        "duplicateOrExtraEmissions": 0,
+        "expectedInstances": 104,
+        "exploratoryDiscoveries": 0,
+        "exploratoryItems": 0,
+        "localizationBoxesHit": 0,
+        "localizationBoxesTotal": 0,
+        "matchedInstances": 96,
+        "misdecodes": 0,
+        "polygonMatchedInstances": 96,
+        "strictFalsePositives": 0,
+        "strictNegatives": 0,
+        "tamperHallucinations": 0,
+        "tamperItems": 0,
+        "totalItems": 104,
+        "unreachedItems": 0
+      },
+      "qsd-ladders-1280:corner": {
+        "allFalsePositives": 0,
+        "allNegatives": 0,
+        "duplicateOrExtraEmissions": 0,
+        "expectedInstances": 61,
+        "exploratoryDiscoveries": 0,
+        "exploratoryItems": 0,
+        "localizationBoxesHit": 0,
+        "localizationBoxesTotal": 0,
+        "matchedInstances": 60,
+        "misdecodes": 0,
+        "polygonMatchedInstances": 60,
+        "strictFalsePositives": 0,
+        "strictNegatives": 0,
+        "tamperHallucinations": 0,
+        "tamperItems": 0,
+        "totalItems": 61,
+        "unreachedItems": 0
+      },
+      "qsd-ladders-1280:curve": {
+        "allFalsePositives": 0,
+        "allNegatives": 0,
+        "duplicateOrExtraEmissions": 0,
+        "expectedInstances": 80,
+        "exploratoryDiscoveries": 0,
+        "exploratoryItems": 0,
+        "localizationBoxesHit": 0,
+        "localizationBoxesTotal": 0,
+        "matchedInstances": 80,
+        "misdecodes": 0,
+        "polygonMatchedInstances": 80,
+        "strictFalsePositives": 0,
+        "strictNegatives": 0,
+        "tamperHallucinations": 0,
+        "tamperItems": 0,
+        "totalItems": 80,
+        "unreachedItems": 0
+      },
+      "qsd-ladders-1280:damage": {
+        "allFalsePositives": 0,
+        "allNegatives": 0,
+        "duplicateOrExtraEmissions": 0,
+        "expectedInstances": 74,
+        "exploratoryDiscoveries": 0,
+        "exploratoryItems": 0,
+        "localizationBoxesHit": 0,
+        "localizationBoxesTotal": 0,
+        "matchedInstances": 39,
+        "misdecodes": 0,
+        "polygonMatchedInstances": 39,
+        "strictFalsePositives": 0,
+        "strictNegatives": 0,
+        "tamperHallucinations": 0,
+        "tamperItems": 0,
+        "totalItems": 74,
+        "unreachedItems": 0
+      },
+      "qsd-ladders-1280:dots": {
+        "allFalsePositives": 0,
+        "allNegatives": 0,
+        "duplicateOrExtraEmissions": 0,
+        "expectedInstances": 64,
+        "exploratoryDiscoveries": 0,
+        "exploratoryItems": 0,
+        "localizationBoxesHit": 0,
+        "localizationBoxesTotal": 0,
+        "matchedInstances": 64,
+        "misdecodes": 0,
+        "polygonMatchedInstances": 64,
+        "strictFalsePositives": 0,
+        "strictNegatives": 0,
+        "tamperHallucinations": 0,
+        "tamperItems": 0,
+        "totalItems": 64,
+        "unreachedItems": 0
+      },
+      "qsd-ladders-1280:glare": {
+        "allFalsePositives": 0,
+        "allNegatives": 0,
+        "duplicateOrExtraEmissions": 0,
+        "expectedInstances": 80,
+        "exploratoryDiscoveries": 0,
+        "exploratoryItems": 0,
+        "localizationBoxesHit": 0,
+        "localizationBoxesTotal": 0,
+        "matchedInstances": 64,
+        "misdecodes": 0,
+        "polygonMatchedInstances": 64,
+        "strictFalsePositives": 0,
+        "strictNegatives": 0,
+        "tamperHallucinations": 0,
+        "tamperItems": 0,
+        "totalItems": 80,
+        "unreachedItems": 0
+      },
+      "qsd-ladders-1280:jpeg": {
+        "allFalsePositives": 0,
+        "allNegatives": 0,
+        "duplicateOrExtraEmissions": 0,
+        "expectedInstances": 72,
+        "exploratoryDiscoveries": 0,
+        "exploratoryItems": 0,
+        "localizationBoxesHit": 0,
+        "localizationBoxesTotal": 0,
+        "matchedInstances": 72,
+        "misdecodes": 0,
+        "polygonMatchedInstances": 72,
+        "strictFalsePositives": 0,
+        "strictNegatives": 0,
+        "tamperHallucinations": 0,
+        "tamperItems": 0,
+        "totalItems": 72,
+        "unreachedItems": 0
+      },
+      "qsd-ladders-1280:motion": {
+        "allFalsePositives": 0,
+        "allNegatives": 0,
+        "duplicateOrExtraEmissions": 0,
+        "expectedInstances": 80,
+        "exploratoryDiscoveries": 0,
+        "exploratoryItems": 0,
+        "localizationBoxesHit": 0,
+        "localizationBoxesTotal": 0,
+        "matchedInstances": 64,
+        "misdecodes": 0,
+        "polygonMatchedInstances": 64,
+        "strictFalsePositives": 0,
+        "strictNegatives": 0,
+        "tamperHallucinations": 0,
+        "tamperItems": 0,
+        "totalItems": 80,
+        "unreachedItems": 0
+      },
+      "qsd-ladders-1280:noise": {
+        "allFalsePositives": 0,
+        "allNegatives": 0,
+        "duplicateOrExtraEmissions": 0,
+        "expectedInstances": 72,
+        "exploratoryDiscoveries": 0,
+        "exploratoryItems": 0,
+        "localizationBoxesHit": 0,
+        "localizationBoxesTotal": 0,
+        "matchedInstances": 72,
+        "misdecodes": 0,
+        "polygonMatchedInstances": 72,
+        "strictFalsePositives": 0,
+        "strictNegatives": 0,
+        "tamperHallucinations": 0,
+        "tamperItems": 0,
+        "totalItems": 72,
+        "unreachedItems": 0
+      },
+      "qsd-ladders-1280:quiet": {
+        "allFalsePositives": 0,
+        "allNegatives": 0,
+        "duplicateOrExtraEmissions": 0,
+        "expectedInstances": 56,
+        "exploratoryDiscoveries": 0,
+        "exploratoryItems": 0,
+        "localizationBoxesHit": 0,
+        "localizationBoxesTotal": 0,
+        "matchedInstances": 50,
+        "misdecodes": 0,
+        "polygonMatchedInstances": 50,
+        "strictFalsePositives": 0,
+        "strictNegatives": 0,
+        "tamperHallucinations": 0,
+        "tamperItems": 0,
+        "totalItems": 56,
+        "unreachedItems": 0
+      },
+      "qsd-ladders-1280:shadow": {
+        "allFalsePositives": 0,
+        "allNegatives": 0,
+        "duplicateOrExtraEmissions": 0,
+        "expectedInstances": 64,
+        "exploratoryDiscoveries": 0,
+        "exploratoryItems": 0,
+        "localizationBoxesHit": 0,
+        "localizationBoxesTotal": 0,
+        "matchedInstances": 62,
+        "misdecodes": 0,
+        "polygonMatchedInstances": 62,
+        "strictFalsePositives": 0,
+        "strictNegatives": 0,
+        "tamperHallucinations": 0,
+        "tamperItems": 0,
+        "totalItems": 64,
+        "unreachedItems": 0
+      },
+      "qsd-ladders-1280:size": {
+        "allFalsePositives": 0,
+        "allNegatives": 0,
+        "duplicateOrExtraEmissions": 0,
+        "expectedInstances": 112,
+        "exploratoryDiscoveries": 0,
+        "exploratoryItems": 0,
+        "localizationBoxesHit": 0,
+        "localizationBoxesTotal": 0,
+        "matchedInstances": 90,
+        "misdecodes": 0,
+        "polygonMatchedInstances": 90,
+        "strictFalsePositives": 0,
+        "strictNegatives": 0,
+        "tamperHallucinations": 0,
+        "tamperItems": 0,
+        "totalItems": 112,
+        "unreachedItems": 0
+      },
+      "qsd-ladders-1280:tilt": {
+        "allFalsePositives": 0,
+        "allNegatives": 0,
+        "duplicateOrExtraEmissions": 0,
+        "expectedInstances": 88,
+        "exploratoryDiscoveries": 0,
+        "exploratoryItems": 0,
+        "localizationBoxesHit": 0,
+        "localizationBoxesTotal": 0,
+        "matchedInstances": 87,
+        "misdecodes": 0,
+        "polygonMatchedInstances": 87,
+        "strictFalsePositives": 0,
+        "strictNegatives": 0,
+        "tamperHallucinations": 0,
+        "tamperItems": 0,
+        "totalItems": 88,
+        "unreachedItems": 0
+      },
+      "qsd-ladders-1280:version": {
+        "allFalsePositives": 0,
+        "allNegatives": 0,
+        "duplicateOrExtraEmissions": 0,
+        "expectedInstances": 120,
+        "exploratoryDiscoveries": 0,
+        "exploratoryItems": 0,
+        "localizationBoxesHit": 0,
+        "localizationBoxesTotal": 0,
+        "matchedInstances": 82,
+        "misdecodes": 0,
+        "polygonMatchedInstances": 82,
+        "strictFalsePositives": 0,
+        "strictNegatives": 0,
+        "tamperHallucinations": 0,
+        "tamperItems": 0,
+        "totalItems": 120,
+        "unreachedItems": 0
+      },
+      "qsd-ladders-1280:version_big": {
+        "allFalsePositives": 0,
+        "allNegatives": 0,
+        "duplicateOrExtraEmissions": 0,
+        "expectedInstances": 96,
+        "exploratoryDiscoveries": 0,
+        "exploratoryItems": 0,
+        "localizationBoxesHit": 0,
+        "localizationBoxesTotal": 0,
+        "matchedInstances": 96,
+        "misdecodes": 0,
+        "polygonMatchedInstances": 96,
+        "strictFalsePositives": 0,
+        "strictNegatives": 0,
+        "tamperHallucinations": 0,
+        "tamperItems": 0,
+        "totalItems": 96,
+        "unreachedItems": 0
+      },
+      "qsd-tiers:scale_1280px_clean": {
+        "allFalsePositives": 0,
+        "allNegatives": 0,
+        "duplicateOrExtraEmissions": 0,
+        "expectedInstances": 200,
+        "exploratoryDiscoveries": 0,
+        "exploratoryItems": 0,
+        "localizationBoxesHit": 0,
+        "localizationBoxesTotal": 0,
+        "matchedInstances": 200,
+        "misdecodes": 0,
+        "polygonMatchedInstances": 200,
+        "strictFalsePositives": 0,
+        "strictNegatives": 0,
+        "tamperHallucinations": 0,
+        "tamperItems": 0,
+        "totalItems": 200,
+        "unreachedItems": 0
+      },
+      "qsd-tiers:scale_1280px_everyday": {
+        "allFalsePositives": 0,
+        "allNegatives": 0,
+        "duplicateOrExtraEmissions": 0,
+        "expectedInstances": 600,
+        "exploratoryDiscoveries": 0,
+        "exploratoryItems": 0,
+        "localizationBoxesHit": 0,
+        "localizationBoxesTotal": 0,
+        "matchedInstances": 599,
+        "misdecodes": 0,
+        "polygonMatchedInstances": 599,
+        "strictFalsePositives": 0,
+        "strictNegatives": 0,
+        "tamperHallucinations": 0,
+        "tamperItems": 0,
+        "totalItems": 600,
+        "unreachedItems": 0
+      },
+      "qsd-tiers:scale_1280px_tough": {
+        "allFalsePositives": 0,
+        "allNegatives": 0,
+        "duplicateOrExtraEmissions": 0,
+        "expectedInstances": 600,
+        "exploratoryDiscoveries": 0,
+        "exploratoryItems": 0,
+        "localizationBoxesHit": 0,
+        "localizationBoxesTotal": 0,
+        "matchedInstances": 538,
+        "misdecodes": 0,
+        "polygonMatchedInstances": 538,
+        "strictFalsePositives": 0,
+        "strictNegatives": 0,
+        "tamperHallucinations": 0,
+        "tamperItems": 0,
+        "totalItems": 600,
+        "unreachedItems": 0
+      },
+      "qsd-tiers:scale_1920px_clean": {
+        "allFalsePositives": 0,
+        "allNegatives": 0,
+        "duplicateOrExtraEmissions": 0,
+        "expectedInstances": 200,
+        "exploratoryDiscoveries": 0,
+        "exploratoryItems": 0,
+        "localizationBoxesHit": 0,
+        "localizationBoxesTotal": 0,
+        "matchedInstances": 197,
+        "misdecodes": 0,
+        "polygonMatchedInstances": 197,
+        "strictFalsePositives": 0,
+        "strictNegatives": 0,
+        "tamperHallucinations": 0,
+        "tamperItems": 0,
+        "totalItems": 200,
+        "unreachedItems": 0
+      },
+      "qsd-tiers:scale_1920px_everyday": {
+        "allFalsePositives": 0,
+        "allNegatives": 0,
+        "duplicateOrExtraEmissions": 0,
+        "expectedInstances": 600,
+        "exploratoryDiscoveries": 0,
+        "exploratoryItems": 0,
+        "localizationBoxesHit": 0,
+        "localizationBoxesTotal": 0,
+        "matchedInstances": 598,
+        "misdecodes": 0,
+        "polygonMatchedInstances": 598,
+        "strictFalsePositives": 0,
+        "strictNegatives": 0,
+        "tamperHallucinations": 0,
+        "tamperItems": 0,
+        "totalItems": 600,
+        "unreachedItems": 0
+      },
+      "qsd-tiers:scale_1920px_tough": {
+        "allFalsePositives": 0,
+        "allNegatives": 0,
+        "duplicateOrExtraEmissions": 0,
+        "expectedInstances": 600,
+        "exploratoryDiscoveries": 0,
+        "exploratoryItems": 0,
+        "localizationBoxesHit": 0,
+        "localizationBoxesTotal": 0,
+        "matchedInstances": 539,
+        "misdecodes": 0,
+        "polygonMatchedInstances": 539,
+        "strictFalsePositives": 0,
+        "strictNegatives": 0,
+        "tamperHallucinations": 0,
+        "tamperItems": 0,
+        "totalItems": 600,
+        "unreachedItems": 0
+      },
+      "qsd-tiers:scale_224px_clean": {
+        "allFalsePositives": 0,
+        "allNegatives": 0,
+        "duplicateOrExtraEmissions": 0,
+        "expectedInstances": 200,
+        "exploratoryDiscoveries": 0,
+        "exploratoryItems": 0,
+        "localizationBoxesHit": 0,
+        "localizationBoxesTotal": 0,
+        "matchedInstances": 195,
+        "misdecodes": 0,
+        "polygonMatchedInstances": 195,
+        "strictFalsePositives": 0,
+        "strictNegatives": 0,
+        "tamperHallucinations": 0,
+        "tamperItems": 0,
+        "totalItems": 200,
+        "unreachedItems": 0
+      },
+      "qsd-tiers:scale_224px_everyday": {
+        "allFalsePositives": 0,
+        "allNegatives": 0,
+        "duplicateOrExtraEmissions": 0,
+        "expectedInstances": 600,
+        "exploratoryDiscoveries": 0,
+        "exploratoryItems": 0,
+        "localizationBoxesHit": 0,
+        "localizationBoxesTotal": 0,
+        "matchedInstances": 40,
+        "misdecodes": 0,
+        "polygonMatchedInstances": 40,
+        "strictFalsePositives": 0,
+        "strictNegatives": 0,
+        "tamperHallucinations": 0,
+        "tamperItems": 0,
+        "totalItems": 600,
+        "unreachedItems": 0
+      },
+      "qsd-tiers:scale_224px_tough": {
+        "allFalsePositives": 0,
+        "allNegatives": 0,
+        "duplicateOrExtraEmissions": 0,
+        "expectedInstances": 600,
+        "exploratoryDiscoveries": 0,
+        "exploratoryItems": 0,
+        "localizationBoxesHit": 0,
+        "localizationBoxesTotal": 0,
+        "matchedInstances": 0,
+        "misdecodes": 0,
+        "polygonMatchedInstances": 0,
+        "strictFalsePositives": 0,
+        "strictNegatives": 0,
+        "tamperHallucinations": 0,
+        "tamperItems": 0,
+        "totalItems": 600,
+        "unreachedItems": 0
+      },
+      "qsd-tiers:scale_320px_clean": {
+        "allFalsePositives": 0,
+        "allNegatives": 0,
+        "duplicateOrExtraEmissions": 0,
+        "expectedInstances": 200,
+        "exploratoryDiscoveries": 0,
+        "exploratoryItems": 0,
+        "localizationBoxesHit": 0,
+        "localizationBoxesTotal": 0,
+        "matchedInstances": 200,
+        "misdecodes": 0,
+        "polygonMatchedInstances": 200,
+        "strictFalsePositives": 0,
+        "strictNegatives": 0,
+        "tamperHallucinations": 0,
+        "tamperItems": 0,
+        "totalItems": 200,
+        "unreachedItems": 0
+      },
+      "qsd-tiers:scale_320px_everyday": {
+        "allFalsePositives": 0,
+        "allNegatives": 0,
+        "duplicateOrExtraEmissions": 0,
+        "expectedInstances": 600,
+        "exploratoryDiscoveries": 0,
+        "exploratoryItems": 0,
+        "localizationBoxesHit": 0,
+        "localizationBoxesTotal": 0,
+        "matchedInstances": 341,
+        "misdecodes": 0,
+        "polygonMatchedInstances": 341,
+        "strictFalsePositives": 0,
+        "strictNegatives": 0,
+        "tamperHallucinations": 0,
+        "tamperItems": 0,
+        "totalItems": 600,
+        "unreachedItems": 0
+      },
+      "qsd-tiers:scale_320px_tough": {
+        "allFalsePositives": 0,
+        "allNegatives": 0,
+        "duplicateOrExtraEmissions": 0,
+        "expectedInstances": 600,
+        "exploratoryDiscoveries": 0,
+        "exploratoryItems": 0,
+        "localizationBoxesHit": 0,
+        "localizationBoxesTotal": 0,
+        "matchedInstances": 11,
+        "misdecodes": 0,
+        "polygonMatchedInstances": 11,
+        "strictFalsePositives": 0,
+        "strictNegatives": 0,
+        "tamperHallucinations": 0,
+        "tamperItems": 0,
+        "totalItems": 600,
+        "unreachedItems": 0
+      },
+      "qsd-tiers:scale_640px_clean": {
+        "allFalsePositives": 0,
+        "allNegatives": 0,
+        "duplicateOrExtraEmissions": 0,
+        "expectedInstances": 200,
+        "exploratoryDiscoveries": 0,
+        "exploratoryItems": 0,
+        "localizationBoxesHit": 0,
+        "localizationBoxesTotal": 0,
+        "matchedInstances": 200,
+        "misdecodes": 0,
+        "polygonMatchedInstances": 200,
+        "strictFalsePositives": 0,
+        "strictNegatives": 0,
+        "tamperHallucinations": 0,
+        "tamperItems": 0,
+        "totalItems": 200,
+        "unreachedItems": 0
+      },
+      "qsd-tiers:scale_640px_everyday": {
+        "allFalsePositives": 0,
+        "allNegatives": 0,
+        "duplicateOrExtraEmissions": 0,
+        "expectedInstances": 600,
+        "exploratoryDiscoveries": 0,
+        "exploratoryItems": 0,
+        "localizationBoxesHit": 0,
+        "localizationBoxesTotal": 0,
+        "matchedInstances": 600,
+        "misdecodes": 0,
+        "polygonMatchedInstances": 600,
+        "strictFalsePositives": 0,
+        "strictNegatives": 0,
+        "tamperHallucinations": 0,
+        "tamperItems": 0,
+        "totalItems": 600,
+        "unreachedItems": 0
+      },
+      "qsd-tiers:scale_640px_tough": {
+        "allFalsePositives": 0,
+        "allNegatives": 0,
+        "duplicateOrExtraEmissions": 0,
+        "expectedInstances": 600,
+        "exploratoryDiscoveries": 0,
+        "exploratoryItems": 0,
+        "localizationBoxesHit": 0,
+        "localizationBoxesTotal": 0,
+        "matchedInstances": 414,
+        "misdecodes": 0,
+        "polygonMatchedInstances": 414,
+        "strictFalsePositives": 0,
+        "strictNegatives": 0,
+        "tamperHallucinations": 0,
+        "tamperItems": 0,
+        "totalItems": 600,
+        "unreachedItems": 0
+      }
+    },
+    "clusterCount": 1561,
+    "clusterLower95Pct": 67.13507533097516,
+    "clusterMeanRecallPct": 68.239812184399,
+    "duplicateOrExtraEmissions": 0,
+    "engineId": "qristal-native",
+    "exploratoryDiscoveries": 16,
+    "exploratoryItems": 78,
+    "hasPolygonLocalization": true,
+    "isolatedMedianP50Ms": null,
+    "isolatedMedianP95Ms": null,
+    "matchedPositiveInstances": 6773,
+    "misdecodes": 0,
+    "positiveRecallPct": 63.829987748562814,
+    "strictFalsePositives": 0,
+    "strictFprUpper95Pct": 100,
+    "strictNegatives": 0,
+    "suites": {
+      "broken-qr-104": {
+        "allFalsePositives": 0,
+        "allNegatives": 0,
+        "duplicateOrExtraEmissions": 0,
+        "expectedInstances": 26,
+        "exploratoryDiscoveries": 16,
+        "exploratoryItems": 78,
+        "localizationBoxesHit": 0,
+        "localizationBoxesTotal": 0,
+        "matchedInstances": 19,
+        "misdecodes": 0,
+        "polygonMatchedInstances": 19,
+        "strictFalsePositives": 0,
+        "strictNegatives": 0,
+        "tamperHallucinations": 0,
+        "tamperItems": 0,
+        "totalItems": 104,
+        "unreachedItems": 0
+      },
+      "qr-dn1.0": {
+        "allFalsePositives": 0,
+        "allNegatives": 0,
+        "duplicateOrExtraEmissions": 0,
+        "expectedInstances": 2250,
+        "exploratoryDiscoveries": 0,
+        "exploratoryItems": 0,
+        "localizationBoxesHit": 0,
+        "localizationBoxesTotal": 0,
+        "matchedInstances": 920,
+        "misdecodes": 0,
+        "polygonMatchedInstances": 920,
+        "strictFalsePositives": 0,
+        "strictNegatives": 0,
+        "tamperHallucinations": 0,
+        "tamperItems": 0,
+        "totalItems": 2250,
+        "unreachedItems": 0
+      },
+      "qsd-ladders-1280": {
+        "allFalsePositives": 0,
+        "allNegatives": 0,
+        "duplicateOrExtraEmissions": 0,
+        "expectedInstances": 1335,
+        "exploratoryDiscoveries": 0,
+        "exploratoryItems": 0,
+        "localizationBoxesHit": 0,
+        "localizationBoxesTotal": 0,
+        "matchedInstances": 1162,
+        "misdecodes": 0,
+        "polygonMatchedInstances": 1162,
+        "strictFalsePositives": 0,
+        "strictNegatives": 0,
+        "tamperHallucinations": 0,
+        "tamperItems": 0,
+        "totalItems": 1335,
+        "unreachedItems": 0
+      },
+      "qsd-tiers": {
+        "allFalsePositives": 0,
+        "allNegatives": 0,
+        "duplicateOrExtraEmissions": 0,
+        "expectedInstances": 7000,
+        "exploratoryDiscoveries": 0,
+        "exploratoryItems": 0,
+        "localizationBoxesHit": 0,
+        "localizationBoxesTotal": 0,
+        "matchedInstances": 4672,
+        "misdecodes": 0,
+        "polygonMatchedInstances": 4672,
+        "strictFalsePositives": 0,
+        "strictNegatives": 0,
+        "tamperHallucinations": 0,
+        "tamperItems": 0,
+        "totalItems": 7000,
+        "unreachedItems": 0
+      }
+    },
+    "tamperHallucinations": 0,
+    "tamperItems": 0,
+    "throughputMeanMs": 194.27749148657492,
+    "throughputP50Ms": 38.0623,
+    "throughputP95Ms": 657.23454,
+    "totalItems": 10689,
+    "totalPositiveInstances": 10611,
+    "unreachedItems": 0
+  },
+  "headToHeadQrScanDifficulty": {
+    "tiersDenominatorPerScale": 1400,
+    "qristalTiersByScale": {
+      "224": 235,
+      "320": 552,
+      "640": 1214,
+      "1280": 1337,
+      "1920": 1334
+    },
+    "laddersDenominator1280": 1335,
+    "qristalLaddersTotal1280": 1162,
+    "qristalLaddersByFactor1280": {
+      "blur": {
+        "matched": 68,
+        "total": 96
+      },
+      "colors": {
+        "matched": 16,
+        "total": 16
+      },
+      "contrast": {
+        "matched": 96,
+        "total": 104
+      },
+      "corner": {
+        "matched": 60,
+        "total": 61
+      },
+      "curve": {
+        "matched": 80,
+        "total": 80
+      },
+      "damage": {
+        "matched": 39,
+        "total": 74
+      },
+      "dots": {
+        "matched": 64,
+        "total": 64
+      },
+      "glare": {
+        "matched": 64,
+        "total": 80
+      },
+      "jpeg": {
+        "matched": 72,
+        "total": 72
+      },
+      "motion": {
+        "matched": 64,
+        "total": 80
+      },
+      "noise": {
+        "matched": 72,
+        "total": 72
+      },
+      "quiet": {
+        "matched": 50,
+        "total": 56
+      },
+      "shadow": {
+        "matched": 62,
+        "total": 64
+      },
+      "size": {
+        "matched": 90,
+        "total": 112
+      },
+      "tilt": {
+        "matched": 87,
+        "total": 88
+      },
+      "version": {
+        "matched": 82,
+        "total": 120
+      },
+      "version_big": {
+        "matched": 96,
+        "total": 96
+      }
+    },
+    "embedded8Scanners": {
+      "hms-scankit": {
+        "tiersByScale": {
+          "224": 234,
+          "320": 589,
+          "640": 1249,
+          "1280": 1364,
+          "1920": 1367
+        },
+        "laddersTotal": 1158,
+        "laddersByFactor": {
+          "size": 99,
+          "version": 96,
+          "blur": 79,
+          "contrast": 90,
+          "tilt": 82,
+          "curve": 80,
+          "damage": 31,
+          "corner": 34,
+          "glare": 65,
+          "shadow": 64,
+          "noise": 72,
+          "jpeg": 72,
+          "quiet": 56,
+          "motion": 66,
+          "colors": 16,
+          "dots": 60,
+          "version_big": 96
+        }
+      },
+      "mlkit-gms": {
+        "tiersByScale": {
+          "224": 148,
+          "320": 431,
+          "640": 1144,
+          "1280": 1347,
+          "1920": 1365
+        },
+        "laddersTotal": 1069,
+        "laddersByFactor": {
+          "size": 87,
+          "version": 81,
+          "blur": 63,
+          "contrast": 82,
+          "tilt": 83,
+          "curve": 80,
+          "damage": 22,
+          "corner": 31,
+          "glare": 64,
+          "shadow": 49,
+          "noise": 72,
+          "jpeg": 72,
+          "quiet": 48,
+          "motion": 61,
+          "colors": 16,
+          "dots": 62,
+          "version_big": 96
+        }
+      },
+      "apple-vision": {
+        "tiersByScale": {
+          "224": 73,
+          "320": 321,
+          "640": 1065,
+          "1280": 1323,
+          "1920": 1341
+        },
+        "laddersTotal": 1101,
+        "laddersByFactor": {
+          "size": 82,
+          "version": 95,
+          "blur": 76,
+          "contrast": 98,
+          "tilt": 63,
+          "curve": 80,
+          "damage": 30,
+          "corner": 14,
+          "glare": 65,
+          "shadow": 62,
+          "noise": 72,
+          "jpeg": 72,
+          "quiet": 56,
+          "motion": 64,
+          "colors": 16,
+          "dots": 60,
+          "version_big": 96
+        }
+      },
+      "wechat": {
+        "tiersByScale": {
+          "224": 239,
+          "320": 609,
+          "640": 1307,
+          "1280": 1346,
+          "1920": 1335
+        },
+        "laddersTotal": 1071,
+        "laddersByFactor": {
+          "size": 92,
+          "version": 104,
+          "blur": 74,
+          "contrast": 83,
+          "tilt": 48,
+          "curve": 79,
+          "damage": 31,
+          "corner": 15,
+          "glare": 64,
+          "shadow": 53,
+          "noise": 71,
+          "jpeg": 72,
+          "quiet": 54,
+          "motion": 64,
+          "colors": 16,
+          "dots": 58,
+          "version_big": 93
+        }
+      },
+      "zxing-cpp": {
+        "tiersByScale": {
+          "224": 104,
+          "320": 358,
+          "640": 1071,
+          "1280": 1301,
+          "1920": 1303
+        },
+        "laddersTotal": 1072,
+        "laddersByFactor": {
+          "size": 88,
+          "version": 98,
+          "blur": 66,
+          "contrast": 88,
+          "tilt": 75,
+          "curve": 71,
+          "damage": 30,
+          "corner": 8,
+          "glare": 61,
+          "shadow": 55,
+          "noise": 72,
+          "jpeg": 72,
+          "quiet": 48,
+          "motion": 64,
+          "colors": 16,
+          "dots": 64,
+          "version_big": 96
+        }
+      },
+      "opencv-aruco": {
+        "tiersByScale": {
+          "224": 8,
+          "320": 102,
+          "640": 660,
+          "1280": 1056,
+          "1920": 1139
+        },
+        "laddersTotal": 930,
+        "laddersByFactor": {
+          "size": 62,
+          "version": 68,
+          "blur": 51,
+          "contrast": 85,
+          "tilt": 61,
+          "curve": 57,
+          "damage": 22,
+          "corner": 8,
+          "glare": 60,
+          "shadow": 52,
+          "noise": 72,
+          "jpeg": 72,
+          "quiet": 48,
+          "motion": 52,
+          "colors": 8,
+          "dots": 56,
+          "version_big": 96
+        }
+      },
+      "zxing-java": {
+        "tiersByScale": {
+          "224": 17,
+          "320": 135,
+          "640": 649,
+          "1280": 1039,
+          "1920": 1027
+        },
+        "laddersTotal": 821,
+        "laddersByFactor": {
+          "size": 59,
+          "version": 56,
+          "blur": 50,
+          "contrast": 45,
+          "tilt": 43,
+          "curve": 68,
+          "damage": 21,
+          "corner": 8,
+          "glare": 53,
+          "shadow": 53,
+          "noise": 57,
+          "jpeg": 72,
+          "quiet": 48,
+          "motion": 55,
+          "colors": 14,
+          "dots": 34,
+          "version_big": 85
+        }
+      },
+      "opencv": {
+        "tiersByScale": {
+          "224": 27,
+          "320": 137,
+          "640": 311,
+          "1280": 755,
+          "1920": 749
+        },
+        "laddersTotal": 843,
+        "laddersByFactor": {
+          "size": 34,
+          "version": 54,
+          "blur": 53,
+          "contrast": 88,
+          "tilt": 47,
+          "curve": 57,
+          "damage": 16,
+          "corner": 11,
+          "glare": 55,
+          "shadow": 49,
+          "noise": 66,
+          "jpeg": 72,
+          "quiet": 47,
+          "motion": 46,
+          "colors": 6,
+          "dots": 56,
+          "version_big": 86
+        }
+      }
+    }
+  },
+  "headToHeadBrokenQr104": {
+    "checkableDenominator": 26,
+    "qristalCheckableSolved": 19,
+    "referenceDecoders": {
+      "apple-vision": 21,
+      "apple-cidetector": 18,
+      "wechat-cnn": 14,
+      "wechat-classical": 13
+    },
+    "exploratoryUnsolvedDenominator": 78,
+    "qristalExploratoryDiscoveriesCount": 16,
+    "qristalExploratoryDiscoveries": [
+      {
+        "id": "broken104:13",
+        "symbols": [
+          {
+            "text": "https://fwsy.popmart.com/a?f=4896942234380716&t=6",
+            "rawBytesHex": "68747470733a2f2f667773792e706f706d6172742e636f6d2f613f663d3438393639343232333433383037313626743d36",
+            "channel": "coarse-octaves-l3l2l1",
+            "corners": [
+              [
+                381.817,
+                781.701
+              ],
+              [
+                395.311,
+                498.821
+              ],
+              [
+                677.51,
+                514.753
+              ],
+              [
+                669.367,
+                791.461
+              ]
+            ]
+          }
+        ]
+      },
+      {
+        "id": "broken104:19",
+        "symbols": [
+          {
+            "text": "https://fwsy.popmart.com/a?f=4896594578002327&t=6",
+            "rawBytesHex": "68747470733a2f2f667773792e706f706d6172742e636f6d2f613f663d3438393635393435373830303233323726743d36",
+            "channel": "tier1b-dual-tone-hdr",
+            "corners": [
+              [
+                433.102,
+                545.535
+              ],
+              [
+                440.388,
+                727.406
+              ],
+              [
+                259.177,
+                741.169
+              ],
+              [
+                251.653,
+                559.635
+              ]
+            ]
+          }
+        ]
+      },
+      {
+        "id": "broken104:22",
+        "symbols": [
+          {
+            "text": "www.puma.com?G4XJQ4PR02242",
+            "rawBytesHex": "7777772e70756d612e636f6d3f4734584a513450523032323432",
+            "channel": "coarse-octaves-l3l2l1",
+            "corners": [
+              [
+                556.21,
+                702.585
+              ],
+              [
+                370.066,
+                678.142
+              ],
+              [
+                385.729,
+                496.246
+              ],
+              [
+                582.546,
+                515.927
+              ]
+            ]
+          }
+        ]
+      },
+      {
+        "id": "broken104:23",
+        "symbols": [
+          {
+            "text": "CODEBY{1337_QR_c0d3_fl4g}",
+            "rawBytesHex": "434f444542597b313333375f51525f633064335f666c34677d",
+            "channel": "tier1b-dual-tone-hdr",
+            "corners": [
+              [
+                15.51,
+                16.867
+              ],
+              [
+                296.322,
+                17.683
+              ],
+              [
+                298.381,
+                296.483
+              ],
+              [
+                20.299,
+                303.235
+              ]
+            ]
+          }
+        ]
+      },
+      {
+        "id": "broken104:35",
+        "symbols": [
+          {
+            "text": "https://www.dynamsoft.com/",
+            "rawBytesHex": "68747470733a2f2f7777772e64796e616d736f66742e636f6d2f",
+            "channel": "tier1b-dual-tone-hdr",
+            "corners": [
+              [
+                23.346,
+                22.47
+              ],
+              [
+                512.129,
+                11.136
+              ],
+              [
+                541.729,
+                525.269
+              ],
+              [
+                34.077,
+                547.31
+              ]
+            ]
+          }
+        ]
+      },
+      {
+        "id": "broken104:39",
+        "symbols": [
+          {
+            "text": "damaged QR code",
+            "rawBytesHex": "64616d6167656420515220636f6465",
+            "channel": "primary-two-finder",
+            "corners": [
+              [
+                192.844,
+                308.978
+              ],
+              [
+                215.31,
+                73.87
+              ],
+              [
+                465.934,
+                56.957
+              ],
+              [
+                441.102,
+                310.132
+              ]
+            ]
+          }
+        ]
+      },
+      {
+        "id": "broken104:42",
+        "symbols": [
+          {
+            "text": "W TRR C6 T2",
+            "rawBytesHex": "5720545252204336205432",
+            "channel": "tier1b-dual-tone-hdr",
+            "corners": [
+              [
+                176.28,
+                226.093
+              ],
+              [
+                523.082,
+                221.299
+              ],
+              [
+                551.453,
+                544.06
+              ],
+              [
+                201.895,
+                553.987
+              ]
+            ]
+          }
+        ]
+      },
+      {
+        "id": "broken104:45",
+        "symbols": [
+          {
+            "text": "http://DataGenetics.com",
+            "rawBytesHex": "687474703a2f2f4461746147656e65746963732e636f6d",
+            "channel": "primary-two-finder",
+            "corners": [
+              [
+                27.5,
+                27.5
+              ],
+              [
+                201.5,
+                27.5
+              ],
+              [
+                201.5,
+                201.5
+              ],
+              [
+                27.5,
+                201.5
+              ]
+            ]
+          }
+        ]
+      },
+      {
+        "id": "broken104:47",
+        "symbols": [
+          {
+            "text": "http://DataGenetics.com",
+            "rawBytesHex": "687474703a2f2f4461746147656e65746963732e636f6d",
+            "channel": "tier3-nyquist-2x",
+            "corners": [
+              [
+                26.548,
+                26.566
+              ],
+              [
+                200.872,
+                25.012
+              ],
+              [
+                200.534,
+                197.632
+              ],
+              [
+                26.929,
+                199.891
+              ]
+            ]
+          }
+        ]
+      },
+      {
+        "id": "broken104:50",
+        "symbols": [
+          {
+            "text": "http://www.drukenbestel.nl",
+            "rawBytesHex": "687474703a2f2f7777772e6472756b656e62657374656c2e6e6c",
+            "channel": "tier1b-dual-tone-hdr",
+            "corners": [
+              [
+                366.855,
+                631.881
+              ],
+              [
+                116.351,
+                277.418
+              ],
+              [
+                472.009,
+                73.545
+              ],
+              [
+                722.581,
+                386.441
+              ]
+            ]
+          }
+        ]
+      },
+      {
+        "id": "broken104:58",
+        "symbols": [
+          {
+            "text": "https://flw.mx/ny8YfPx6N",
+            "rawBytesHex": "68747470733a2f2f666c772e6d782f6e793859665078364e",
+            "channel": "tier1b-dual-tone-hdr",
+            "corners": [
+              [
+                604.5,
+                109.5
+              ],
+              [
+                603.5,
+                282.5
+              ],
+              [
+                427.476,
+                284.35
+              ],
+              [
+                434.625,
+                125.125
+              ]
+            ]
+          }
+        ]
+      },
+      {
+        "id": "broken104:65",
+        "symbols": [
+          {
+            "text": "WIFI:S:CenturyLink2533;T:WPA;P:9236b2e8d89f27;H:false;",
+            "rawBytesHex": "574946493a533a43656e747572794c696e6b323533333b543a5750413b503a39323336623265386438396632373b483a66616c73653b",
+            "channel": "coarse-two-finder",
+            "corners": [
+              [
+                1110.59,
+                1334.55
+              ],
+              [
+                1893.675,
+                1308.691
+              ],
+              [
+                1911.737,
+                2078.403
+              ],
+              [
+                1104.503,
+                2119.275
+              ]
+            ]
+          }
+        ]
+      },
+      {
+        "id": "broken104:78",
+        "symbols": [
+          {
+            "text": "http://qrcode-tiger.com",
+            "rawBytesHex": "687474703a2f2f7172636f64652d74696765722e636f6d",
+            "channel": "primary-two-finder",
+            "corners": [
+              [
+                259.657,
+                93.957
+              ],
+              [
+                402.495,
+                98.311
+              ],
+              [
+                399.516,
+                249.435
+              ],
+              [
+                260.907,
+                247.921
+              ]
+            ]
+          }
+        ]
+      },
+      {
+        "id": "broken104:84",
+        "symbols": [
+          {
+            "text": "https://qra.ai/4CGaYv",
+            "rawBytesHex": "68747470733a2f2f7172612e61692f344347615976",
+            "channel": "coarse-octaves-l3l2l1",
+            "corners": [
+              [
+                121.259,
+                119.555
+              ],
+              [
+                838.392,
+                119.851
+              ],
+              [
+                839.534,
+                839.036
+              ],
+              [
+                111.042,
+                839.019
+              ]
+            ]
+          }
+        ]
+      },
+      {
+        "id": "broken104:85",
+        "symbols": [
+          {
+            "text": "https://u.wechat.com/MCkrf9fgvnoV1V1BS6dWQgw?s=2",
+            "rawBytesHex": "68747470733a2f2f752e7765636861742e636f6d2f4d436b7266396667766e6f5631563142533664575167773f733d32",
+            "channel": "coarse-octaves-l3l2l1",
+            "corners": [
+              [
+                157.13,
+                157.052
+              ],
+              [
+                612.36,
+                155.868
+              ],
+              [
+                608.911,
+                607.829
+              ],
+              [
+                156.743,
+                612.272
+              ]
+            ]
+          }
+        ]
+      },
+      {
+        "id": "broken104:101",
+        "symbols": [
+          {
+            "text": "https://qra.ai/PhRi1C",
+            "rawBytesHex": "68747470733a2f2f7172612e61692f506852693143",
+            "channel": "coarse-octaves-l3l2l1",
+            "corners": [
+              [
+                646.058,
+                89.111
+              ],
+              [
+                1190.025,
+                91.115
+              ],
+              [
+                1182.371,
+                603.266
+              ],
+              [
+                651.511,
+                610.971
+              ]
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "adversarialNegativeStressFpr": {
+    "falsePositives": 0,
+    "families": {
+      "1d_barcode_dense": {
+        "falsePositives": 0,
+        "fprUpper95Pct": 0.11975752431599984,
+        "total": 2500
+      },
+      "aztec_datamatrix_impostor": {
+        "falsePositives": 0,
+        "fprUpper95Pct": 0.11975752431599984,
+        "total": 2500
+      },
+      "periodic_grating_typography": {
+        "falsePositives": 0,
+        "fprUpper95Pct": 0.11975752431599984,
+        "total": 2500
+      },
+      "qr_shell_noncodeword_impostor": {
+        "falsePositives": 0,
+        "fprUpper95Pct": 0.11975752431599984,
+        "total": 2500
+      }
+    },
+    "fprUpper95Pct": 0.029952835977664627,
+    "imagesPerSecond": 152.84819134908582,
+    "meanMs": 51.768960202099876,
+    "schemaVersion": 1,
+    "totalNegatives": 10000,
+    "wallSeconds": 65.424392083
+  },
+  "ablation": {
+    "offline": {
+      "axes": {
+        "axis22_multi_crease_origami": {
+          "decoded": 0,
+          "total": 7
+        },
+        "axis23_scattered_bit_glints": {
+          "decoded": 7,
+          "total": 7
+        },
+        "axis24_disjoint_basin_phase_slip": {
+          "decoded": 7,
+          "total": 7
+        },
+        "axis25_steep_tilt_motion_blur": {
+          "decoded": 7,
+          "total": 7
+        }
+      },
+      "decoded": 21,
+      "meanMs": 248.05374549999996,
+      "scenes": [
+        {
+          "axis": "axis22_multi_crease_origami",
+          "decoded": false,
+          "id": "ablation-axis22-L1",
+          "level": 1,
+          "ms": 652.427792
+        },
+        {
+          "axis": "axis22_multi_crease_origami",
+          "decoded": false,
+          "id": "ablation-axis22-L2",
+          "level": 2,
+          "ms": 650.365667
+        },
+        {
+          "axis": "axis22_multi_crease_origami",
+          "decoded": false,
+          "id": "ablation-axis22-L3",
+          "level": 3,
+          "ms": 650.0415840000001
+        },
+        {
+          "axis": "axis22_multi_crease_origami",
+          "decoded": false,
+          "id": "ablation-axis22-L4",
+          "level": 4,
+          "ms": 651.235875
+        },
+        {
+          "axis": "axis22_multi_crease_origami",
+          "decoded": false,
+          "id": "ablation-axis22-L5",
+          "level": 5,
+          "ms": 650.3905410000001
+        },
+        {
+          "axis": "axis22_multi_crease_origami",
+          "decoded": false,
+          "id": "ablation-axis22-L6",
+          "level": 6,
+          "ms": 650.3356249999999
+        },
+        {
+          "axis": "axis22_multi_crease_origami",
+          "decoded": false,
+          "id": "ablation-axis22-L7",
+          "level": 7,
+          "ms": 650.103792
+        },
+        {
+          "axis": "axis23_scattered_bit_glints",
+          "decoded": true,
+          "id": "ablation-axis23-L1",
+          "level": 1,
+          "ms": 22.644083
+        },
+        {
+          "axis": "axis23_scattered_bit_glints",
+          "decoded": true,
+          "id": "ablation-axis23-L2",
+          "level": 2,
+          "ms": 22.453791000000002
+        },
+        {
+          "axis": "axis23_scattered_bit_glints",
+          "decoded": true,
+          "id": "ablation-axis23-L3",
+          "level": 3,
+          "ms": 35.904458
+        },
+        {
+          "axis": "axis23_scattered_bit_glints",
+          "decoded": true,
+          "id": "ablation-axis23-L4",
+          "level": 4,
+          "ms": 35.73275
+        },
+        {
+          "axis": "axis23_scattered_bit_glints",
+          "decoded": true,
+          "id": "ablation-axis23-L5",
+          "level": 5,
+          "ms": 122.499125
+        },
+        {
+          "axis": "axis23_scattered_bit_glints",
+          "decoded": true,
+          "id": "ablation-axis23-L6",
+          "level": 6,
+          "ms": 36.588750000000005
+        },
+        {
+          "axis": "axis23_scattered_bit_glints",
+          "decoded": true,
+          "id": "ablation-axis23-L7",
+          "level": 7,
+          "ms": 171.922583
+        },
+        {
+          "axis": "axis24_disjoint_basin_phase_slip",
+          "decoded": true,
+          "id": "ablation-axis24-L1",
+          "level": 1,
+          "ms": 175.812208
+        },
+        {
+          "axis": "axis24_disjoint_basin_phase_slip",
+          "decoded": true,
+          "id": "ablation-axis24-L2",
+          "level": 2,
+          "ms": 291.27183299999996
+        },
+        {
+          "axis": "axis24_disjoint_basin_phase_slip",
+          "decoded": true,
+          "id": "ablation-axis24-L3",
+          "level": 3,
+          "ms": 314.264625
+        },
+        {
+          "axis": "axis24_disjoint_basin_phase_slip",
+          "decoded": true,
+          "id": "ablation-axis24-L4",
+          "level": 4,
+          "ms": 40.291209
+        },
+        {
+          "axis": "axis24_disjoint_basin_phase_slip",
+          "decoded": true,
+          "id": "ablation-axis24-L5",
+          "level": 5,
+          "ms": 34.426458
+        },
+        {
+          "axis": "axis24_disjoint_basin_phase_slip",
+          "decoded": true,
+          "id": "ablation-axis24-L6",
+          "level": 6,
+          "ms": 309.522875
+        },
+        {
+          "axis": "axis24_disjoint_basin_phase_slip",
+          "decoded": true,
+          "id": "ablation-axis24-L7",
+          "level": 7,
+          "ms": 285.18587499999995
+        },
+        {
+          "axis": "axis25_steep_tilt_motion_blur",
+          "decoded": true,
+          "id": "ablation-axis25-L1",
+          "level": 1,
+          "ms": 11.05125
+        },
+        {
+          "axis": "axis25_steep_tilt_motion_blur",
+          "decoded": true,
+          "id": "ablation-axis25-L2",
+          "level": 2,
+          "ms": 11.399958999999999
+        },
+        {
+          "axis": "axis25_steep_tilt_motion_blur",
+          "decoded": true,
+          "id": "ablation-axis25-L3",
+          "level": 3,
+          "ms": 5.9811250000000005
+        },
+        {
+          "axis": "axis25_steep_tilt_motion_blur",
+          "decoded": true,
+          "id": "ablation-axis25-L4",
+          "level": 4,
+          "ms": 5.750125
+        },
+        {
+          "axis": "axis25_steep_tilt_motion_blur",
+          "decoded": true,
+          "id": "ablation-axis25-L5",
+          "level": 5,
+          "ms": 151.35341599999998
+        },
+        {
+          "axis": "axis25_steep_tilt_motion_blur",
+          "decoded": true,
+          "id": "ablation-axis25-L6",
+          "level": 6,
+          "ms": 8.327375
+        },
+        {
+          "axis": "axis25_steep_tilt_motion_blur",
+          "decoded": true,
+          "id": "ablation-axis25-L7",
+          "level": 7,
+          "ms": 298.220125
+        }
+      ],
+      "total": 28
+    },
+    "realtime_16ms": {
+      "axes": {
+        "axis22_multi_crease_origami": {
+          "decoded": 0,
+          "total": 7
+        },
+        "axis23_scattered_bit_glints": {
+          "decoded": 0,
+          "total": 7
+        },
+        "axis24_disjoint_basin_phase_slip": {
+          "decoded": 0,
+          "total": 7
+        },
+        "axis25_steep_tilt_motion_blur": {
+          "decoded": 5,
+          "total": 7
+        }
+      },
+      "decoded": 5,
+      "meanMs": 15.96740325,
+      "scenes": [
+        {
+          "axis": "axis22_multi_crease_origami",
+          "decoded": false,
+          "id": "ablation-axis22-L1",
+          "level": 1,
+          "ms": 18.378291
+        },
+        {
+          "axis": "axis22_multi_crease_origami",
+          "decoded": false,
+          "id": "ablation-axis22-L2",
+          "level": 2,
+          "ms": 16.22575
+        },
+        {
+          "axis": "axis22_multi_crease_origami",
+          "decoded": false,
+          "id": "ablation-axis22-L3",
+          "level": 3,
+          "ms": 15.953541000000001
+        },
+        {
+          "axis": "axis22_multi_crease_origami",
+          "decoded": false,
+          "id": "ablation-axis22-L4",
+          "level": 4,
+          "ms": 16.326833
+        },
+        {
+          "axis": "axis22_multi_crease_origami",
+          "decoded": false,
+          "id": "ablation-axis22-L5",
+          "level": 5,
+          "ms": 15.990708
+        },
+        {
+          "axis": "axis22_multi_crease_origami",
+          "decoded": false,
+          "id": "ablation-axis22-L6",
+          "level": 6,
+          "ms": 16.449084
+        },
+        {
+          "axis": "axis22_multi_crease_origami",
+          "decoded": false,
+          "id": "ablation-axis22-L7",
+          "level": 7,
+          "ms": 16.11475
+        },
+        {
+          "axis": "axis23_scattered_bit_glints",
+          "decoded": false,
+          "id": "ablation-axis23-L1",
+          "level": 1,
+          "ms": 16.059834
+        },
+        {
+          "axis": "axis23_scattered_bit_glints",
+          "decoded": false,
+          "id": "ablation-axis23-L2",
+          "level": 2,
+          "ms": 16.283125
+        },
+        {
+          "axis": "axis23_scattered_bit_glints",
+          "decoded": false,
+          "id": "ablation-axis23-L3",
+          "level": 3,
+          "ms": 16.414667
+        },
+        {
+          "axis": "axis23_scattered_bit_glints",
+          "decoded": false,
+          "id": "ablation-axis23-L4",
+          "level": 4,
+          "ms": 16.216874999999998
+        },
+        {
+          "axis": "axis23_scattered_bit_glints",
+          "decoded": false,
+          "id": "ablation-axis23-L5",
+          "level": 5,
+          "ms": 16.266208000000002
+        },
+        {
+          "axis": "axis23_scattered_bit_glints",
+          "decoded": false,
+          "id": "ablation-axis23-L6",
+          "level": 6,
+          "ms": 16.137875
+        },
+        {
+          "axis": "axis23_scattered_bit_glints",
+          "decoded": false,
+          "id": "ablation-axis23-L7",
+          "level": 7,
+          "ms": 16.082583
+        },
+        {
+          "axis": "axis24_disjoint_basin_phase_slip",
+          "decoded": false,
+          "id": "ablation-axis24-L1",
+          "level": 1,
+          "ms": 20.946875
+        },
+        {
+          "axis": "axis24_disjoint_basin_phase_slip",
+          "decoded": false,
+          "id": "ablation-axis24-L2",
+          "level": 2,
+          "ms": 22.521666
+        },
+        {
+          "axis": "axis24_disjoint_basin_phase_slip",
+          "decoded": false,
+          "id": "ablation-axis24-L3",
+          "level": 3,
+          "ms": 19.102959
+        },
+        {
+          "axis": "axis24_disjoint_basin_phase_slip",
+          "decoded": false,
+          "id": "ablation-axis24-L4",
+          "level": 4,
+          "ms": 21.225334
+        },
+        {
+          "axis": "axis24_disjoint_basin_phase_slip",
+          "decoded": false,
+          "id": "ablation-axis24-L5",
+          "level": 5,
+          "ms": 20.460542
+        },
+        {
+          "axis": "axis24_disjoint_basin_phase_slip",
+          "decoded": false,
+          "id": "ablation-axis24-L6",
+          "level": 6,
+          "ms": 20.532958999999998
+        },
+        {
+          "axis": "axis24_disjoint_basin_phase_slip",
+          "decoded": false,
+          "id": "ablation-axis24-L7",
+          "level": 7,
+          "ms": 19.853875
+        },
+        {
+          "axis": "axis25_steep_tilt_motion_blur",
+          "decoded": true,
+          "id": "ablation-axis25-L1",
+          "level": 1,
+          "ms": 10.797709000000001
+        },
+        {
+          "axis": "axis25_steep_tilt_motion_blur",
+          "decoded": true,
+          "id": "ablation-axis25-L2",
+          "level": 2,
+          "ms": 11.451457999999999
+        },
+        {
+          "axis": "axis25_steep_tilt_motion_blur",
+          "decoded": true,
+          "id": "ablation-axis25-L3",
+          "level": 3,
+          "ms": 5.960458
+        },
+        {
+          "axis": "axis25_steep_tilt_motion_blur",
+          "decoded": true,
+          "id": "ablation-axis25-L4",
+          "level": 4,
+          "ms": 5.473666000000001
+        },
+        {
+          "axis": "axis25_steep_tilt_motion_blur",
+          "decoded": false,
+          "id": "ablation-axis25-L5",
+          "level": 5,
+          "ms": 15.000875
+        },
+        {
+          "axis": "axis25_steep_tilt_motion_blur",
+          "decoded": true,
+          "id": "ablation-axis25-L6",
+          "level": 6,
+          "ms": 8.424291
+        },
+        {
+          "axis": "axis25_steep_tilt_motion_blur",
+          "decoded": false,
+          "id": "ablation-axis25-L7",
+          "level": 7,
+          "ms": 16.4345
+        }
+      ],
+      "total": 28
+    },
+    "realtime_42ms": {
+      "axes": {
+        "axis22_multi_crease_origami": {
+          "decoded": 0,
+          "total": 7
+        },
+        "axis23_scattered_bit_glints": {
+          "decoded": 5,
+          "total": 7
+        },
+        "axis24_disjoint_basin_phase_slip": {
+          "decoded": 2,
+          "total": 7
+        },
+        "axis25_steep_tilt_motion_blur": {
+          "decoded": 5,
+          "total": 7
+        }
+      },
+      "decoded": 12,
+      "meanMs": 36.76667696428571,
+      "scenes": [
+        {
+          "axis": "axis22_multi_crease_origami",
+          "decoded": false,
+          "id": "ablation-axis22-L1",
+          "level": 1,
+          "ms": 45.468875
+        },
+        {
+          "axis": "axis22_multi_crease_origami",
+          "decoded": false,
+          "id": "ablation-axis22-L2",
+          "level": 2,
+          "ms": 43.547957999999994
+        },
+        {
+          "axis": "axis22_multi_crease_origami",
+          "decoded": false,
+          "id": "ablation-axis22-L3",
+          "level": 3,
+          "ms": 42.59825
+        },
+        {
+          "axis": "axis22_multi_crease_origami",
+          "decoded": false,
+          "id": "ablation-axis22-L4",
+          "level": 4,
+          "ms": 41.04975
+        },
+        {
+          "axis": "axis22_multi_crease_origami",
+          "decoded": false,
+          "id": "ablation-axis22-L5",
+          "level": 5,
+          "ms": 42.031166
+        },
+        {
+          "axis": "axis22_multi_crease_origami",
+          "decoded": false,
+          "id": "ablation-axis22-L6",
+          "level": 6,
+          "ms": 46.929249999999996
+        },
+        {
+          "axis": "axis22_multi_crease_origami",
+          "decoded": false,
+          "id": "ablation-axis22-L7",
+          "level": 7,
+          "ms": 43.112708
+        },
+        {
+          "axis": "axis23_scattered_bit_glints",
+          "decoded": true,
+          "id": "ablation-axis23-L1",
+          "level": 1,
+          "ms": 22.62925
+        },
+        {
+          "axis": "axis23_scattered_bit_glints",
+          "decoded": true,
+          "id": "ablation-axis23-L2",
+          "level": 2,
+          "ms": 21.701959
+        },
+        {
+          "axis": "axis23_scattered_bit_glints",
+          "decoded": true,
+          "id": "ablation-axis23-L3",
+          "level": 3,
+          "ms": 35.059209
+        },
+        {
+          "axis": "axis23_scattered_bit_glints",
+          "decoded": true,
+          "id": "ablation-axis23-L4",
+          "level": 4,
+          "ms": 35.22
+        },
+        {
+          "axis": "axis23_scattered_bit_glints",
+          "decoded": false,
+          "id": "ablation-axis23-L5",
+          "level": 5,
+          "ms": 44.422999999999995
+        },
+        {
+          "axis": "axis23_scattered_bit_glints",
+          "decoded": true,
+          "id": "ablation-axis23-L6",
+          "level": 6,
+          "ms": 35.742708
+        },
+        {
+          "axis": "axis23_scattered_bit_glints",
+          "decoded": false,
+          "id": "ablation-axis23-L7",
+          "level": 7,
+          "ms": 45.249916
+        },
+        {
+          "axis": "axis24_disjoint_basin_phase_slip",
+          "decoded": false,
+          "id": "ablation-axis24-L1",
+          "level": 1,
+          "ms": 48.379833
+        },
+        {
+          "axis": "axis24_disjoint_basin_phase_slip",
+          "decoded": false,
+          "id": "ablation-axis24-L2",
+          "level": 2,
+          "ms": 48.527874999999995
+        },
+        {
+          "axis": "axis24_disjoint_basin_phase_slip",
+          "decoded": false,
+          "id": "ablation-axis24-L3",
+          "level": 3,
+          "ms": 43.217083
+        },
+        {
+          "axis": "axis24_disjoint_basin_phase_slip",
+          "decoded": true,
+          "id": "ablation-axis24-L4",
+          "level": 4,
+          "ms": 31.714417
+        },
+        {
+          "axis": "axis24_disjoint_basin_phase_slip",
+          "decoded": true,
+          "id": "ablation-axis24-L5",
+          "level": 5,
+          "ms": 33.853874999999995
+        },
+        {
+          "axis": "axis24_disjoint_basin_phase_slip",
+          "decoded": false,
+          "id": "ablation-axis24-L6",
+          "level": 6,
+          "ms": 42.70725
+        },
+        {
+          "axis": "axis24_disjoint_basin_phase_slip",
+          "decoded": false,
+          "id": "ablation-axis24-L7",
+          "level": 7,
+          "ms": 43.163791
+        },
+        {
+          "axis": "axis25_steep_tilt_motion_blur",
+          "decoded": true,
+          "id": "ablation-axis25-L1",
+          "level": 1,
+          "ms": 16.790041
+        },
+        {
+          "axis": "axis25_steep_tilt_motion_blur",
+          "decoded": true,
+          "id": "ablation-axis25-L2",
+          "level": 2,
+          "ms": 15.4445
+        },
+        {
+          "axis": "axis25_steep_tilt_motion_blur",
+          "decoded": true,
+          "id": "ablation-axis25-L3",
+          "level": 3,
+          "ms": 7.608125
+        },
+        {
+          "axis": "axis25_steep_tilt_motion_blur",
+          "decoded": true,
+          "id": "ablation-axis25-L4",
+          "level": 4,
+          "ms": 6.878166
+        },
+        {
+          "axis": "axis25_steep_tilt_motion_blur",
+          "decoded": false,
+          "id": "ablation-axis25-L5",
+          "level": 5,
+          "ms": 93.278542
+        },
+        {
+          "axis": "axis25_steep_tilt_motion_blur",
+          "decoded": true,
+          "id": "ablation-axis25-L6",
+          "level": 6,
+          "ms": 8.457583
+        },
+        {
+          "axis": "axis25_steep_tilt_motion_blur",
+          "decoded": false,
+          "id": "ablation-axis25-L7",
+          "level": 7,
+          "ms": 44.681875000000005
+        }
+      ],
+      "total": 28
+    }
+  },
+  "gasiSecondGenAblation": {
+    "offline": {
+      "axes": {
+        "axis26_multiblock_schur_quotient": {
+          "decoded": 7,
+          "total": 7
+        },
+        "axis27_low_ppm_2d_blur_glint": {
+          "decoded": 3,
+          "total": 7
+        }
+      },
+      "decoded": 10,
+      "meanMs": 137.50376192857144,
+      "total": 14
+    },
+    "realtime_16ms": {
+      "axes": {
+        "axis26_multiblock_schur_quotient": {
+          "decoded": 0,
+          "total": 7
+        },
+        "axis27_low_ppm_2d_blur_glint": {
+          "decoded": 3,
+          "total": 7
+        }
+      },
+      "decoded": 3,
+      "meanMs": 13.5727145,
+      "total": 14
+    },
+    "realtime_42ms": {
+      "axes": {
+        "axis26_multiblock_schur_quotient": {
+          "decoded": 1,
+          "total": 7
+        },
+        "axis27_low_ppm_2d_blur_glint": {
+          "decoded": 3,
+          "total": 7
+        }
+      },
+      "decoded": 4,
+      "meanMs": 32.39458021428571,
+      "total": 14
+    }
+  }
+}

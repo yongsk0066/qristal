@@ -9,7 +9,7 @@
 
 **Zero-dependency, zero-weight Pure-Rust Unified Optical–Topological–Algebraic ISO/IEC 18004 QR Vision & Soft-Decision Codec Engine (`v0.3.0`).**
 
-[**Architecture**](docs/ARCHITECTURE.md) · [**Benchmarks (`1,374` Images + Ablation)**](docs/BENCHMARKS.md) · [**Integration Guide**](docs/INTEGRATION.md) · [**Web SDK (`@qristal/web`)**](packages/web/README.md) · [**Changelog**](CHANGELOG.md) · [**Contributing**](CONTRIBUTING.md)
+[**Architecture**](docs/ARCHITECTURE.md) · [**Benchmarks (`20,689` Grand + `1,374` Arena)**](docs/BENCHMARKS.md) · [**Formal Proofs (Lean 4 & TLA+)**](formal/verify-formal.mjs) · [**Integration Guide**](docs/INTEGRATION.md) · [**Web SDK (`@qristal/web`)**](packages/web/README.md) · [**Changelog**](CHANGELOG.md) · [**Contributing**](CONTRIBUTING.md)
 
 ---
 
@@ -22,10 +22,14 @@ Existing QR engines force a trade-off between **classical geometric speed** and 
 - **Classical scanners** (`ZXing-C++`, `OpenCV`, `rqrr`, `jsQR`) decode clean planar codes in milliseconds, but break down when 1–3 finder patterns are destroyed by glare/tearing, when paper is creased or crumpled on curved bottles, or when scattered single-bit specular glints corrupt $> t$ distinct Reed-Solomon bytes.
 - **Machine-learning scanners** (`Apple Vision CoreML/ANE`, `YOLOv8s-seg`, `WeChat CNN+SR`) ship `1–24 MB` of model weights (or lock into proprietary OS frameworks), incur high inference latency or raw detector false-positive boxes, and still delegate decoding to byte-level hard-decision planar samplers.
 
-`qristal v0.3.0` fuses **multi-scale topological perception, anisotropic differential geometry, and bit-level $\text{GF}(2) / \text{GF}(2^8)$ joint nullspace coding** behind a single **4-Rung Anytime Marginal-Utility Scheduler**:
+`qristal v0.3` fuses **multi-scale topological perception, anisotropic differential geometry, 2nd-Gen Geometric–Algebraic–Spectral Inference (GASI), and machine-checked Geometry-Induced Coding Theory (GICT)** behind a single **4-Rung Anytime Marginal-Utility Scheduler**:
 
-- **#1 Overall Instance Recall (`1,439 / 1,746 = 82.4%`) at `0 / 374 (0.0%)` Empirical FPR**: Evaluated over bit-identical canonical `RGBA8` `SharedArrayBuffer` pixels across `1,374` images (`860` public camera photos up to unresized `12.2 MP` `4032x3024` + `514` optical-limit & adversarial negative scenes) with strict **bipartite 4-corner polygon matching** (`0` duplicate inflation, `0` misdecodes). Surpasses **`ZXing-C++ Full` (`1,420 / 1,746 = 81.3%`, `21 / 374` near-QR FPs)**, **`YOLOv8s-seg + ZXing` (`1,246 / 1,746 = 71.4%`)**, **`Apple Vision CoreML/ANE` (`1,104 / 1,746 = 63.2%`)**, and **`WeChat CNN+SR` (`862 / 1,746 = 49.4%`)**—while `qristal Native 42ms` (`884 / 1,746 = 50.6%`) outperforms `WeChat CNN+SR` offline inside a strict `42 ms` realtime budget.
-- **Bit-Level RS Nullspace & Coupled Disjoint Phase Basins (`v0.3.0`)**: Expands Reed-Solomon syndromes into packed 128-bit $\text{GF}(2)$ nullspace equations ($H_U x_U = s$, `< 20 us`) paired with conditional Right-Censored Tobit glare LLRs (`7 / 7` on scattered $> 2t$-byte glints vs. `1 / 7` in `v0.2`) and bounded (`<= 1,024` parity rows across `V1..V40`) coupled multi-block phase-basin switching ($[H D \;\; H E][z; x]^\top = H c_0$, `7 / 7` on `Axis 24`), governed by adaptive multi-trial Boole union-bound FPR certificates.
+- **#1 Overall Instance Recall (`1,440 / 1,746 = 82.5%` Native, `1,431 / 1,746 = 82.0%` Wasm SIMD128) at `0 / 374` Arena & `0 / 10,000` Adversarial Stress FPR**: Evaluated over bit-identical canonical `RGBA8` `SharedArrayBuffer` pixels across `1,374` Core Arena images (`0` duplicate inflation, `0` misdecodes) plus the **`20,689`-frame Grand Benchmark** (`6,773 / 10,611 = 63.83%` exact Track-1 recall, `0` misdecodes, **`#1` overall on `QR Scan Difficulty` 17-Factor Ladders `@1280px` at `1,162 / 1,335` ahead of Huawei HMS `1,158`, Apple Vision `1,101`, ZXing-C++ `1,072`, WeChat CNN+SR `1,071`, and Google ML Kit `1,069`**, and **`235 > Huawei HMS 234` at sub-Nyquist `@224px`**—with `0 B` neural weights).
+- **GICT + GASI Unified Algebraic–Topological–Spectral Codec (`binary_nullspace.rs`)**:
+  - **Full `1..=81`-Block `BlockSchurQuotientSolver` & Exact Codeword Quotient Identifiability (`k_alias = rank(F N_K)`)**: Eliminates per-block local erasures $E_b$ in Quotient-First order and folds $\pi_b([G_b \mid s_b])$ into a `256`-byte `[u64; 32]` global RREF basis across all `V1..V40` blocks (`0` row truncation, exact Parity Conservation $m = r_e + r_g + r_v$), separating benign codeword-invariant spatial gauge freedom $K_{\text{gauge}} = K \cap \ker F$ from true codeword aliasing $N_{\text{codeword}} = 2^{\operatorname{rank}(F N_K)}$ (`7 / 7` on `Axes 24 & 26`).
+  - **0-Cochain Topological Geometry Code (`C_T`) with End-to-End Unpinned Fallback**: Couples `SurfaceFieldSolver` Geman-McClure crease basins via heuristic Dirichlet anchor pins (`Rule T1`) and smooth 0-cochain coboundaries $(d_0 z)(a, b) = z_a \oplus z_b = 0$ (`Rule T2`) in Tier 1, with automatic end-to-end Tier-2 unpinned recovery whenever Tier 1 fails any syndrome, anchor, or ISO bitstream check.
+  - **4-Lane Sparse SIMD128 `Walsh–Quotient` 2D PSF Optical Solver**: Evaluates `256` valid RS codewords simultaneously against pose-local `5x5` optical PSF stencils modulo 3D affine illumination via a single `f32x4` SIMD128 FWHT (`fwht_f32x4_inplace`), paired with `VerificationLedger` (`Q48` Boole Union-Bound ledger) and empirical Clopper-Pearson FPR co-certification (`0 / 10,000` → 95% UB $\le 0.02995\%$).
+- **Machine-Checked Formal Verification (`formal/`)**: Ships **16 constructive Lean 4 (`v4.36.0`) theorems** (`0 sorryAx`, `0` custom axioms) proving GICT & GASI algebraic/cohomological identities and **2 TLA+ (`TLC v1.7.4`) model-checked protocols** (`309,136` distinct states, `0` invariant violations), verified automatically in GitHub Actions CI (`node formal/verify-formal.mjs`).
 - **Exact Monotonic Budgets (`16 ms` · `42 ms` · Offline) & Cooperative Preemption**: Zero `fast_mode` branches. Canonical `BudgetPolicy::from_deadline_ms` enforces exact `16,000 us` (60 fps) and `42,000 us` (24 fps) ceilings across Rust, Wasm, C99 FFI, and CLI, with sub-millisecond `AtomicBool` cooperative cancellation (`requestAbort()` / `qristal_engine_request_abort`).
 
 ---
@@ -85,26 +89,40 @@ flowchart TD
 | [`crates/qristal-ffi`](crates/qristal-ffi) | C99 `cdylib` / `staticlib` | Stable C ABI ([`include/qristal.h`](crates/qristal-ffi/include/qristal.h)) + relocatable `qristal.pc.in` & `qristalConfig.cmake`. |
 | [`crates/qristal-cli`](crates/qristal-cli) | Native `std` CLI | Multi-core scanner (`qristal scan`), QR generator (`qristal encode` to PGM/SVG/terminal), `QRB1` batch runner, and `cargo-binstall` support. |
 | [`packages/web`](packages/web) (`@qristal/web`) | TypeScript / ESM (`dist/`) | Zero-dependency Web/Node.js SDK (npm & JSR) shipping prebuilt `dist/*.js` + `dist/*.d.ts`, `requestAbort()`, and optional WebGPU pre-pass. |
-| [`bench/`](bench) (`qristal-sim`, `qristal-bench`) | Standalone (`0` external crates) | Cryptographically pinned `1,374`-image `SharedArrayBuffer` `RGBA8` arena (`run-arena.mjs`), `QRB2` streaming daemon, bipartite polygon-IoU & `UNREACHED` completeness grader, Clopper-Pearson bounds, and 28-scene 4-axis + factorized PDE ablation suite. |
+| [`bench/`](bench) (`qristal-sim`, `qristal-bench`) | Standalone (`0` external crates) | Cryptographically pinned `1,374`-image `SharedArrayBuffer` `RGBA8` Core Arena (`run-arena.mjs`), `20,689`-frame `QRB3` Grand Benchmark (`run-grand.mjs`), `10,000`-frame `stress-fpr` generator, `gict-analyze` affine observability solver, and 42-scene (`Axes 22..27`) ablation suite. |
+| [`formal/`](formal) (`lean4/`, `tla/`) | Lean 4 `v4.36.0` + TLA+ `TLC` | 16 machine-checked constructive Lean 4 proofs (`0 sorryAx`) and 2 finite-state TLA+ specifications (`309,136` distinct states) gated in CI via `node formal/verify-formal.mjs`. |
 
 ---
 
-## Verified Benchmark Summary (`v0.3.0`, `1,374` Images / `1,746` Positive Instances)
+## Verified Benchmark Summary (`1,374`-Image Core Arena & `20,689`-Frame Grand Benchmark)
 
-Evaluated over **bit-identical EXIF-normalized `RGBA8` `SharedArrayBuffer` pixels** pinned by [`bench/datasets.lock.json`](bench/datasets.lock.json) (`SHA-256: 7b845620...`) and [`bench/baselines/v0.3.0-benchmark.json`](bench/baselines/v0.3.0-benchmark.json), with **maximum-weight bipartite 4-corner polygon matching** on BoofCV V2 multi-QR scenes (`0` duplicate emission inflation) and `UNREACHED` completeness grading. See [**`docs/BENCHMARKS.md`**](docs/BENCHMARKS.md) for the complete protocol, confidence intervals, and 4-axis ablation breakdown.
+Evaluated over **bit-identical EXIF-normalized `RGBA8` `SharedArrayBuffer` pixels** pinned by [`bench/datasets.lock.json`](bench/datasets.lock.json) (`SHA-256: 7b845620...`), [`bench/baselines/v0.3.0-benchmark.json`](bench/baselines/v0.3.0-benchmark.json), and [`bench/baselines/v0.3.1-grand-standard.json`](bench/baselines/v0.3.1-grand-standard.json), with **maximum-weight bipartite 4-corner polygon matching** on BoofCV V2 multi-QR scenes (`0` duplicate emission inflation) and `UNREACHED` completeness grading. See [**`docs/BENCHMARKS.md`**](docs/BENCHMARKS.md) for the complete protocol, confidence intervals, and 6-axis ablation breakdown.
 
 | Engine (Paradigm & Weights) | Total Instances (`1,746`) | Suite A Exact (`281`) | BoofCV V2 Polygon-Matched (`1,153`) | Suite C Within-Theory (`298`) | Strict Non-QR FPR (`353`, 95% UB) | All-Negative FPR (`374`, 95% UB) | `P50` / Isolated `P50` (ms) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`qristal v0.3 Native` (ARM64 NEON, `0 B`)** | **`1,439 / 1,746 (82.4%)`** | **`273 / 281 (97.2%)`** | **`906 / 1,153 (78.6%)`** | **`257 / 298 (86.2%)`** | **`0 / 353` (`≤ 0.845%`)** | **`0 / 374` (`≤ 0.798%`)** | `36.3` / `35.2` |
-| **`qristal v0.3 Web` (`@qristal/web` Wasm SIMD128, `0 B`)** | **`1,430 / 1,746 (81.9%)`** | **`270 / 281 (96.1%)`** | **`902 / 1,153 (78.2%)`** | **`255 / 298 (85.6%)`** | **`0 / 353` (`≤ 0.845%`)** | **`0 / 374` (`≤ 0.798%`)** | `48.5` / — |
+| **`qristal v0.3 Native` (ARM64 NEON, `0 B`)** | **`1,440 / 1,746 (82.5%)`** | **`272 / 281 (96.8%)`** | **`908 / 1,153 (78.8%)`** | **`257 / 298 (86.2%)`** | **`0 / 353` (`≤ 0.845%`)** | **`0 / 374` (`≤ 0.798%`)** | `35.7` / `34.1` |
+| **`qristal v0.3 Web` (`@qristal/web` Wasm SIMD128, `0 B`)** | **`1,431 / 1,746 (82.0%)`** | **`270 / 281 (96.1%)`** | **`903 / 1,153 (78.3%)`** | **`255 / 298 (85.6%)`** | **`0 / 353` (`≤ 0.845%`)** | **`0 / 374` (`≤ 0.798%`)** | `46.6` / — |
 | **`ZXing-C++ v3.2.1 (`Full`)`** *(Native C++20, `0 B`)* | `1,420 / 1,746 (81.3%)` | `263 / 281 (93.6%)` | `942 / 1,153 (81.7%)`* | `214 / 298 (71.8%)` | `0 / 353` (`≤ 0.845%`) | `21 / 374` (`5.6%`) | `1.1` / — |
 | **`YOLOv8s-seg + ZXing`** *(`24.0 MB` PyTorch ML)* | `1,246 / 1,746 (71.4%)` | `253 / 281 (90.0%)` | `770 / 1,153 (66.8%)`* | `222 / 298 (74.5%)` | `0 / 353` (`≤ 0.845%`) | `18 / 374` (`4.8%`) | `88.0` / — |
 | **`Apple Vision`** *(macOS CoreML / ANE ML)* | `1,104 / 1,746 (63.2%)` | `267 / 281 (95.0%)` | `642 / 1,153 (55.7%)`* | `193 / 298 (64.8%)` | `0 / 353` (`≤ 0.845%`) | `0 / 374` (`≤ 0.798%`) | `18.5` / — |
-| **`qristal v0.3 Native` (`42ms` Realtime on `12.2MP`)** | **`884 / 1,746 (50.6%)`** | `244 / 281 (86.8%)` | `444 / 1,153 (38.5%)` | `194 / 298 (65.1%)` | **`0 / 353` (`≤ 0.845%`)** | **`0 / 374` (`≤ 0.798%`)** | **`35.8` / `35.3`** |
+| **`qristal v0.3 Native` (`42ms` Realtime on `12.2MP`)** | **`880 / 1,746 (50.4%)`** | `244 / 281 (86.8%)` | `439 / 1,153 (38.1%)` | `195 / 298 (65.4%)` | **`0 / 353` (`≤ 0.845%`)** | **`0 / 374` (`≤ 0.798%`)** | **`35.3` / `33.5`** |
 | **`Tencent WeChat QRCode`** *(`1.04 MB` CNN+SR, Offline)* | `862 / 1,746 (49.4%)` | `224 / 281 (79.7%)` | `482 / 1,153 (41.8%)`* | `155 / 298 (52.0%)` | `0 / 353` (`≤ 0.845%`) | `0 / 374` (`≤ 0.798%`) | `17.1` / — |
-| **`qristal v0.3 Web` (`42ms` Realtime on `12.2MP`)** | `853 / 1,746 (48.9%)` | `239 / 281 (85.1%)` | `421 / 1,153 (36.5%)` | `191 / 298 (64.1%)` | **`0 / 353` (`≤ 0.845%`)** | **`0 / 374` (`≤ 0.798%`)** | **`40.5` / —** |
+| **`qristal v0.3 Web` (`42ms` Realtime on `12.2MP`)** | **`856 / 1,746 (49.0%)`** | `240 / 281 (85.4%)` | `423 / 1,153 (36.7%)` | `191 / 298 (64.1%)` | **`0 / 353` (`≤ 0.845%`)** | **`0 / 374` (`≤ 0.798%`)** | **`40.9` / —** |
 
-*\*Note: All 4 `qristal v0.3.0` profiles emit 4-corner symbol polygons and are graded on BoofCV V2 by strict maximum-weight bipartite polygon IoU/centroid assignment (`0` duplicate/extra emissions, `0` misdecodes across all `1,374` images); cached third-party competitors without saved polygons are graded by deduplicated payload count. `ZXing-C++` and `YOLOv8+ZXing` emit `21` and `18` detections on the `21` MicroQR/rMQR/Model-1 QR-adjacent negatives (`allFPR`), whereas `qristal` strictly accepts ISO/IEC 18004 Model 2 (`0 / 374`).*
+*\*Note: All 4 `qristal` profiles emit 4-corner symbol polygons and are graded on BoofCV V2 by strict maximum-weight bipartite polygon IoU/centroid assignment (`0` duplicate/extra emissions, `0` misdecodes across all `1,374` images); cached third-party competitors without saved polygons are graded by deduplicated payload count.*
+
+### `20,689`-Frame Grand Benchmark (`QRB3` Public Multi-Scale + Real Screen-Camera + `10,000` Adversarial Negatives)
+
+| Public Benchmark Suite | **`qristal v0.3` (`0 B`)** | Huawei HMS | Google ML Kit | Apple Vision | WeChat CNN+SR | ZXing-C++ |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`QSD` 17-Factor Ladders `@1280px` (`/1,335`)** | **`1,162 (#1)`** | `1,158` | `1,069` | `1,101` | `1,071` | `1,072` |
+| **`QSD` Multi-Scale `@224px` (`/1,400`)** | **`235`** | `234` | `148` | `73` | **`239`** | `104` |
+| **`QSD` Multi-Scale `@320px` (`/1,400`)** | **`552`** | `589` | `431` | `321` | `609` | `358` |
+| **`QSD` Multi-Scale `@640px` (`/1,400`)** | **`1,214`** | `1,249` | `1,144` | `1,065` | `1,307` | `1,071` |
+| **`QSD` Multi-Scale `@1280px` (`/1,400`)** | **`1,337`** | `1,364` | `1,347` | `1,323` | `1,346` | `1,301` |
+| **`Broken QR 104` Checkable (`/26`) + Exploratory (`/78`)** | **`19 / 26` + `16 / 78`** | — | — | `21 / 26` | `14 / 26` | — |
+| **`QR-DN1.0` Real Screen-Camera (`/2,250`)** | **`920 / 2,250` (`0` misdecodes)** | — | — | — | — | — |
+| **Adversarial Non-QR & 3-Finder BCH Impostors (`/10,000`)** | **`0 / 10,000` (`95% UB ≤ 0.02995%`)** | — | — | — | — | — |
 
 ### `v0.2.0` → `v0.3.0` Theoretical Ablation Breakthrough (`Axes 22..25`, `28` Deterministic Scenes)
 
@@ -126,9 +144,10 @@ Requires **Rust 1.82+** (zero external system libraries required).
 # Install prebuilt CLI binary via cargo-binstall (or cargo install qristal-cli)
 cargo binstall qristal-cli
 
-# 1. Run all 52 unit & integration tests across core workspace and standalone benchmark grader
+# 1. Run all 63 unit & differential equivalence tests + Lean 4 / TLA+ formal verification
 cargo test --release --workspace
 cargo test --manifest-path bench/Cargo.toml --release
+node formal/verify-formal.mjs
 
 # 2. Verify host & bare-metal wasm32 #![no_std] core compilation
 cargo check -p qristal-trace -p qristal-hal -p qristal-codec --no-default-features

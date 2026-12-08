@@ -438,6 +438,12 @@ impl PyramidArena {
             return true;
         }
         self.raw_octaves_generation = generation;
+        if self.width != width || self.height != height {
+            self.l1_built_generation = 0;
+            self.built_generation = 0;
+            self.deblur_generation = 0;
+            self.l2_deblur_generation = 0;
+        }
         self.width = width;
         self.height = height;
         self.half_w = width >> 1;
@@ -713,12 +719,17 @@ impl PyramidArena {
         if !self.ensure_raw_octaves(gray_1x, width, height, generation) {
             return false;
         }
-        if self.built_generation == generation && self.width == width && self.height == height {
+        let pixels = width * height;
+        if self.built_generation == generation
+            && self.width == width
+            && self.height == height
+            && self.ret_1x.len() == pixels
+            && self.hdr_1x.len() == pixels
+        {
             return true;
         }
 
         self.built_generation = generation;
-        let pixels = width * height;
 
         // 1. 1x Denoised + Halo-Free Intrinsic Retinex reflectance & adaptive binarization
         self.scratch_u8.resize(pixels, 0);

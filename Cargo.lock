@@ -16,6 +16,7 @@ dependencies = [
 name = "qristal-codec"
 version = "0.3.0"
 dependencies = [
+ "qristal-hal",
  "qristal-trace",
 ]
 

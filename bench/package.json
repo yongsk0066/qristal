@@ -8,7 +8,9 @@
     "build": "cargo build --manifest-path ./Cargo.toml --release",
     "test": "cargo test --manifest-path ./Cargo.toml --release",
     "ablation": "cargo run --manifest-path ./Cargo.toml --release -p qristal-bench -- ablation",
-    "arena": "node ./run-arena.mjs"
+    "arena": "node ./run-arena.mjs",
+    "smoke": "node ./run-grand.mjs --tier smoke",
+    "grand": "node ./run-grand.mjs --tier standard"
   },
   "optionalDependencies": {
     "sharp": "^0.34.0"

@@ -518,7 +518,7 @@ impl TopoState {
     pub fn detect_ring_peaks_on(&mut self, gray: &[u8], width: usize, height: usize) -> usize {
         self.peaks_output.clear();
         let pixels = width.saturating_mul(height);
-        if width < 48 || height < 48 || gray.len() < pixels {
+        if width < 28 || height < 28 || gray.len() < pixels {
             return 0;
         }
         let stride = width + 1;
@@ -623,7 +623,7 @@ impl TopoState {
 
         let min_side = width.min(height) as f64;
         let min_scale = if min_side >= 300.0 { 3.5 } else { 2.4 };
-        let max_scale = (min_side * 0.036).min(16.0);
+        let max_scale = (min_side * 0.048).clamp(3.0, 16.0);
         let mut raw: Vec<[f64; PEAK_STRIDE]> = Vec::new();
         let mut s = min_scale;
         while s <= max_scale {
@@ -645,6 +645,123 @@ impl TopoState {
             }
             s *= 1.22;
         }
+
+        // Sub-Nyquist / Low-PPM Continuous Bilinear Ring Matched Filter (`s in 1.18..3.35 px/mod`):
+        // Resolves `7x7` finders when optical PSF blur attenuates the 1-module white inner ring below
+        // binary Otsu thresholding and below integer-box quantization (`r1 = round(1.5*s)`).
+        let bilerp = |fx: f64, fy: f64| -> f64 {
+            let cx = fx.clamp(0.0, (width - 1) as f64);
+            let cy = fy.clamp(0.0, (height - 1) as f64);
+            let ix = (cx.floor() as usize).min(width - 2);
+            let iy = (cy.floor() as usize).min(height - 2);
+            let tx = cx - ix as f64;
+            let ty = cy - iy as f64;
+            let r0 = iy * width + ix;
+            let r1 = r0 + width;
+            let top = f64::from(gray[r0]) * (1.0 - tx) + f64::from(gray[r0 + 1]) * tx;
+            let bot = f64::from(gray[r1]) * (1.0 - tx) + f64::from(gray[r1 + 1]) * tx;
+            top * (1.0 - ty) + bot * ty
+        };
+
+        let eval_subpixel_ring = |cx: f64, cy: f64, sc: f64| -> (f64, f64, f64) {
+            let reach = 4.25 * sc;
+            if cx < reach
+                || cy < reach
+                || cx + reach >= (width - 1) as f64
+                || cy + reach >= (height - 1) as f64
+            {
+                return (-1e9, 0.0, 0.0);
+            }
+            let c0 = 0.62 * sc;
+            let m_core = (2.0 * bilerp(cx, cy)
+                + bilerp(cx - c0, cy - c0)
+                + bilerp(cx + c0, cy - c0)
+                + bilerp(cx - c0, cy + c0)
+                + bilerp(cx + c0, cy + c0))
+                / 6.0;
+
+            let r1_c = 2.00 * sc;
+            let r1_d = 1.92 * sc;
+            let sep_h = 0.5 * (bilerp(cx - r1_c, cy) + bilerp(cx + r1_c, cy));
+            let sep_v = 0.5 * (bilerp(cx, cy - r1_c) + bilerp(cx, cy + r1_c));
+            if sep_h < m_core + 4.5 || sep_v < m_core + 4.5 {
+                return (-1e9, 0.0, 0.0);
+            }
+            let d00 = bilerp(cx - r1_d, cy - r1_d);
+            let d10 = bilerp(cx + r1_d, cy - r1_d);
+            let d01 = bilerp(cx - r1_d, cy + r1_d);
+            let d11 = bilerp(cx + r1_d, cy + r1_d);
+            if d00.min(d11) < m_core + 4.5 && d10.min(d01) < m_core + 4.5 {
+                return (-1e9, 0.0, 0.0);
+            }
+            let m_sep = (2.0 * sep_h + 2.0 * sep_v + d00 + d10 + d01 + d11) * 0.125;
+
+            let r2 = 3.00 * sc;
+            let r2_m = 1.35 * sc;
+            let out_taps = [
+                bilerp(cx - r2, cy),
+                bilerp(cx + r2, cy),
+                bilerp(cx, cy - r2),
+                bilerp(cx, cy + r2),
+                bilerp(cx - r2, cy - r2_m),
+                bilerp(cx + r2, cy + r2_m),
+                bilerp(cx - r2_m, cy + r2),
+                bilerp(cx + r2_m, cy - r2),
+            ];
+            let m_out: f64 = out_taps.iter().sum::<f64>() * 0.125;
+
+            let d_in = m_sep - m_core;
+            let d_out = m_sep - m_out;
+            if d_in < 9.0 || d_out < 1.8 {
+                return (-1e9, 0.0, 0.0);
+            }
+
+            let r3 = 4.15 * sc;
+            let r3_m = 2.00 * sc;
+            let m_quiet = (bilerp(cx - r3, cy)
+                + bilerp(cx + r3, cy)
+                + bilerp(cx, cy - r3)
+                + bilerp(cx, cy + r3)
+                + bilerp(cx - r3, cy - r3_m)
+                + bilerp(cx + r3, cy + r3_m)
+                + bilerp(cx - r3_m, cy + r3)
+                + bilerp(cx + r3_m, cy - r3))
+                * 0.125;
+            let d_quiet = m_quiet - m_out;
+            if d_quiet < 15.0 {
+                return (-1e9, 0.0, 0.0);
+            }
+            let dark_closed = out_taps.iter().filter(|&&v| v < m_quiet - 9.0).count();
+            if dark_closed < 6 {
+                return (-1e9, 0.0, 0.0);
+            }
+
+            let resp = d_in.min(d_out * 2.5) + 0.18 * d_quiet - 0.22 * (m_core - m_out).abs();
+            if resp <= 4.5 {
+                return (resp, 0.0, 0.0);
+            }
+            let rq = (4.2 * sc).ceil() as isize;
+            let icx = cx.round() as isize;
+            let icy = cy.round() as isize;
+            let bx0 = (icx - rq).clamp(0, width as isize) as usize;
+            let by0 = (icy - rq).clamp(0, height as isize) as usize;
+            let bx1 = (icx + rq + 1).clamp(0, width as isize) as usize;
+            let by1 = (icy + rq + 1).clamp(0, height as isize) as usize;
+            let a4 = ((bx1 - bx0) * (by1 - by0)).max(1) as f64;
+            let s4 = f64::from(
+                self.sat[by1 * stride + bx1] + self.sat[by0 * stride + bx0]
+                    - self.sat[by0 * stride + bx1]
+                    - self.sat[by1 * stride + bx0],
+            );
+            let sq4 = self.sat2[by1 * stride + bx1] + self.sat2[by0 * stride + bx0]
+                - self.sat2[by0 * stride + bx1]
+                - self.sat2[by1 * stride + bx0];
+            let mean4 = s4 / a4;
+            let sigma = (sq4 / a4 - mean4 * mean4).max(16.0).sqrt();
+            let c_snr = resp / sigma;
+            let z = c_snr * (2.6 * sc).max(3.2);
+            (resp, c_snr, z)
+        };
 
         let rank = |p: &[f64; PEAK_STRIDE]| p[5] * (0.65 + 0.35 * (p[4] * 3.0).min(1.5));
         raw.sort_by(|a, b| rank(b).total_cmp(&rank(a)));
@@ -689,6 +806,125 @@ impl TopoState {
 
         for pk in &nms {
             self.peaks_output.extend_from_slice(pk);
+        }
+
+        // Run continuous bilinear sub-Nyquist ring sweep ONLY on genuine low-resolution frames
+        // (`max_side <= 360`, e.g. `@224px / @320px / axis27`) OR `<= 680px` frames lacking 3 strong integer finders!
+        let max_side = width.max(height) as f64;
+        let strong_integer_peaks = nms.iter().filter(|p| p[5] >= 3.8).count();
+        let run_subnyquist = max_side <= 360.0 || (max_side <= 680.0 && strong_integer_peaks < 3);
+
+        let mut sub_raw: Vec<[f64; PEAK_STRIDE]> = Vec::new();
+        if run_subnyquist && nms.len() < 24 {
+            let sub_hi = if min_side >= 300.0 { 3.35 } else { 2.38 };
+            for &sc in &[1.20_f64, 1.44, 1.72, 2.04, 2.36, 2.82, 3.30] {
+                if sc > sub_hi || sc > max_scale {
+                    break;
+                }
+                let rf = (3.4 * sc).round().max(4.0) as isize;
+                let rq = rf + (1.25 * sc).round().max(2.0) as isize;
+                let margin = (rq as usize) + 1;
+                if margin * 2 >= width || margin * 2 >= height {
+                    continue;
+                }
+                let step = if sc < 1.85 && max_side <= 360.0 {
+                    1usize
+                } else {
+                    2usize
+                };
+                let mut y = margin;
+                while y < height - margin {
+                    let iy = y as isize;
+                    let mut x = margin;
+                    while x < width - margin {
+                        let ix = x as isize;
+                        // Fast O(1) 3-box integral pre-screen rejects >99.5% of background pixels
+                        let (sc3, ac3) = box_u32(&self.sat, ix - 1, iy - 1, ix + 2, iy + 2);
+                        let (sf, af) =
+                            box_u32(&self.sat, ix - rf, iy - rf, ix + rf + 1, iy + rf + 1);
+                        let (sq, aq) =
+                            box_u32(&self.sat, ix - rq, iy - rq, ix + rq + 1, iy + rq + 1);
+                        let aq_ring = aq - af;
+                        if ac3 > 0.0 && af > ac3 && aq_ring > 0.0 {
+                            let mc3 = sc3 / ac3;
+                            let mf = sf / af;
+                            let mq = (sq - sf) / aq_ring;
+                            if mq - mc3 >= 28.0 && mf >= mc3 + 5.0 && mf <= mq - 10.0 {
+                                let (resp, c_snr, z) =
+                                    eval_subpixel_ring(x as f64 + 0.5, y as f64 + 0.5, sc);
+                                if z >= 3.3 && resp >= 5.5 {
+                                    sub_raw.push([
+                                        x as f64 + 0.5,
+                                        y as f64 + 0.5,
+                                        sc,
+                                        resp,
+                                        c_snr,
+                                        z,
+                                    ]);
+                                }
+                            }
+                        }
+                        x += step;
+                    }
+                    y += step;
+                }
+            }
+        }
+
+        if !sub_raw.is_empty() && nms.len() < 24 {
+            sub_raw.sort_by(|a, b| rank(b).total_cmp(&rank(a)));
+            let mut sub_added = 0usize;
+            for pk in &sub_raw {
+                let suppressed = nms.iter().any(|k| {
+                    let rad = (pk[2].min(k[2]) * 4.0).max(8.0);
+                    (pk[0] - k[0]).hypot(pk[1] - k[1]) < rad
+                });
+                if suppressed {
+                    continue;
+                }
+                let mut best = *pk;
+                let mut best_r = rank(pk);
+                for &s_mul in &[0.93_f64, 1.0, 1.07] {
+                    let s_try = pk[2] * s_mul;
+                    for &dy in &[-0.70_f64, -0.35, 0.0, 0.35, 0.70] {
+                        for &dx in &[-0.70_f64, -0.35, 0.0, 0.35, 0.70] {
+                            let cx = pk[0] + dx;
+                            let cy = pk[1] + dy;
+                            let (resp, c_snr, z) = eval_subpixel_ring(cx, cy, s_try);
+                            let cand = [cx, cy, s_try, resp, c_snr, z];
+                            let r = rank(&cand);
+                            if r > best_r {
+                                best_r = r;
+                                best = cand;
+                            }
+                        }
+                    }
+                }
+                // Second fine `±0.16 px` pass for `< 0.10 px` sub-Nyquist lattice alignment
+                let seed = best;
+                for &dy in &[-0.16_f64, 0.0, 0.16] {
+                    for &dx in &[-0.16_f64, 0.0, 0.16] {
+                        if dx == 0.0 && dy == 0.0 {
+                            continue;
+                        }
+                        let cx = seed[0] + dx;
+                        let cy = seed[1] + dy;
+                        let (resp, c_snr, z) = eval_subpixel_ring(cx, cy, seed[2]);
+                        let cand = [cx, cy, seed[2], resp, c_snr, z];
+                        let r = rank(&cand);
+                        if r > best_r {
+                            best_r = r;
+                            best = cand;
+                        }
+                    }
+                }
+                nms.push(best);
+                self.peaks_output.extend_from_slice(&best);
+                sub_added += 1;
+                if sub_added >= 8 || nms.len() >= 24 {
+                    break;
+                }
+            }
         }
         nms.len()
     }

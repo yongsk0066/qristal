@@ -3,7 +3,7 @@
 extern crate alloc;
 
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 /// ITU-R BT.709 integer luma weights in Q16 fixed-point (`13933 + 46871 + 4732 = 65536`).
 pub const LUMA_Q16_R: u32 = 13_933;
@@ -731,6 +731,274 @@ pub struct BudgetTracker<'a> {
     max_evals: usize,
     evals: AtomicUsize,
     abort_flag: Option<&'a core::sync::atomic::AtomicBool>,
+    ledger: VerificationLedger,
+}
+
+/// Frame-scoped fixed-point (`Q48`, `1.0 == 2^48`) Boole Union-Bound False-Positive Verification Ledger.
+///
+/// Tracks cumulative pre-grammar RS nullspace collision probability mass across all attempted trials
+/// within a frame (`\sum_{j=1}^M 2^{-r_{v,\text{eff}, j}} \le \alpha_{\text{frame}}`), requiring ZERO
+/// independence assumption across correlated single-frame channels (Retinex / HDR / Deblur) while
+/// penalizing adaptively `|LLR|`-selected blocks by `ADAPTIVE_SELECTION_PENALTY_BITS = 4` bits and
+/// granting untouched holdout RS blocks (`0` selected columns) their full unpenalized parity dimension.
+/// Frame-Wide Fixed-Point (`Q48`) Boole Union-Bound Algebraic Budget Ledger.
+///
+/// **Mathematical Scope & Soundness Boundary**:
+/// - Enforces the exact deterministic budget invariant `\sum_{t \in Admitted} 2^{-r_{v,eff}(t)} <= target_alpha_q48`
+///   across all concurrent worker threads via lock-free atomic `CAS`.
+/// - Interpreting `2^{-r_{v,eff}}` as a true camera-space false-positive probability relies on the
+///   uniform random quotient-syndrome model plus the `4`-bit adaptive `|LLR|` selection deduction
+///   (`ADAPTIVE_SELECTION_PENALTY_BITS`). Consequently, end-to-end false-positive guarantees must
+///   always be co-certified empirically via Clopper-Pearson confidence upper bounds on adversarial
+///   non-QR and 3-finder BCH-valid impostor corpora.
+pub struct VerificationLedger {
+    target_alpha_q48: u64,
+    spent_alpha_q48: AtomicU64,
+    trials: AtomicUsize,
+}
+
+impl VerificationLedger {
+    /// Default pre-grammar frame-level false-positive budget `\alpha = 2^-24` (`2^(48 - 24) = 2^24` Q48 units).
+    pub const DEFAULT_TARGET_ALPHA_Q48: u64 = 1u64 << 24;
+
+    /// Conservative codimension deduction (`4` bits) for RS blocks whose unknown bit columns were
+    /// selected adaptively by sorting image `|LLR|` (empirically upper-bounding periodic correlation loss).
+    pub const ADAPTIVE_SELECTION_PENALTY_BITS: usize = 4;
+
+    #[inline]
+    pub const fn new(target_alpha_q48: u64) -> Self {
+        Self {
+            target_alpha_q48,
+            spent_alpha_q48: AtomicU64::new(0),
+            trials: AtomicUsize::new(0),
+        }
+    }
+
+    /// Computes effective independent verification codimension `r_{v,eff}` separating untouched
+    /// holdout RS blocks (`0` adaptive columns, `0` penalty) from touched blocks (`-4` bit penalty).
+    #[inline]
+    pub const fn effective_codimension(holdout_rv_bits: usize, touched_rv_bits: usize) -> usize {
+        holdout_rv_bits
+            .saturating_add(touched_rv_bits.saturating_sub(Self::ADAPTIVE_SELECTION_PENALTY_BITS))
+    }
+
+    /// Atomically reserves and spends `2^{-r_{v,eff}}` from the frame's Boole Union-Bound budget
+    /// BEFORE inspecting whether the trial's syndrome check passes.
+    ///
+    /// Returns `Some((effective_rv_bits, cumulative_log2_fpr))` iff `eff_rv >= 26` and cumulative
+    /// frame false-positive bound remains `<= target_alpha_q48`.
+    #[inline]
+    pub fn try_admit_trial(
+        &self,
+        holdout_rv_bits: usize,
+        touched_rv_bits: usize,
+    ) -> Option<(usize, i32)> {
+        let eff_rv = Self::effective_codimension(holdout_rv_bits, touched_rv_bits);
+        if eff_rv < 26 {
+            return None;
+        }
+        // In Q48 fixed-point (`1.0 = 2^48`), `2^-eff_rv = 2^(48 - eff_rv)`.
+        // Clamp minimum cost to `1` Q48 unit (`2^-48`) so even `eff_rv >= 48` trials increment strictly.
+        let cost_q48 = if eff_rv >= 48 {
+            1u64
+        } else {
+            1u64 << (48 - eff_rv)
+        };
+
+        let mut prev = self.spent_alpha_q48.load(Ordering::Relaxed);
+        let new_spent = loop {
+            let cand = prev.saturating_add(cost_q48);
+            if cand > self.target_alpha_q48 {
+                return None;
+            }
+            match self.spent_alpha_q48.compare_exchange_weak(
+                prev,
+                cand,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break cand,
+                Err(actual) => prev = actual,
+            }
+        };
+        self.trials.fetch_add(1, Ordering::Relaxed);
+
+        // Conservative integer ceiling of `log2(new_spent / 2^48)`:
+        // if `new_spent` has highest set bit at `b` (`2^b <= new_spent < 2^(b+1)`),
+        // `ceil_log2(new_spent) <= (64 - new_spent.leading_zeros())`, minus `48`.
+        let ceil_log2_q48 = if new_spent.is_power_of_two() {
+            (63 - new_spent.leading_zeros()) as i32
+        } else {
+            (64 - new_spent.leading_zeros()) as i32
+        };
+        Some((eff_rv, ceil_log2_q48 - 48))
+    }
+
+    #[inline]
+    pub fn trials(&self) -> usize {
+        self.trials.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn spent_alpha_q48(&self) -> u64 {
+        self.spent_alpha_q48.load(Ordering::Relaxed)
+    }
+}
+
+impl Default for VerificationLedger {
+    #[inline]
+    fn default() -> Self {
+        Self::new(Self::DEFAULT_TARGET_ALPHA_Q48)
+    }
+}
+
+// ==================== 4-LANE SIMD128 FAST WALSH-HADAMARD TRANSFORM (`#![no_std]`) ====================
+
+/// Pure `#![no_std]` scalar reference 4-lane in-place Fast Walsh-Hadamard Transform:
+/// `out[z][lane] = \sum_{\alpha=0}^{N-1} in[\alpha][lane] * (-1)^{popcount(\alpha & z)}`
+/// for `N = spectrum.len() = 2^k`.
+#[inline]
+pub fn fwht_f32x4_scalar(spectrum: &mut [[f32; 4]]) {
+    let n = spectrum.len();
+    if n <= 1 || !n.is_power_of_two() {
+        return;
+    }
+    let mut h = 1usize;
+    while h < n {
+        let step = h << 1;
+        let mut base = 0usize;
+        while base < n {
+            for j in base..(base + h) {
+                let u = spectrum[j];
+                let v = spectrum[j + h];
+                spectrum[j] = [u[0] + v[0], u[1] + v[1], u[2] + v[2], u[3] + v[3]];
+                spectrum[j + h] = [u[0] - v[0], u[1] - v[1], u[2] - v[2], u[3] - v[3]];
+            }
+            base += step;
+        }
+        h = step;
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
+fn fwht_f32x4_wasm(spectrum: &mut [[f32; 4]]) {
+    use core::arch::wasm32::*;
+    let n = spectrum.len();
+    if n <= 1 || !n.is_power_of_two() {
+        return;
+    }
+    let mut h = 1usize;
+    let ptr = spectrum.as_mut_ptr();
+    while h < n {
+        let step = h << 1;
+        let mut base = 0usize;
+        while base < n {
+            for j in base..(base + h) {
+                // SAFETY: `j < j + h < base + step <= n`, and each `[f32; 4]` is 16 bytes.
+                unsafe {
+                    let pj = ptr.add(j) as *mut v128;
+                    let pk = ptr.add(j + h) as *mut v128;
+                    let u = v128_load(pj);
+                    let v = v128_load(pk);
+                    v128_store(pj, f32x4_add(u, v));
+                    v128_store(pk, f32x4_sub(u, v));
+                }
+            }
+            base += step;
+        }
+        h = step;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn fwht_f32x4_neon(spectrum: &mut [[f32; 4]]) {
+    use core::arch::aarch64::*;
+    let n = spectrum.len();
+    if n <= 1 || !n.is_power_of_two() {
+        return;
+    }
+    let mut h = 1usize;
+    let ptr = spectrum.as_mut_ptr();
+    while h < n {
+        let step = h << 1;
+        let mut base = 0usize;
+        while base < n {
+            for j in base..(base + h) {
+                // SAFETY: `aarch64` mandates NEON and `j < j + h < n`.
+                unsafe {
+                    let pj = ptr.add(j) as *mut f32;
+                    let pk = ptr.add(j + h) as *mut f32;
+                    let u = vld1q_f32(pj);
+                    let v = vld1q_f32(pk);
+                    vst1q_f32(pj, vaddq_f32(u, v));
+                    vst1q_f32(pk, vsubq_f32(u, v));
+                }
+            }
+            base += step;
+        }
+        h = step;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn fwht_f32x4_sse(spectrum: &mut [[f32; 4]]) {
+    use core::arch::x86_64::*;
+    let n = spectrum.len();
+    if n <= 1 || !n.is_power_of_two() {
+        return;
+    }
+    let mut h = 1usize;
+    let ptr = spectrum.as_mut_ptr();
+    while h < n {
+        let step = h << 1;
+        let mut base = 0usize;
+        while base < n {
+            for j in base..(base + h) {
+                // SAFETY: SSE is baseline on all `x86_64` targets and `j < j + h < n`.
+                unsafe {
+                    let pj = ptr.add(j) as *mut f32;
+                    let pk = ptr.add(j + h) as *mut f32;
+                    let u = _mm_loadu_ps(pj);
+                    let v = _mm_loadu_ps(pk);
+                    _mm_storeu_ps(pj, _mm_add_ps(u, v));
+                    _mm_storeu_ps(pk, _mm_sub_ps(u, v));
+                }
+            }
+            base += step;
+        }
+        h = step;
+    }
+}
+
+/// Hardware-dispatched 4-lane (`f32x4` SIMD128 / NEON / SSE / Scalar) in-place Fast Walsh-Hadamard Transform.
+///
+/// Evaluates 4 parallel real Walsh spectra (`[E_sparse, g_DC, g_gradX, g_gradY]`) simultaneously in
+/// `O(k * 2^k)` 128-bit vector butterfly operations (`16 KB` L1-resident at `k = 10`).
+#[inline]
+pub fn fwht_f32x4_inplace(spectrum: &mut [[f32; 4]]) {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        fwht_f32x4_wasm(spectrum);
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        fwht_f32x4_neon(spectrum);
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        fwht_f32x4_sse(spectrum);
+    }
+    #[cfg(not(any(
+        all(target_arch = "wasm32", target_feature = "simd128"),
+        target_arch = "aarch64",
+        target_arch = "x86_64"
+    )))]
+    {
+        fwht_f32x4_scalar(spectrum);
+    }
 }
 
 impl<'a> BudgetTracker<'a> {
@@ -746,6 +1014,11 @@ impl<'a> BudgetTracker<'a> {
         abort_flag: Option<&'a core::sync::atomic::AtomicBool>,
     ) -> Self {
         let start_us = clock.now_us();
+        let alpha_q48 = if policy.max_hypothesis_evaluations >= 256 {
+            VerificationLedger::DEFAULT_TARGET_ALPHA_Q48 << 6
+        } else {
+            VerificationLedger::DEFAULT_TARGET_ALPHA_Q48 << 4
+        };
         Self {
             clock,
             start_us,
@@ -753,7 +1026,13 @@ impl<'a> BudgetTracker<'a> {
             max_evals: policy.max_hypothesis_evaluations,
             evals: AtomicUsize::new(0),
             abort_flag,
+            ledger: VerificationLedger::new(alpha_q48),
         }
+    }
+
+    #[inline]
+    pub fn verification_ledger(&self) -> &VerificationLedger {
+        &self.ledger
     }
 
     #[inline]
@@ -1062,5 +1341,75 @@ mod tests {
         extract_luma_scaled_and_histogram(view, &mut half, 8, 6, &mut half_hist);
         let total_hist: u32 = half_hist.iter().sum();
         assert_eq!(total_hist, 48);
+    }
+
+    #[test]
+    fn verification_ledger_enforces_cumulative_union_bound_and_holdout_bonus() {
+        // Target alpha = 2^-24 (Q48 = 2^24).
+        // With touched_rv = 31 -> eff_rv = 31 - 4 = 27 -> cost per trial = 2^(48 - 27) = 2^21.
+        // Exactly 8 trials (`8 * 2^21 = 2^24`) fit inside `2^-24`; trial #9 MUST be rejected!
+        let ledger = VerificationLedger::default();
+        for t in 1..=8 {
+            let res = ledger.try_admit_trial(0, 31);
+            assert!(res.is_some(), "trial {t} should fit in 2^-24 union bound");
+            let (eff_rv, log2_fpr) = res.unwrap();
+            assert_eq!(eff_rv, 27);
+            assert!(log2_fpr <= -24);
+        }
+        assert_eq!(ledger.trials(), 8);
+        assert!(
+            ledger.try_admit_trial(0, 31).is_none(),
+            "9th trial at eff_rv=27 exceeds 2^-24 frame union bound and must be rejected"
+        );
+
+        // Untouched holdout blocks incur ZERO adaptive-selection penalty:
+        let ledger2 = VerificationLedger::default();
+        let (eff_holdout, log2_h) = ledger2.try_admit_trial(32, 0).expect("holdout 32 bits");
+        assert_eq!(eff_holdout, 32);
+        assert_eq!(log2_h, -32);
+    }
+
+    #[test]
+    fn simd_fwht_f32x4_matches_scalar_and_direct_walsh_characters() {
+        let k = 6usize;
+        let n = 1usize << k;
+        let mut orig = alloc::vec![[0.0_f32; 4]; n];
+        for (alpha, slot) in orig.iter_mut().enumerate() {
+            let a = alpha as f32;
+            *slot = [
+                (a * 0.37).sin() * 2.5,
+                (a * 0.19 + 1.0).cos() * 0.8,
+                ((alpha ^ 21) as f32) * 0.03 - 0.9,
+                if alpha % 3 == 0 { 1.25 } else { -0.45 },
+            ];
+        }
+
+        let mut simd_buf = orig.clone();
+        let mut scalar_buf = orig.clone();
+        fwht_f32x4_inplace(&mut simd_buf);
+        fwht_f32x4_scalar(&mut scalar_buf);
+
+        for z in 0..n {
+            for lane in 0..4 {
+                assert!(
+                    (simd_buf[z][lane] - scalar_buf[z][lane]).abs() <= 1e-5,
+                    "SIMD vs scalar mismatch at z={z}, lane={lane}"
+                );
+                let mut direct = 0.0_f32;
+                for (alpha, coeff) in orig.iter().enumerate() {
+                    let sign = if ((alpha & z).count_ones() & 1) == 0 {
+                        1.0_f32
+                    } else {
+                        -1.0_f32
+                    };
+                    direct += coeff[lane] * sign;
+                }
+                assert!(
+                    (simd_buf[z][lane] - direct).abs() <= 1e-4,
+                    "FWHT vs direct Walsh sum mismatch at z={z}, lane={lane}: got {}, expected {direct}",
+                    simd_buf[z][lane]
+                );
+            }
+        }
     }
 }

@@ -5,6 +5,23 @@ All notable changes to `qristal` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] - 2026-12-08
+
+### Added
+- **Machine-Checked Formal Verification Suite (`formal/`, `.github/workflows/ci.yml`)**:
+  - **Lean 4 (`leanprover/lean4:v4.36.0`, `formal/lean4/GictProofs.lean`)**: 16 constructive machine-checked theorems (`0 sorryAx`, `0` custom axioms) proving MDS Spatial Witness uniqueness, Codeword Gauge Invariance, General Codeword Quotient Identifiability ($k_{\text{alias}} = \operatorname{rank}(F N_K)$), 0-Cochain Triangle Coboundary Exactness ($d_1(d_0 z) \equiv 0$), Affine Fiber Kernel Bijection ($|W^{-1}(y)| = |\ker W|$), Finite Boole Union Bound, Punctured Geometric Syndrome Distance Lower Bound, Joint Algebraic–Optical Dual Separation, and Multi-Block Trial Ledger Conservation.
+  - **TLA+ (`TLC v1.7.4`, `formal/tla/`)**: Exhaustive finite-state model checking of `GictBlockSchurEquivalence.tla` (`1,024` CI / `262,144` full states verifying Quotient-First Block-Schur projection against joint parity elimination) and `GictUnifiedKernel.tla` (`309,136` distinct states / `478,496` transitions verifying concurrent multi-thread `VerificationLedger` safety, `rank(F N_K) == 0` uniqueness, non-rejecting `d_G` certification, and consistent-wrong Tier-1 $\to$ Tier-2 unpinned fallback).
+- **Geometry-Induced Coding Theory (GICT) & 2nd-Gen GASI Unified Kernel (`qristal-codec`, `qristal-hal`, `qristal-vision`)**:
+  - **Full `1..=81`-Block `BlockSchurQuotientSolver` (`binary_nullspace.rs`)**: Eliminates `MAX_COUPLED_PARITY_ROWS` truncation by projecting local erasures $E_b$ per RS block into a `256`-byte `[u64; 32]` global RREF spatial quotient basis with exact Parity Information Conservation (`ParityBudgetDecomposition`: $m = r_e + r_g + r_v$), `[u64; 4]` symbol-footprint MDS Spatial Witness fast-paths, and word-packed exact `k_alias = rank(F N_K)` codeword quotient enumeration (`refinement_rust_kernel_matches_exhaustive_codeword_quotient_and_consistent_wrong_topo_fallback`).
+  - **0-Cochain Physical Topological Geometry Code (`TopologicalConstraintSet`, `surface_field.rs`)**: Extracts heuristic Dirichlet anchor zero-pins (`Rule T1`) and smooth 0-cochain coboundaries $(d_0 z)(a, b) = z_a \oplus z_b = 0$ (`Rule T2`, excluding unsound 0-cell triple loops per Lean 4 Theorem 8) with mandatory end-to-end Tier-1 $\to$ Tier-2 unpinned recovery.
+  - **4-Lane Sparse SIMD128 `Walsh–Quotient` 2D PSF Optical Solver & `VerificationLedger`**: Added `fwht_f32x4_inplace` (`aarch64-neon`, `wasm32-simd128`, `x86_64-sse2`, scalar), `VerificationLedger` (`Q48` atomic Boole Union-Bound ledger), pose-local 8-kernel `5x5` finder PSF & reflectance calibration (`estimate_module_psf_5x5_and_reflectance`), `try_rs_walsh_quotient_optical_block` (`3 / 7` at `13.6 ms` `16ms`-realtime on `Axis 27`), and post-NMS low-resolution continuous bilinear sub-Nyquist ring detection (`topo_finder.rs`).
+- **`20,689`-Frame `QRB3` Grand Benchmark & `AffinePayloadObservabilityAnalyzer` (`bench/`)**:
+  - Added `bench/run-grand.mjs`, `bench/grand-datasets.lock.json`, `QRB3` `Gray8`/`RGBA8` streaming, `qristal-bench stress-fpr` (`10,000` adversarial non-QR & 3-finder BCH-valid impostors: `0 / 10,000` FP, 95% Clopper-Pearson UB $\le 0.02995\%$), `qristal-bench gict-analyze` (exact $\mathbb{F}_2$-affine ISO Byte-mode $q(p) = a \oplus L p$ rank & Monte Carlo verifier), and `Axes 26..27` 2nd-Gen GASI ablation suite (`bench/baselines/v0.3.1-grand-standard.json`).
+
+### Fixed
+- **Cross-Instance `PyramidArena` & `Projection` Generation Isolation (`engine.rs`, `arena_pyramid.rs`, `projection.rs`)**: Replaced per-instance `generation += 1` counters with a process-wide monotonic `AtomicU64` generation stride (`+2,000,000` per frame) and dimension-change cache invalidation so multiple `VisionEngine` instances interleaved on the same thread never collide on thread-local pyramid buffers.
+- **Out-of-Order Trailing-Pivot RREF Reduction (`GlobalSpatialQuotientBasis::fold_quotient_row`)**: Reduced newly inserted quotient pivots against pre-existing lower-row pivots before upward elimination, preserving exact canonical RREF regardless of row insertion order.
+
 ## [0.3.0] - 2026-12-08
 
 ### Added

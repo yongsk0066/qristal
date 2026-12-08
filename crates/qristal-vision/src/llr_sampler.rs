@@ -2,8 +2,9 @@ use alloc::vec;
 use alloc::vec::Vec;
 use qristal_codec::tables::{fixed_function_bit, Version};
 use qristal_codec::{
-    decode_soft_grid, extract_soft_version_info, probe_format_plausibility,
-    try_disjoint_phase_slip_recovery, DecodedQrPayload, SoftGrid,
+    decode_soft_grid_with_context, extract_soft_version_info, probe_format_plausibility,
+    try_disjoint_phase_slip_recovery_with_context, DecodedQrPayload, ModuleOpticalContext,
+    SoftGrid, TopologicalConstraintSet,
 };
 use qristal_hal::BudgetTracker;
 
@@ -71,7 +72,7 @@ pub fn sample_rectified_llr(
     calibrate_raw_modules_to_llr(&raw_mod, qr_size, dealias_mode)
 }
 
-fn calibrate_raw_modules_to_llr(
+pub(crate) fn calibrate_raw_modules_to_llr(
     raw_mod: &[f32],
     qr_size: usize,
     dealias_mode: u32,
@@ -588,7 +589,213 @@ fn sample_low_snr_global_llr(rectified: &[u8], geom: RectifiedGeom) -> Option<So
     SoftGrid::new(qr_size, llr)
 }
 
+/// Estimates a pose-local `5x5` module-domain optical PSF stencil `A` and affine-calibrated unit
+/// reflectance observation grid `y_obs` (`+1.0` = white, `-1.0` = dark) directly from the three
+/// `8x8` finder+separator interior `4x4` cores (`3 * 16 = 48` modules whose entire `5x5` PSF
+/// support is 100% known by ISO/IEC 18004).
+///
+/// Compares an 8-kernel physical PSF bank (`4` isotropic Gaussians `sigma in [0.58, 0.76, 0.96, 1.18]`
+/// plus `4` directional motion-blur kernels `0°, 45°, 90°, 135°`) against the unblurred `Dirac` impulse
+/// via per-corner linear least squares (`raw_{k,i} = alpha_k * (A s)_{k,i} + beta_k`), returning `None`
+/// on sharp images (`< 3 us`) so clean frames incur zero 2D PSF overhead.
+pub(crate) fn estimate_module_psf_5x5_and_reflectance(
+    raw_mod: &[f32],
+    qr_size: usize,
+    sub_nyquist_pitch: bool,
+) -> Option<(Vec<f32>, [f32; 25])> {
+    let ver = Version::from_matrix_size(qr_size)?;
+    if qr_size < 21 || raw_mod.len() < qr_size * qr_size {
+        return None;
+    }
+
+    let make_gaussian = |sigma: f32| -> [f32; 25] {
+        let mut k = [0.0_f32; 25];
+        let inv_2s2 = 0.5 / (sigma * sigma);
+        let mut sum = 0.0_f32;
+        for dr in -2isize..=2 {
+            for dc in -2isize..=2 {
+                let d2 = (dr * dr + dc * dc) as f32;
+                let w = (-d2 * inv_2s2).exp();
+                k[((dr + 2) * 5 + (dc + 2)) as usize] = w;
+                sum += w;
+            }
+        }
+        let inv = 1.0 / sum;
+        for v in &mut k {
+            *v *= inv;
+        }
+        k
+    };
+
+    let make_motion = |dx: isize, dy: isize| -> [f32; 25] {
+        let mut k = [0.006_f32; 25];
+        let taps = [0.15_f32, 0.22, 0.26, 0.22, 0.15];
+        for (idx_t, step) in (-2isize..=2).enumerate() {
+            let r = (2 + step * dy) as usize;
+            let c = (2 + step * dx) as usize;
+            k[r * 5 + c] += taps[idx_t];
+        }
+        let sum: f32 = k.iter().sum();
+        let inv = 1.0 / sum;
+        for v in &mut k {
+            *v *= inv;
+        }
+        k
+    };
+
+    let mut dirac = [0.0_f32; 25];
+    dirac[12] = 1.0;
+
+    let candidates: [[f32; 25]; 8] = [
+        make_gaussian(0.58),
+        make_gaussian(0.76),
+        make_gaussian(0.96),
+        make_gaussian(1.18),
+        make_motion(1, 0),
+        make_motion(0, 1),
+        make_motion(1, 1),
+        make_motion(1, -1),
+    ];
+
+    let corner_bases = [(0usize, 0usize), (0, qr_size - 8), (qr_size - 8, 0)];
+    let fit_kernel = |psf: &[f32; 25]| -> Option<(f32, [f32; 3], [f32; 3])> {
+        let mut total_sse = 0.0_f32;
+        let mut alphas = [0.0_f32; 3];
+        let mut betas = [0.0_f32; 3];
+        for (ci, &(rb, cb)) in corner_bases.iter().enumerate() {
+            let mut t_vals = [0.0_f32; 16];
+            let mut y_vals = [0.0_f32; 16];
+            let mut mean_t = 0.0_f32;
+            let mut mean_y = 0.0_f32;
+            let mut idx = 0usize;
+            for dr_c in 2..=5 {
+                for dc_c in 2..=5 {
+                    let r = rb + dr_c;
+                    let c = cb + dc_c;
+                    let mut conv = 0.0_f32;
+                    for dr in -2isize..=2 {
+                        let rr = (r as isize + dr) as usize;
+                        for dc in -2isize..=2 {
+                            let cc = (c as isize + dc) as usize;
+                            let s_val = if fixed_function_bit(ver, rr, cc) == Some(1) {
+                                -1.0_f32
+                            } else {
+                                1.0_f32
+                            };
+                            conv += psf[((dr + 2) * 5 + (dc + 2)) as usize] * s_val;
+                        }
+                    }
+                    let y = raw_mod[r * qr_size + c];
+                    t_vals[idx] = conv;
+                    y_vals[idx] = y;
+                    mean_t += conv;
+                    mean_y += y;
+                    idx += 1;
+                }
+            }
+            mean_t *= 0.0625;
+            mean_y *= 0.0625;
+            let mut var_t = 0.0_f32;
+            let mut cov_ty = 0.0_f32;
+            for i in 0..16 {
+                let dt = t_vals[i] - mean_t;
+                let dy = y_vals[i] - mean_y;
+                var_t += dt * dt;
+                cov_ty += dt * dy;
+            }
+            if var_t < 1e-4 {
+                return None;
+            }
+            let alpha = cov_ty / var_t;
+            if alpha < 6.0 {
+                return None;
+            }
+            let beta = mean_y - alpha * mean_t;
+            let mut sse = 0.0_f32;
+            for i in 0..16 {
+                let err = y_vals[i] - (alpha * t_vals[i] + beta);
+                sse += err * err;
+            }
+            total_sse += sse;
+            alphas[ci] = alpha;
+            betas[ci] = beta;
+        }
+        Some((total_sse, alphas, betas))
+    };
+
+    let (dirac_sse, _, _) = fit_kernel(&dirac)?;
+    if dirac_sse <= 1e-3 {
+        return None;
+    }
+
+    let mut best_fit: Option<(f32, [f32; 25], [f32; 3], [f32; 3])> = None;
+    for cand in &candidates {
+        if let Some((sse, a, b)) = fit_kernel(cand) {
+            if best_fit.as_ref().is_none_or(|bf| sse < bf.0) {
+                best_fit = Some((sse, *cand, a, b));
+            }
+        }
+    }
+    let (best_sse, best_psf, alphas, betas) = best_fit?;
+    let gate = if sub_nyquist_pitch { 0.97 } else { 0.88 };
+    if best_sse > dirac_sse * gate {
+        return None;
+    }
+
+    let span = (qr_size as f32 - 8.0).max(1.0);
+    let mut y_obs = vec![0.0_f32; qr_size * qr_size];
+    for r in 0..qr_size {
+        let v = ((r as f32 - 3.5) / span).clamp(-0.25, 1.25);
+        for c in 0..qr_size {
+            let u = ((c as f32 - 3.5) / span).clamp(-0.25, 1.25);
+            let a_rc =
+                (alphas[0] + (alphas[1] - alphas[0]) * u + (alphas[2] - alphas[0]) * v).max(4.0);
+            let b_rc = betas[0] + (betas[1] - betas[0]) * u + (betas[2] - betas[0]) * v;
+            y_obs[r * qr_size + c] = ((raw_mod[r * qr_size + c] - b_rc) / a_rc).clamp(-1.45, 1.45);
+        }
+    }
+
+    Some((y_obs, best_psf))
+}
+
+fn estimate_pose_psf_5x5_and_reflectance(
+    rectified: &[u8],
+    geom: RectifiedGeom,
+) -> Option<(Vec<f32>, [f32; 25])> {
+    let RectifiedGeom {
+        output_size,
+        content_offset,
+        module_pitch,
+        qr_size,
+    } = geom;
+    if output_size < 21 || rectified.len() < output_size * output_size || module_pitch <= 0.5 {
+        return None;
+    }
+    let mut raw_mod = vec![0.0_f32; qr_size * qr_size];
+    let step = 0.22 * module_pitch;
+    let use_3x3 = module_pitch >= 3.5;
+    for r in 0..qr_size {
+        let cy = content_offset + (r as f64 + 0.5) * module_pitch;
+        for c in 0..qr_size {
+            let cx = content_offset + (c as f64 + 0.5) * module_pitch;
+            raw_mod[r * qr_size + c] = if use_3x3 {
+                let mut acc = 0.0_f32;
+                for dy in [-step, 0.0, step] {
+                    for dx in [-step, 0.0, step] {
+                        acc += sample_bilinear(rectified, output_size, cx + dx, cy + dy);
+                    }
+                }
+                acc * (1.0 / 9.0)
+            } else {
+                sample_bilinear(rectified, output_size, cx, cy)
+            };
+        }
+    }
+    estimate_module_psf_5x5_and_reflectance(&raw_mod, qr_size, module_pitch <= 2.35)
+}
+
 /// Complete Stage IV pure-Rust rectified evaluator with sub-millisecond `BudgetTracker` gating.
+#[inline]
 pub fn evaluate_rectified_samplers(
     rectified: &[u8],
     geom: RectifiedGeom,
@@ -597,7 +804,58 @@ pub fn evaluate_rectified_samplers(
     missing_finders: bool,
     budget: &BudgetTracker<'_>,
 ) -> Option<RectifiedOutcome> {
+    evaluate_rectified_samplers_with_basins(
+        rectified,
+        geom,
+        fast_only,
+        allow_nonblind_deconv,
+        missing_finders,
+        budget,
+        &[],
+    )
+}
+
+/// Unified GASI Stage IV rectified evaluator coupling pose-local `5x5` PSF `Walsh–Quotient`
+/// optical decoding, `SurfaceFieldSolver` Hodge/crease topological basins, and frame-wide
+/// `VerificationLedger` Boole Union-Bound FPR accounting.
+#[inline]
+pub fn evaluate_rectified_samplers_with_basins(
+    rectified: &[u8],
+    geom: RectifiedGeom,
+    fast_only: bool,
+    allow_nonblind_deconv: bool,
+    missing_finders: bool,
+    budget: &BudgetTracker<'_>,
+    explicit_basins: &[Vec<u8>],
+) -> Option<RectifiedOutcome> {
+    evaluate_rectified_samplers_with_basins_and_code(
+        rectified,
+        geom,
+        fast_only,
+        allow_nonblind_deconv,
+        missing_finders,
+        budget,
+        explicit_basins,
+        TopologicalConstraintSet::empty(),
+    )
+}
+
+/// Unified GASI + GICT Stage IV rectified evaluator coupling pose-local `5x5` PSF `Walsh–Quotient`
+/// optical decoding, `SurfaceFieldSolver` Hodge/crease topological basins, physical `C_T = ker T`
+/// `TopologicalConstraintSet` (`T1 / T2 / T3`), and frame-wide `VerificationLedger` FPR accounting.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_rectified_samplers_with_basins_and_code(
+    rectified: &[u8],
+    geom: RectifiedGeom,
+    fast_only: bool,
+    allow_nonblind_deconv: bool,
+    missing_finders: bool,
+    budget: &BudgetTracker<'_>,
+    explicit_basins: &[Vec<u8>],
+    topo_code: TopologicalConstraintSet,
+) -> Option<RectifiedOutcome> {
     let min_struct = if missing_finders { 0.34 } else { 0.60 };
+    let ledger = budget.verification_ledger();
     let try_grid = |g: &SoftGrid, use_osd: bool| -> Option<DecodedQrPayload> {
         if !probe_format_plausibility(g) {
             return None;
@@ -606,10 +864,12 @@ pub fn evaluate_rectified_samplers(
         if tot == 0 || (m as f64) < (tot as f64) * min_struct {
             return None;
         }
-        decode_soft_grid(g, use_osd)
+        let ctx = ModuleOpticalContext::with_ledger(g, Some(ledger));
+        decode_soft_grid_with_context(&ctx, use_osd)
     };
 
     let mut soft = sample_rectified_llr(rectified, geom, 1)?;
+    let base_unshifted_soft = soft.clone();
     let (mut st_m, st_tot) = soft.structure_match_ratio(0.2);
 
     if let Some(dec) = try_grid(&soft, false) {
@@ -621,14 +881,14 @@ pub fn evaluate_rectified_samplers(
         });
     }
 
-    let mut best_osd_cand: Option<(usize, SoftGrid)> = if !fast_only {
-        Some((st_m, soft.clone()))
+    let mut best_osd_cand: Option<(usize, SoftGrid, bool)> = if !fast_only {
+        Some((st_m, soft.clone(), true))
     } else {
         None
     };
-    let mut record_osd_cand = |m_sc: usize, g: &SoftGrid| {
-        if !fast_only && best_osd_cand.as_ref().is_none_or(|(bm, _)| m_sc > *bm) {
-            best_osd_cand = Some((m_sc, g.clone()));
+    let mut record_osd_cand = |m_sc: usize, g: &SoftGrid, is_unshifted: bool| {
+        if !fast_only && best_osd_cand.as_ref().is_none_or(|(bm, _, _)| m_sc > *bm) {
+            best_osd_cand = Some((m_sc, g.clone(), is_unshifted));
         }
     };
 
@@ -783,7 +1043,7 @@ pub fn evaluate_rectified_samplers(
                     struct_max: st_tot,
                 });
             }
-            record_osd_cand(dm, &deconv_g);
+            record_osd_cand(dm, &deconv_g, true);
             soft = deconv_g;
         }
     }
@@ -808,7 +1068,11 @@ pub fn evaluate_rectified_samplers(
             && budget.can_afford_us(300)
             && probe_format_plausibility(&soft)
         {
-            if let Some(dec) = try_disjoint_phase_slip_recovery(&soft) {
+            let slip_ctx = ModuleOpticalContext::with_ledger(&soft, Some(ledger))
+                .with_topological_code(topo_code);
+            if let Some(dec) =
+                try_disjoint_phase_slip_recovery_with_context(&slip_ctx, explicit_basins)
+            {
                 return Some(RectifiedOutcome {
                     payload: Some(dec),
                     soft,
@@ -852,7 +1116,7 @@ pub fn evaluate_rectified_samplers(
                     struct_max: st_tot,
                 });
             }
-            record_osd_cand(em, &enh_g);
+            record_osd_cand(em, &enh_g, true);
         }
     }
 
@@ -867,7 +1131,7 @@ pub fn evaluate_rectified_samplers(
                     struct_max: st_tot,
                 });
             }
-            record_osd_cand(dym, &dyn_g);
+            record_osd_cand(dym, &dyn_g, false);
         }
     }
 
@@ -882,7 +1146,7 @@ pub fn evaluate_rectified_samplers(
                     struct_max: st_tot,
                 });
             }
-            record_osd_cand(sym, &syn_g);
+            record_osd_cand(sym, &syn_g, true);
         }
     }
 
@@ -920,7 +1184,7 @@ pub fn evaluate_rectified_samplers(
                                 struct_max: st_tot,
                             });
                         }
-                        record_osd_cand(tm, &tg);
+                        record_osd_cand(tm, &tg, false);
                     }
                 }
             }
@@ -961,20 +1225,44 @@ pub fn evaluate_rectified_samplers(
                     struct_max: st_tot,
                 });
             }
-            record_osd_cand(hm_sc, &bh_grid);
+            record_osd_cand(hm_sc, &bh_grid, false);
         }
     }
 
-    // Single end-of-cascade Deep Soft-Decision `GrayChaseII + OSD-2` pass ONLY on the highest-correlation
-    // geometrically aligned grid (`>= 70%` function-pattern match, `V1..V12` single/few-block regime)!
-    if let Some((best_m, best_g)) = best_osd_cand {
-        let osd_gate = if missing_finders { 0.42 } else { 0.56 };
-        if geom.qr_size <= 65
-            && st_tot > 0
-            && (best_m as f64) >= (st_tot as f64) * osd_gate
-            && budget.can_afford_us(5_000)
+    // Single end-of-cascade Deep GASI Optical-Algebraic (`4-Lane Sparse Walsh-Quotient + OSD-2`) pass
+    // across ALL versions `V1..=V40` (`decode.rs` bounds `V13..V40` heavy rescues to `<= 4` failing blocks)!
+    if let Some((best_m, best_g, best_is_unshifted)) = best_osd_cand {
+        let osd_gate = if missing_finders { 0.42 } else { 0.52 };
+        let pose_psf = if !missing_finders
+            && geom.qr_size <= 65
+            && (budget.can_afford_us(8_000)
+                || (geom.module_pitch <= 3.1 && budget.can_afford_us(4_000)))
         {
-            if let Some(dec) = try_grid(&best_g, true) {
+            estimate_pose_psf_5x5_and_reflectance(rectified, geom)
+        } else {
+            None
+        };
+
+        if st_tot > 0
+            && (best_m as f64) >= (st_tot as f64) * osd_gate
+            && budget.can_afford_us(4_500)
+            && probe_format_plausibility(&best_g)
+        {
+            let ctx = if best_is_unshifted {
+                if let Some((ref y_obs, ref psf)) = pose_psf {
+                    ModuleOpticalContext::with_optical(
+                        &best_g,
+                        Some(y_obs),
+                        Some(psf),
+                        Some(ledger),
+                    )
+                } else {
+                    ModuleOpticalContext::with_ledger(&best_g, Some(ledger))
+                }
+            } else {
+                ModuleOpticalContext::with_ledger(&best_g, Some(ledger))
+            };
+            if let Some(dec) = decode_soft_grid_with_context(&ctx, true) {
                 return Some(RectifiedOutcome {
                     payload: Some(dec),
                     soft: best_g,
@@ -982,13 +1270,39 @@ pub fn evaluate_rectified_samplers(
                     struct_max: st_tot,
                 });
             }
+            // If `best_g` came from a shifted tent/timing sweep, also run 2D PSF Walsh-Quotient on the
+            // unshifted base grid whenever a genuine `5x5` optical PSF was detected on the 3 finders!
+            if !best_is_unshifted && budget.can_afford_us(3_500) {
+                if let Some((ref y_obs, ref psf)) = pose_psf {
+                    if probe_format_plausibility(&base_unshifted_soft) {
+                        let base_ctx = ModuleOpticalContext::with_optical(
+                            &base_unshifted_soft,
+                            Some(y_obs),
+                            Some(psf),
+                            Some(ledger),
+                        );
+                        if let Some(dec) = decode_soft_grid_with_context(&base_ctx, true) {
+                            return Some(RectifiedOutcome {
+                                payload: Some(dec),
+                                soft: base_unshifted_soft,
+                                struct_matches: st_m.max(best_m),
+                                struct_max: st_tot,
+                            });
+                        }
+                    }
+                }
+            }
         }
         if st_tot > 0
             && (best_m as f64) >= (st_tot as f64) * min_struct
             && budget.can_afford_us(350)
             && probe_format_plausibility(&best_g)
         {
-            if let Some(dec) = try_disjoint_phase_slip_recovery(&best_g) {
+            let slip_ctx = ModuleOpticalContext::with_ledger(&best_g, Some(ledger))
+                .with_topological_code(topo_code);
+            if let Some(dec) =
+                try_disjoint_phase_slip_recovery_with_context(&slip_ctx, explicit_basins)
+            {
                 return Some(RectifiedOutcome {
                     payload: Some(dec),
                     soft: best_g,
@@ -1045,6 +1359,89 @@ mod tests {
             glint_grid.llr[12 * n + 12].abs() <= 0.10,
             "specular glint outlier should be right-censored to near-zero LLR, got {}",
             glint_grid.llr[12 * n + 12]
+        );
+    }
+
+    #[test]
+    fn pose_psf_estimator_skips_sharp_shaded_qr_and_fits_blurred_qr() {
+        let ver = Version(3);
+        let n = ver.matrix_size(); // 29
+        let mut s_true = vec![1.0_f32; n * n];
+        for r in 0..n {
+            for c in 0..n {
+                if let Some(fb) = fixed_function_bit(ver, r, c) {
+                    s_true[r * n + c] = if fb != 0 { -1.0 } else { 1.0 };
+                } else if ((r * 7 + c * 11) % 3) == 0 {
+                    s_true[r * n + c] = -1.0;
+                }
+            }
+        }
+
+        // 1. Sharp QR under a strong diagonal lighting gradient: must return `None` (Dirac is optimal!)
+        let mut sharp_raw = vec![0.0_f32; n * n];
+        for r in 0..n {
+            for c in 0..n {
+                let gain = 70.0 + 25.0 * (c as f32 / n as f32);
+                let bias = 115.0 + 20.0 * (r as f32 / n as f32);
+                sharp_raw[r * n + c] = bias + gain * s_true[r * n + c];
+            }
+        }
+        assert!(
+            estimate_module_psf_5x5_and_reflectance(&sharp_raw, n, false).is_none(),
+            "sharp QR under affine shading must not trigger 2D PSF deconvolution"
+        );
+
+        // 2. Heavy `sigma = 0.92` Gaussian 2D PSF blur under the same diagonal lighting gradient
+        let sigma = 0.92_f32;
+        let mut true_k = [0.0_f32; 25];
+        let mut ksum = 0.0_f32;
+        for dr in -2isize..=2 {
+            for dc in -2isize..=2 {
+                let w = (-((dr * dr + dc * dc) as f32) / (2.0 * sigma * sigma)).exp();
+                true_k[((dr + 2) * 5 + (dc + 2)) as usize] = w;
+                ksum += w;
+            }
+        }
+        for v in &mut true_k {
+            *v /= ksum;
+        }
+        let mut blur_raw = vec![0.0_f32; n * n];
+        for r in 0..n {
+            for c in 0..n {
+                let mut conv = 0.0_f32;
+                for dr in -2isize..=2 {
+                    let rr = (r as isize + dr).clamp(0, (n - 1) as isize) as usize;
+                    for dc in -2isize..=2 {
+                        let cc = (c as isize + dc).clamp(0, (n - 1) as isize) as usize;
+                        conv += true_k[((dr + 2) * 5 + (dc + 2)) as usize] * s_true[rr * n + cc];
+                    }
+                }
+                let gain = 70.0 + 25.0 * (c as f32 / n as f32);
+                let bias = 115.0 + 20.0 * (r as f32 / n as f32);
+                blur_raw[r * n + c] = bias + gain * conv;
+            }
+        }
+        let (y_obs, est_psf) = estimate_module_psf_5x5_and_reflectance(&blur_raw, n, false)
+            .expect("blurred QR must trigger 5x5 PSF & reflectance estimation");
+        assert!(
+            (est_psf[12] - true_k[12]).abs() < 0.05,
+            "estimated center tap {} should match true {}",
+            est_psf[12],
+            true_k[12]
+        );
+        // Check recovered unit reflectance scale on TL dark center `(3, 3)`:
+        let mut exp_tl = 0.0_f32;
+        for dr in -2isize..=2 {
+            for dc in -2isize..=2 {
+                exp_tl += est_psf[((dr + 2) * 5 + (dc + 2)) as usize]
+                    * s_true[((3 + dr) as usize) * n + ((3 + dc) as usize)];
+            }
+        }
+        assert!(
+            (y_obs[3 * n + 3] - exp_tl).abs() < 0.08,
+            "calibrated y_obs[3,3]={} should match (A*s)[3,3]={}",
+            y_obs[3 * n + 3],
+            exp_tl
         );
     }
 }

@@ -1,0 +1,105 @@
+{
+  "schemaVersion": 1,
+  "description": "Cryptographically pinned upstream revisions, resolution-fairness contracts, and 3-track grading schemas for Qristal Grand Benchmark Suites D..N",
+  "datasets": {
+    "broken_qr_codes_104": {
+      "suiteId": "broken-qr-104",
+      "track": "Track1_ExactBytes_And_Track2_Exploratory",
+      "provider": "huggingface",
+      "repo": "devmandan/broken-qr-codes-104",
+      "revision": "bf03cf9d9dd5f2b3f1c0b3a4b00b8c9d431ef2eb",
+      "revisionPrefix": "bf03cf9d9dd5",
+      "license": "Annotations: CC-BY-4.0; Images: mixed web research-only (local cache only, non-redistributable)",
+      "totalImages": 104,
+      "checkablePositiveCount": 26,
+      "exploratoryUnsolvedCount": 78,
+      "referenceSolves": {
+        "apple-vision": 21,
+        "apple-cidetector": 18,
+        "wechat-cnn": 14,
+        "wechat-classical": 13
+      }
+    },
+    "qr_scan_difficulty": {
+      "suiteId": "qr-scan-difficulty",
+      "track": "Track1_ExactDecoder_ResolutionMatched",
+      "provider": "huggingface",
+      "repo": "devmandan/qr-scan-difficulty",
+      "revisionPrefix": "0a189738c9cc",
+      "license": "CC-BY-4.0",
+      "tiersImages": 1400,
+      "tiersEvaluatedLongSides": [1920, 1280, 640, 320, 224],
+      "laddersImages": 13520,
+      "laddersFairEvalLongSide": 1280,
+      "laddersFactors": 17,
+      "embeddedCompetitors": [
+        "hms-scankit",
+        "mlkit-gms",
+        "apple-vision",
+        "wechat",
+        "zxing-cpp",
+        "opencv-aruco",
+        "zxing-java",
+        "opencv"
+      ]
+    },
+    "qr_dn1_0": {
+      "suiteId": "qr-dn1.0",
+      "track": "Track1_ExactDecoder_ClusterAdjusted",
+      "provider": "huggingface",
+      "repo": "devmandan/qr-dn1.0",
+      "revisionPrefix": "3abb33a808e7",
+      "upstreamDoi": "10.17632/t2bdr663ms.2",
+      "license": "CC-BY-4.0",
+      "testAlignedRows": 750,
+      "testBaseQrClusters": 25,
+      "trainAlignedRows": 1500,
+      "trainBaseQrClusters": 50,
+      "evaluatedViews": ["extracted_one", "extracted_quad"]
+    },
+    "qrshield_v2": {
+      "suiteId": "qrshield-v2",
+      "track": "Track2_BenignRecall_And_TamperZeroHallucination",
+      "provider": "zenodo",
+      "recordId": "24186683",
+      "archiveFile": "qrshield_v2.zip",
+      "license": "CC-BY-4.0",
+      "totalImages": 66083,
+      "baseQrClusters": 12000
+    },
+    "handheld_qr_motion": {
+      "suiteId": "handheld-qr-motion",
+      "track": "Track1_ExactDecoder_RealMotionBlur",
+      "provider": "manual_gdrive_cache",
+      "codeRepo": "https://github.com/zengzhi2015/qr-deblur",
+      "arxiv": "2610.34788",
+      "license": "CC-BY-4.0",
+      "officialEvalCount": 955,
+      "publishedPaperAccuracyPct": 93.1
+    },
+    "sbd_qr_subset": {
+      "suiteId": "sbd-lowres",
+      "track": "Track3_Localization_And_MultiSymbology_Throughput",
+      "provider": "huggingface",
+      "repo": "devmandan/sbd-qr-subset",
+      "revisionPrefix": "c6cbf4500cda",
+      "license": "CC-BY-4.0",
+      "testRois": 10000,
+      "totalRois": 100000
+    },
+    "syn10k_huawei": {
+      "suiteId": "syn10k-huawei",
+      "track": "Track3_Localization_Masks",
+      "provider": "huggingface",
+      "repo": "devmandan/syn10k-huawei-barcodes",
+      "revisionPrefix": "d71e2159476d",
+      "license": "CC-BY-4.0",
+      "totalImages": 10098
+    },
+    "dubska_hd_videos": {
+      "suiteId": "dubska-hd-videos",
+      "status": "deferred_upstream_404",
+      "note": "Original Brno University of Technology endpoint (fit.vutbr.cz / fit.vut.cz) verified HTTP 404; deferred until verified archival mirror is pinned."
+    }
+  }
+}
