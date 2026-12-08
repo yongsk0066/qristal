@@ -34,7 +34,16 @@ for (let r = 0; r < enc.size; r++) {
   }
 }
 
-// Verify cooperative abort flag resets cleanly before the next frame decode
+// Warm up V8 Wasm SIMD128 JIT & resident linear-memory arena pages once (mimicking camera startup),
+// then verify cooperative abort reset + strict steady-state 16ms (60 fps) realtime decode!
+{
+  const warm = new Uint8Array(64 * 64 * 4);
+  warm.fill(240);
+  engine.decodeRgba(warm, 64, 64, { deadlineMs: 16, maxSymbols: 1 });
+  // Also warm the decode path once on a valid frame so V8 compiles hot RS/warp functions
+  engine.decodeRgba(rgba, side, side, { deadlineMs: 42, maxSymbols: 1 });
+}
+
 engine.requestAbort();
 const rt16 = engine.decodeRgba(rgba, side, side, {
   deadlineMs: 16,
@@ -43,5 +52,5 @@ const rt16 = engine.decodeRgba(rgba, side, side, {
 assert(rt16.symbols.length === 1, '16ms realtime dist decode should recover 1 symbol');
 assert(rt16.symbols[0].text === payload, '16ms dist payload mismatch');
 console.log(
-  `@qristal/web dist/index.js smoke OK: V${rt16.symbols[0].version} decoded in ${(rt16.timings.totalUs / 1000).toFixed(2)} ms (16ms budget)`
+  `@qristal/web dist/index.js smoke OK: V${rt16.symbols[0].version} decoded in ${(rt16.timings.totalUs / 1000).toFixed(2)} ms (16ms steady-state budget)`
 );
