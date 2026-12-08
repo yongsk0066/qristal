@@ -784,7 +784,7 @@ impl VisionEngine {
                             "coarse-two-finder",
                             gen.wrapping_add(5_000 + idx as u64 * 13),
                             false,
-                            0.54 - (idx as f64 * 0.05),
+                            0.71 - (idx as f64 * 0.06),
                         );
                         if is_task_spatially_distinct(&ht, accepted_l0_quads) {
                             self.scheduler.push_hypothesis(ht);
@@ -867,7 +867,7 @@ impl VisionEngine {
                                 "primary-two-finder",
                                 gen.wrapping_add(25_000 + idx as u64 * 13),
                                 false,
-                                0.56 - (idx as f64 * 0.04),
+                                0.73 - (idx as f64 * 0.06),
                             );
                             if is_task_spatially_distinct(&ht, accepted_l0_quads) {
                                 self.scheduler.push_hypothesis(ht);
@@ -2095,7 +2095,7 @@ fn eval_rung0_seed_probe(
                 width,
                 height,
                 src_mod_px,
-                true,
+                false,
                 &mut roi_scratch,
                 &mut warped,
             ) {
@@ -2135,7 +2135,13 @@ fn eval_rung0_seed_probe(
             task.best_struct_ratio = struct_r;
             task.best_corner_ratio = corner_r;
             task.rung = HypothesisRung::Rung1ProjectiveAndAlign;
-            task.hit_prob = compute_posterior_hit_prob(struct_r, corner_r, false, false).max(0.42);
+            let k2_boost = if both_quads && corner_r >= 0.56 {
+                (0.45 + 0.48 * corner_r).clamp(0.50, 0.82)
+            } else {
+                0.42
+            };
+            task.hit_prob =
+                compute_posterior_hit_prob(struct_r, corner_r, false, false).max(k2_boost);
             RungStepOutcome::Promote(task)
         }
 
