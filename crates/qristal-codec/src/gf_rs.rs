@@ -302,16 +302,179 @@ fn try_error_and_erasure(
     )
 }
 
-fn try_binary_image_osd2(
+#[allow(clippy::too_many_arguments)]
+fn try_binary_image_osd2_inner(
+    block: &[u8],
+    ec_count: usize,
+    asc_order: &[usize],
+    abs_perm: &[f32],
+    hard_perm: &[u8],
+    rows: &[[u64; 32]],
+    pivot_cols: &[usize],
+    base_piv: &[u8],
+    mismatch_mask: &[u64; 9],
+    mrb_weak: &[usize],
+    col_piv_masks: &[[u64; 9]],
+    med_abs: f32,
+    holdout_rv_bits: usize,
+    ledger: Option<&qristal_hal::VerificationLedger>,
+    corrected: &mut [u8],
+) -> bool {
+    let block_len = block.len();
+    let m_rows = ec_count * 8;
+    let piv_words = m_rows.div_ceil(64);
+    let max_bit_flips = ec_count * 2 + 2;
+    let pair_cap = if ledger.is_some() && ec_count < 10 && holdout_rv_bits == 0 {
+        mrb_weak.len().min(12)
+    } else {
+        mrb_weak.len().min(28)
+    };
+    let osd_trials = (1 + mrb_weak.len() + pair_cap * pair_cap.saturating_sub(1) / 2) as u64;
+    if let Some(led) = ledger {
+        let osd_touched_rv = ((m_rows * 27) / 100).max(38);
+        if led
+            .try_admit_trials(holdout_rv_bits, osd_touched_rv, osd_trials)
+            .is_none()
+        {
+            return false;
+        }
+    }
+
+    let mut best_cost = 0.0_f32;
+    let mut best_flips = 0usize;
+    let mut best_mrb_pair: (Option<usize>, Option<usize>) = (None, None);
+    for r in 0..m_rows {
+        let pcol = pivot_cols[r];
+        if base_piv[r] != hard_perm[pcol] {
+            best_cost += abs_perm[pcol];
+            best_flips += 1;
+        }
+    }
+
+    for (idx1, &q_col) in mrb_weak.iter().enumerate() {
+        if abs_perm[q_col] >= best_cost {
+            break;
+        }
+        let m1 = &col_piv_masks[idx1];
+        let mut cost = abs_perm[q_col];
+        let mut flips = 1usize;
+        for w in 0..piv_words {
+            let mut diff = mismatch_mask[w] ^ m1[w];
+            flips += diff.count_ones() as usize;
+            while diff != 0 {
+                let tz = diff.trailing_zeros() as usize;
+                let r = (w << 6) + tz;
+                cost += abs_perm[pivot_cols[r]];
+                diff &= diff - 1;
+            }
+            if cost >= best_cost {
+                break;
+            }
+        }
+        if cost < best_cost {
+            best_cost = cost;
+            best_flips = flips;
+            best_mrb_pair = (Some(q_col), None);
+        }
+    }
+
+    for i in 0..pair_cap {
+        let c1 = mrb_weak[i];
+        let base_c1 = abs_perm[c1];
+        if base_c1 >= best_cost {
+            break;
+        }
+        let m1 = &col_piv_masks[i];
+        for j in (i + 1)..pair_cap {
+            let c2 = mrb_weak[j];
+            let pair_base = base_c1 + abs_perm[c2];
+            if pair_base >= best_cost {
+                break;
+            }
+            let m2 = &col_piv_masks[j];
+            let mut pop = 2usize;
+            for w in 0..piv_words {
+                pop += (mismatch_mask[w] ^ m1[w] ^ m2[w]).count_ones() as usize;
+            }
+            if pop > max_bit_flips {
+                continue;
+            }
+            let mut cost = pair_base;
+            for w in 0..piv_words {
+                let mut diff = mismatch_mask[w] ^ m1[w] ^ m2[w];
+                while diff != 0 {
+                    let tz = diff.trailing_zeros() as usize;
+                    let r = (w << 6) + tz;
+                    cost += abs_perm[pivot_cols[r]];
+                    diff &= diff - 1;
+                }
+                if cost >= best_cost {
+                    break;
+                }
+            }
+            if cost < best_cost {
+                best_cost = cost;
+                best_flips = pop;
+                best_mrb_pair = (Some(c1), Some(c2));
+            }
+        }
+    }
+
+    if best_flips == 0 || best_flips > max_bit_flips {
+        return false;
+    }
+    let avg_flip_llr = best_cost / (best_flips as f32);
+    if avg_flip_llr > med_abs * 0.70 {
+        return false;
+    }
+
+    let mut final_perm = hard_perm.to_vec();
+    for r in 0..m_rows {
+        final_perm[pivot_cols[r]] = base_piv[r];
+    }
+    for q_col in [best_mrb_pair.0, best_mrb_pair.1].into_iter().flatten() {
+        final_perm[q_col] ^= 1;
+        let qw = q_col >> 6;
+        let qb = 1u64 << (q_col & 63);
+        for r in 0..m_rows {
+            final_perm[pivot_cols[r]] ^= u8::from((rows[r][qw] & qb) != 0);
+        }
+    }
+
+    corrected[..block_len].fill(0);
+    for (col, &bit_val) in final_perm.iter().enumerate() {
+        if bit_val != 0 {
+            let orig_b = asc_order[col];
+            corrected[orig_b >> 3] |= 1u8 << (7 - (orig_b & 7));
+        }
+    }
+
+    let byte_dist = block
+        .iter()
+        .zip(corrected[..block_len].iter())
+        .filter(|&(a, b)| a != b)
+        .count();
+    if byte_dist > (ec_count * 7) / 4 {
+        return false;
+    }
+
+    let mut verify_syn = [0u8; 68];
+    compute_syndromes(&corrected[..block_len], ec_count, &mut verify_syn)
+}
+
+/// Ledger-accounted Binary-Image OSD-2 block decoder charging exact `1 + K_1 + C(K_2, 2)` candidate trials.
+pub fn try_binary_image_osd2_with_ledger(
     block: &[u8],
     ec_count: usize,
     bit_llrs: &[f32],
+    holdout_rv_bits: usize,
+    ledger: Option<&qristal_hal::VerificationLedger>,
     corrected: &mut [u8],
 ) -> bool {
     let block_len = block.len();
     let n_bits = block_len * 8;
     let m_rows = ec_count * 8;
-    if !(8..=34).contains(&ec_count)
+    if !(7..=34).contains(&ec_count)
         || block_len > 140
         || n_bits <= m_rows
         || bit_llrs.len() < n_bits
@@ -379,7 +542,6 @@ fn try_binary_image_osd2(
     let mut piv_row = 0usize;
     let mut is_pivot = vec![false; n_bits];
     let mut pivot_cols: Vec<usize> = Vec::with_capacity(m_rows);
-
     for col in 0..n_bits {
         if piv_row >= m_rows {
             break;
@@ -404,7 +566,6 @@ fn try_binary_image_osd2(
         pivot_cols.push(col);
         piv_row += 1;
     }
-
     if piv_row < m_rows {
         return false;
     }
@@ -415,15 +576,8 @@ fn try_binary_image_osd2(
             mrb_words[col >> 6] |= 1u64 << (col & 63);
         }
     }
-
     let mut base_piv = vec![0u8; m_rows];
-    let mut best_cost = 0.0_f32;
-    let mut best_flips = 0usize;
-    let mut best_mrb_pair: (Option<usize>, Option<usize>) = (None, None);
-
-    let piv_words = m_rows.div_ceil(64);
     let mut mismatch_mask = [0u64; 9];
-
     for r in 0..m_rows {
         let mut par = 0u32;
         for w in 0..words {
@@ -431,14 +585,10 @@ fn try_binary_image_osd2(
         }
         let b = (par & 1) as u8;
         base_piv[r] = b;
-        let pcol = pivot_cols[r];
-        if b != hard_perm[pcol] {
-            best_cost += abs_perm[pcol];
-            best_flips += 1;
+        if b != hard_perm[pivot_cols[r]] {
             mismatch_mask[r >> 6] |= 1u64 << (r & 63);
         }
     }
-
     let mrb_weak: Vec<usize> = (0..n_bits).filter(|&c| !is_pivot[c]).take(64).collect();
     let mut col_piv_masks: Vec<[u64; 9]> = Vec::with_capacity(mrb_weak.len());
     for &q_col in &mrb_weak {
@@ -453,117 +603,98 @@ fn try_binary_image_osd2(
         col_piv_masks.push(mask);
     }
 
-    for (idx1, &q_col) in mrb_weak.iter().enumerate() {
-        if abs_perm[q_col] >= best_cost {
-            break;
-        }
-        let m1 = &col_piv_masks[idx1];
-        let mut cost = abs_perm[q_col];
-        let mut flips = 1usize;
-        for w in 0..piv_words {
-            let mut diff = mismatch_mask[w] ^ m1[w];
-            flips += diff.count_ones() as usize;
-            while diff != 0 {
-                let tz = diff.trailing_zeros() as usize;
-                let r = (w << 6) + tz;
-                cost += abs_perm[pivot_cols[r]];
-                diff &= diff - 1;
-            }
-            if cost >= best_cost {
-                break;
-            }
-        }
-        if cost < best_cost {
-            best_cost = cost;
-            best_flips = flips;
-            best_mrb_pair = (Some(q_col), None);
-        }
+    try_binary_image_osd2_inner(
+        block,
+        ec_count,
+        &asc_order,
+        &abs_perm,
+        &hard_perm,
+        &rows,
+        &pivot_cols,
+        &base_piv,
+        &mismatch_mask,
+        &mrb_weak,
+        &col_piv_masks,
+        med_abs,
+        holdout_rv_bits,
+        ledger,
+        corrected,
+    )
+}
+
+/// Zero-ledger-burn `O(n_bits)` algebraic feasibility pre-gate evaluated across ALL Stage-A failed
+/// blocks BEFORE spending a single Q48 unit in `VerificationLedger`.
+pub fn is_block_adaptive_rescue_feasible(
+    block_len: usize,
+    ec_count: usize,
+    bit_llrs: &[f32],
+    allow_osd: bool,
+    use_2d_psf: bool,
+) -> bool {
+    let n_bits = block_len * 8;
+    let m_rows = ec_count * 8;
+    if block_len == 0 || ec_count == 0 || ec_count >= block_len || bit_llrs.len() < n_bits {
+        return false;
     }
 
-    let max_bit_flips = ec_count * 2 + 2;
-    let pair_cap = mrb_weak.len().min(28);
-    for i in 0..pair_cap {
-        let c1 = mrb_weak[i];
-        let base_c1 = abs_perm[c1];
-        if base_c1 >= best_cost {
-            break;
-        }
-        let m1 = &col_piv_masks[i];
-        for j in (i + 1)..pair_cap {
-            let c2 = mrb_weak[j];
-            let pair_base = base_c1 + abs_perm[c2];
-            if pair_base >= best_cost {
-                break;
-            }
-            let m2 = &col_piv_masks[j];
-            let mut pop = 2usize;
-            for w in 0..piv_words {
-                pop += (mismatch_mask[w] ^ m1[w] ^ m2[w]).count_ones() as usize;
-            }
-            if pop > max_bit_flips {
-                continue;
-            }
-            let mut cost = pair_base;
-            for w in 0..piv_words {
-                let mut diff = mismatch_mask[w] ^ m1[w] ^ m2[w];
-                while diff != 0 {
-                    let tz = diff.trailing_zeros() as usize;
-                    let r = (w << 6) + tz;
-                    cost += abs_perm[pivot_cols[r]];
-                    diff &= diff - 1;
-                }
-                if cost >= best_cost {
-                    break;
+    // 1. Walsh-Quotient 2D PSF feasibility
+    if use_2d_psf && (7..=30).contains(&ec_count) && block_len <= 255 && n_bits > m_rows + 8 {
+        return true;
+    }
+
+    // 2. Binary Nullspace feasibility (matches exact structural thresholds without GF(2) RREF or ledger burn)
+    if (10..=68).contains(&ec_count) && block_len <= 255 {
+        let max_u = m_rows
+            .saturating_sub(crate::binary_nullspace::MIN_BLOCK_CODIMENSION_BITS)
+            .min(126)
+            .min(n_bits);
+        let min_u = (ec_count / 2 + 1).min(max_u);
+        if max_u >= min_u && min_u > 0 {
+            let mut weak_cnt = 0usize;
+            let mut strong_cnt = 0usize;
+            for &l in &bit_llrs[..n_bits] {
+                let a = l.abs();
+                if a <= 0.85 {
+                    weak_cnt += 1;
+                } else if a >= 1.5 {
+                    strong_cnt += 1;
                 }
             }
-            if cost < best_cost {
-                best_cost = cost;
-                best_flips = pop;
-                best_mrb_pair = (Some(c1), Some(c2));
+            if weak_cnt >= min_u && strong_cnt >= n_bits / 2 {
+                return true;
             }
         }
     }
 
-    if best_flips == 0 || best_flips > max_bit_flips {
-        return false;
-    }
-    let avg_flip_llr = best_cost / (best_flips as f32);
-    if avg_flip_llr > med_abs * 0.70 {
-        return false;
-    }
-
-    let mut final_perm = hard_perm;
-    for r in 0..m_rows {
-        final_perm[pivot_cols[r]] = base_piv[r];
-    }
-    for q_col in [best_mrb_pair.0, best_mrb_pair.1].into_iter().flatten() {
-        final_perm[q_col] ^= 1;
-        let qw = q_col >> 6;
-        let qb = 1u64 << (q_col & 63);
-        for r in 0..m_rows {
-            final_perm[pivot_cols[r]] ^= u8::from((rows[r][qw] & qb) != 0);
+    // 3. Binary-Image OSD-2 feasibility
+    if allow_osd
+        && (7..=34).contains(&ec_count)
+        && block_len <= 140
+        && n_bits > m_rows
+        && m_rows <= 272
+    {
+        let mut weak_bytes = 0usize;
+        let mut above_med = 0usize;
+        for sym in 0..block_len {
+            let base = sym * 8;
+            let mut min_b = f32::INFINITY;
+            for b in 0..8 {
+                let a = bit_llrs[base + b].abs();
+                min_b = min_b.min(a);
+                if a >= 0.35 {
+                    above_med += 1;
+                }
+            }
+            if min_b < 5.5 {
+                weak_bytes += 1;
+            }
+        }
+        if weak_bytes <= ec_count * 2 + 8 && above_med >= n_bits / 2 {
+            return true;
         }
     }
 
-    corrected[..block_len].fill(0);
-    for (col, &bit_val) in final_perm.iter().enumerate() {
-        if bit_val != 0 {
-            let orig_b = asc_order[col];
-            corrected[orig_b >> 3] |= 1u8 << (7 - (orig_b & 7));
-        }
-    }
-
-    let byte_dist = block
-        .iter()
-        .zip(corrected[..block_len].iter())
-        .filter(|&(a, b)| a != b)
-        .count();
-    if byte_dist > (ec_count * 7) / 4 {
-        return false;
-    }
-
-    let mut verify_syn = [0u8; 68];
-    compute_syndromes(&corrected[..block_len], ec_count, &mut verify_syn)
+    false
 }
 
 #[derive(Clone, Debug)]
@@ -853,13 +984,24 @@ pub fn decode_rs_block_bounded_distance(
 }
 
 /// Phase B of Two-Phase Multi-Block GICT Decoding:
-/// Invokes adaptive GF(2) bit-level nullspace and `OSD-2` recovery ONLY after Phase A has verified
-/// that the overall multi-block symbol has `<= max_heavy_rescues` failing blocks.
+/// Invokes adaptive GF(2) bit-level nullspace and ledger-accounted `OSD-2` recovery ONLY after
+/// Stage A has verified algebraic feasibility across ALL blocks (`0` premature ledger burn!).
 pub fn decode_rs_block_adaptive_rescue(
     block: &[u8],
     ec_count: usize,
     bit_llrs: &[f32],
     allow_osd: bool,
+    ledger: Option<&qristal_hal::VerificationLedger>,
+) -> Option<RsBlockOutcome> {
+    decode_rs_block_adaptive_rescue_with_holdout(block, ec_count, bit_llrs, allow_osd, 0, ledger)
+}
+
+pub fn decode_rs_block_adaptive_rescue_with_holdout(
+    block: &[u8],
+    ec_count: usize,
+    bit_llrs: &[f32],
+    allow_osd: bool,
+    holdout_rv_bits: usize,
     ledger: Option<&qristal_hal::VerificationLedger>,
 ) -> Option<RsBlockOutcome> {
     let block_len = block.len();
@@ -872,10 +1014,11 @@ pub fn decode_rs_block_adaptive_rescue(
         |a: &[u8], b: &[u8]| -> usize { a.iter().zip(b.iter()).filter(|&(x, y)| x != y).count() };
 
     if bit_llrs.len() >= block_len * 8
-        && crate::binary_nullspace::try_rs_binary_nullspace_block_with_ledger(
+        && crate::binary_nullspace::try_rs_binary_nullspace_block_with_holdout(
             block,
             ec_count,
             &bit_llrs[..block_len * 8],
+            holdout_rv_bits,
             ledger,
             &mut corrected,
         )
@@ -890,7 +1033,14 @@ pub fn decode_rs_block_adaptive_rescue(
 
     if allow_osd
         && bit_llrs.len() >= block_len * 8
-        && try_binary_image_osd2(block, ec_count, &bit_llrs[..block_len * 8], &mut corrected)
+        && try_binary_image_osd2_with_ledger(
+            block,
+            ec_count,
+            &bit_llrs[..block_len * 8],
+            holdout_rv_bits,
+            ledger,
+            &mut corrected,
+        )
     {
         let fixed = count_diff(block, &corrected);
         return Some(RsBlockOutcome {

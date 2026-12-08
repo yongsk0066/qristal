@@ -3,12 +3,14 @@
 extern crate alloc;
 
 pub mod arena_pyramid;
+pub mod chart_atlas;
 pub mod deconv_psf;
 pub mod engine;
 pub mod finder_ccl;
 pub mod finder_runs;
 pub mod geometry;
 pub mod landmark_mesh;
+pub mod lattice_transport;
 pub mod llr_sampler;
 pub mod manifold_calib;
 pub mod pose_graph;

@@ -7,9 +7,11 @@ use qristal_hal::MonotonicClock;
 #[cfg(not(target_arch = "wasm32"))]
 use qristal_hal::StdClock;
 use qristal_hal::{BudgetPolicy, ImageView, SequentialPool};
-use qristal_trace::{
-    DecodeTraceSnapshot, NullTraceSink, RecordingTraceSink, RsBlockTrace, SegmentTrace,
+use qristal_trace::wire::{
+    serialize_decode_wire as trace_serialize_decode_wire,
+    serialize_encode_wire as trace_serialize_encode_wire, WireEncodeView, WireSymbolView,
 };
+use qristal_trace::{DecodeTraceSnapshot, NullTraceSink, RecordingTraceSink};
 use qristal_vision::{DecodeConfig, VisionDecodeResult, VisionEngine};
 
 #[cfg(target_arch = "wasm32")]
@@ -80,266 +82,56 @@ fn ec_from_u32(v: u32) -> EcLevel {
     }
 }
 
-struct WireWriter<'a> {
-    buf: &'a mut Vec<u8>,
-}
-
-impl<'a> WireWriter<'a> {
-    #[inline]
-    fn new(buf: &'a mut Vec<u8>) -> Self {
-        buf.clear();
-        Self { buf }
-    }
-
-    #[inline]
-    fn u8(&mut self, v: u8) {
-        self.buf.push(v);
-    }
-
-    #[inline]
-    fn u32(&mut self, v: u32) {
-        self.buf.extend_from_slice(&v.to_le_bytes());
-    }
-
-    #[inline]
-    fn f32(&mut self, v: f32) {
-        self.buf.extend_from_slice(&v.to_le_bytes());
-    }
-
-    #[inline]
-    fn f64(&mut self, v: f64) {
-        self.buf.extend_from_slice(&v.to_le_bytes());
-    }
-
-    #[inline]
-    fn bytes(&mut self, s: &[u8]) {
-        self.u32(s.len() as u32);
-        self.buf.extend_from_slice(s);
-    }
-
-    #[inline]
-    fn str(&mut self, s: &str) {
-        self.bytes(s.as_bytes());
-    }
-
-    #[inline]
-    fn f32_slice(&mut self, s: &[f32]) {
-        self.u32(s.len() as u32);
-        self.buf.reserve(s.len() * 4);
-        for &v in s {
-            self.f32(v);
-        }
-    }
-
-    fn rs_blocks(&mut self, blocks: &[RsBlockTrace]) {
-        self.u32(blocks.len() as u32);
-        for b in blocks {
-            self.u32(b.block_index as u32);
-            self.u32(b.total_codewords as u32);
-            self.u32(b.data_codewords as u32);
-            self.u32(b.ec_codewords as u32);
-            self.u32(b.corrected_errors as u32);
-            self.u8(u8::from(b.success));
-            self.str(b.method);
-        }
-    }
-
-    fn segments(&mut self, segs: &[SegmentTrace]) {
-        self.u32(segs.len() as u32);
-        for s in segs {
-            self.str(s.mode);
-            self.u32(s.character_count as u32);
-            self.u32(s.bit_offset as u32);
-            self.u32(s.bit_length as u32);
-            match s.eci_designator {
-                Some(eci) => {
-                    self.u8(1);
-                    self.u32(eci);
-                }
-                None => {
-                    self.u8(0);
-                    self.u32(0);
-                }
-            }
-            self.str(s.resolved_charset.as_deref().unwrap_or(""));
-            self.bytes(&s.raw_bytes);
-            self.str(&s.text);
-        }
-    }
-}
-
 pub fn serialize_decode_wire(
     out: &mut Vec<u8>,
     res: &VisionDecodeResult,
     trace_opt: Option<&DecodeTraceSnapshot>,
 ) {
-    let mut w = WireWriter::new(out);
-    w.buf.extend_from_slice(b"QRS1");
-    w.u32(res.symbols.len() as u32);
-    w.u32(res.hypothesis_evaluations as u32);
-    w.f64(res.timings.condition_us as f64);
-    w.f64(res.timings.finder_us as f64);
-    w.f64(res.timings.manifold_us as f64);
-    w.f64(res.timings.warp_us as f64);
-    w.f64(res.timings.sample_us as f64);
-    w.f64(res.timings.decode_us as f64);
-    w.f64(res.timings.total_us as f64);
-    w.u8(u8::from(trace_opt.is_some()));
-    w.u8(0);
-    w.u8(0);
-    w.u8(0);
-
-    for sym in &res.symbols {
-        let p = &sym.payload;
-        w.u8(p.version.0);
-        w.u8(ec_index(p.ec_level));
-        w.u8(p.mask);
-        w.u8(p.format_errors);
-        w.u32(p.total_rs_errors_corrected as u32);
-        w.u8(u8::from(p.fnc1_first_position));
-        match p.structured_append {
-            Some(sa) => {
-                w.u8(1);
-                w.u8(sa.symbol_index);
-                w.u8(sa.total_symbols);
-                w.u8(sa.parity);
+    let views: Vec<WireSymbolView<'_>> = res
+        .symbols
+        .iter()
+        .map(|sym| {
+            let p = &sym.payload;
+            WireSymbolView {
+                version: p.version.0,
+                ec_level_code: ec_index(p.ec_level),
+                mask: p.mask,
+                format_errors: p.format_errors,
+                rs_errors_corrected: p.total_rs_errors_corrected as u32,
+                fnc1_first_position: p.fnc1_first_position,
+                structured_append: p
+                    .structured_append
+                    .map(|sa| (sa.symbol_index, sa.total_symbols, sa.parity)),
+                corners: sym.corners,
+                channel: sym.channel,
+                text: &p.text,
+                raw_bytes: &p.raw_bytes,
+                data_codewords: &p.data_codewords,
+                fnc1_second_indicator: p.fnc1_second_indicator.as_deref().unwrap_or(""),
+                rs_blocks: &p.rs_blocks,
+                segments: &p.segments,
             }
-            None => {
-                w.u8(0);
-                w.u8(0);
-                w.u8(0);
-                w.u8(0);
-            }
-        }
-        for pt in &sym.corners {
-            w.f64(pt.x);
-            w.f64(pt.y);
-        }
-        w.str(sym.channel);
-        w.str(&p.text);
-        w.bytes(&p.raw_bytes);
-        w.bytes(&p.data_codewords);
-        w.str(p.fnc1_second_indicator.as_deref().unwrap_or(""));
-        w.rs_blocks(&p.rs_blocks);
-        w.segments(&p.segments);
-    }
-
-    if let Some(snap) = trace_opt {
-        match &snap.conditioned {
-            Some(c) => {
-                w.u8(1);
-                w.u32(c.width as u32);
-                w.u32(c.height as u32);
-                w.u8(c.min_luma);
-                w.u8(c.max_luma);
-                w.u8(u8::from(c.is_structured_candidate));
-                w.f64(c.mean_luma);
-                w.f64(c.shadow_gradient);
-                w.f64(c.anisotropy);
-                for &bin_cnt in &c.histogram {
-                    w.u32(bin_cnt);
-                }
-                w.bytes(&c.grayscale);
-                w.bytes(&c.binary);
-                w.f32_slice(&c.threshold);
-            }
-            None => w.u8(0),
-        }
-
-        w.str(snap.winning_channel);
-        w.u32(snap.finders.len() as u32);
-        for f in &snap.finders {
-            w.f64(f.center.x);
-            w.f64(f.center.y);
-            w.f64(f.size);
-            w.f64(f.score);
-            w.u8(f.polarity);
-            w.u32(f.corners.len() as u32);
-            for c in &f.corners {
-                w.f64(c.x);
-                w.f64(c.y);
-            }
-        }
-
-        match &snap.manifold {
-            Some(m) => {
-                w.u8(1);
-                w.u8(m.version);
-                w.u32(m.qr_size as u32);
-                w.u32(m.output_size as u32);
-                w.f64(m.content_offset);
-                w.f64(m.module_pitch);
-                for &h in &m.homography {
-                    w.f64(h);
-                }
-                w.f64(m.k1);
-                w.f64(m.cyl_kappa);
-                w.u32(m.grid_n as u32);
-                w.f32_slice(&m.control_coords);
-                for pt in &m.corners {
-                    w.f64(pt.x);
-                    w.f64(pt.y);
-                }
-                match (m.alignment_source, m.alignment_rectified) {
-                    (Some(asrc), Some(arect)) => {
-                        w.u8(1);
-                        w.f64(asrc.x);
-                        w.f64(asrc.y);
-                        w.f64(arect.x);
-                        w.f64(arect.y);
-                    }
-                    _ => w.u8(0),
-                }
-            }
-            None => w.u8(0),
-        }
-
-        w.u32(snap.rectified_size as u32);
-        w.bytes(&snap.rectified_gray);
-        w.u32(snap.qr_size as u32);
-        w.f32_slice(&snap.soft_llr);
-        let tri_u8: Vec<u8> = snap.tri_state.iter().map(|&v| v as u8).collect();
-        w.bytes(&tri_u8);
-        w.bytes(&snap.unmasked_bits);
-        match (snap.format_ec_level, snap.format_mask, snap.format_errors) {
-            (Some(ec), Some(mk), Some(fe)) => {
-                w.u8(1);
-                w.u8(ec);
-                w.u8(mk);
-                w.u8(fe);
-            }
-            _ => {
-                w.u8(0);
-                w.u8(0);
-                w.u8(0);
-                w.u8(0);
-            }
-        }
-        match snap.version_decoded {
-            Some(vd) => {
-                w.u8(1);
-                w.u8(vd);
-            }
-            None => {
-                w.u8(0);
-                w.u8(0);
-            }
-        }
-        w.rs_blocks(&snap.rs_blocks);
-        w.segments(&snap.segments);
-    }
+        })
+        .collect();
+    trace_serialize_decode_wire(
+        out,
+        &views,
+        res.hypothesis_evaluations,
+        &res.timings,
+        trace_opt,
+    );
 }
 
 pub fn serialize_encode_wire(out: &mut Vec<u8>, enc: &EncodedQr) {
-    let mut w = WireWriter::new(out);
-    w.buf.extend_from_slice(b"QRE1");
-    w.u8(enc.version.0);
-    w.u8(ec_index(enc.ec_level));
-    w.u8(enc.mask);
-    w.u8(0);
-    w.u32(enc.size as u32);
-    w.bytes(&enc.modules);
-    w.u32(enc.penalty_score);
+    let view = WireEncodeView {
+        version: enc.version.0,
+        ec_level_code: ec_index(enc.ec_level),
+        mask: enc.mask,
+        size: enc.size,
+        modules: &enc.modules,
+        penalty_score: enc.penalty_score,
+    };
+    trace_serialize_encode_wire(out, &view);
 }
 
 // ==================== ZERO-BLOAT RESIDENT WASM EXPORTS (1 CALL PER FRAME!) ====================

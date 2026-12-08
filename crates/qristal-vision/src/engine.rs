@@ -2239,6 +2239,45 @@ fn evaluate_hypothesis_rung(
                 None => RungStepOutcome::Pruned,
             }
         }
+        HypothesisRung::Rung4LatticeChartAtlas => {
+            task.tried_lattice_chart = true;
+            match eval_rung4_lattice_chart_atlas(
+                &mut task,
+                gray,
+                sensor_scale,
+                width,
+                height,
+                budget,
+            ) {
+                Some(hit) => RungStepOutcome::Decoded(hit),
+                None => {
+                    // If promoted early from Rung 1 (`best_mesh_coords.is_empty()`), continue cleanly into Rung 2;
+                    // otherwise promote into Rung 3 (`SurfaceField` + `ManifoldCalibrator`).
+                    if task.best_mesh_coords.is_empty() && budget.can_afford_us(3_800) {
+                        task.rung = HypothesisRung::Rung2UnifiedMeshHingeDeblur;
+                        task.hit_prob = compute_posterior_hit_prob(
+                            task.best_struct_ratio,
+                            task.best_corner_ratio,
+                            task.collinear_seed.is_some(),
+                            task.best_align_corr.is_some(),
+                        );
+                        RungStepOutcome::Promote(task)
+                    } else if budget.can_afford_us(3_600) {
+                        task.rung = HypothesisRung::Rung3PhaseFieldAndCylinder;
+                        task.hit_prob = compute_posterior_hit_prob(
+                            task.best_struct_ratio,
+                            task.best_corner_ratio,
+                            task.collinear_seed.is_some(),
+                            task.best_align_corr.is_some(),
+                        )
+                        .max(0.86);
+                        RungStepOutcome::Promote(task)
+                    } else {
+                        RungStepOutcome::Pruned
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -2955,13 +2994,27 @@ fn eval_rung1_projective_and_align(
             task.best_struct_ratio = best_struct;
             task.best_corner_ratio = best_corner;
             task.best_align_corr = best_align;
-            task.rung = HypothesisRung::Rung2UnifiedMeshHingeDeblur;
-            task.hit_prob = compute_posterior_hit_prob(
-                best_struct,
-                best_corner,
-                task.collinear_seed.is_some(),
-                best_align.is_some(),
-            );
+            // Smith's Rule fast escalation: when ALL 3 finders have verified concentric quads
+            // (`q_cnt == 3`) at sharp module pitch (`>= 4.0 px/mod`) yet flat interior structure is
+            // disrupted (`best_struct < 0.72`), try fast `Rung4LatticeChartAtlas` (`~6 ms`) BEFORE
+            // `Rung2`'s `80 ms` 256^2 OTF blind deblur!
+            if q_cnt == 3
+                && !task.tried_lattice_chart
+                && src_mod_px >= 4.0
+                && best_struct < 0.72
+                && budget.can_afford_us(2_200)
+            {
+                task.rung = HypothesisRung::Rung4LatticeChartAtlas;
+                task.hit_prob = 0.96;
+            } else {
+                task.rung = HypothesisRung::Rung2UnifiedMeshHingeDeblur;
+                task.hit_prob = compute_posterior_hit_prob(
+                    best_struct,
+                    best_corner,
+                    task.collinear_seed.is_some(),
+                    best_align.is_some(),
+                );
+            }
             RungStepOutcome::Promote(task)
         }
 
@@ -3564,18 +3617,32 @@ fn eval_rung2_unified_mesh_hinge_deblur(
         HypothesisKind::DirectChart { .. } => false,
     };
     let rung3_gate = if has_verified_quads { 0.44 } else { 0.56 };
-    if task.best_struct_ratio < rung3_gate && task.collinear_seed.is_none() {
+    if task.best_struct_ratio < rung3_gate
+        && task.collinear_seed.is_none()
+        && !(has_verified_quads && task.best_corner_ratio >= 0.56)
+    {
         return RungStepOutcome::Pruned;
     }
 
     task.best_mesh_coords = best_mesh_coords;
-    task.rung = HypothesisRung::Rung3PhaseFieldAndCylinder;
-    task.hit_prob = compute_posterior_hit_prob(
-        task.best_struct_ratio,
-        task.best_corner_ratio,
-        task.collinear_seed.is_some(),
-        task.best_align_corr.is_some(),
-    );
+    let avg_f_px = match &task.kind {
+        HypothesisKind::ThreeFinder(p) => p.avg_finder_px,
+        HypothesisKind::TwoFinder(tp) => tp.avg_finder_px,
+        HypothesisKind::DirectChart { .. } => 0.0,
+    };
+    if !task.tried_lattice_chart && avg_f_px / 7.0 >= 2.6 && budget.can_afford_us(2_200) {
+        task.rung = HypothesisRung::Rung4LatticeChartAtlas;
+        task.hit_prob = if has_verified_quads { 0.95 } else { 0.78 };
+    } else {
+        task.rung = HypothesisRung::Rung3PhaseFieldAndCylinder;
+        task.hit_prob = compute_posterior_hit_prob(
+            task.best_struct_ratio,
+            task.best_corner_ratio,
+            task.collinear_seed.is_some(),
+            task.best_align_corr.is_some(),
+        )
+        .max(0.86);
+    }
     RungStepOutcome::Promote(task)
 }
 
@@ -3848,6 +3915,151 @@ fn eval_rung3_phase_field_and_cylinder(
     }
 
     None
+}
+
+/// Rung 4: Unified `Lattice–CHART–GICT` Bottom-Up Integer Lattice Transport + Exact Min-Cut Dual
+/// Persistency + CHART Rank-1 Crease Atlas + Sub-Module `SurfaceFieldSolver` PDE Handoff.
+fn eval_rung4_lattice_chart_atlas(
+    task: &mut HypothesisTask,
+    gray: &[u8],
+    sensor_scale: SensorScale,
+    width: usize,
+    height: usize,
+    budget: &BudgetTracker<'_>,
+) -> Option<HitDetails> {
+    let finders: Vec<(u8, FinderObs)> = match &task.kind {
+        HypothesisKind::ThreeFinder(pose) => vec![(0, pose.tl), (1, pose.tr), (2, pose.bl)],
+        HypothesisKind::TwoFinder(tp) => {
+            crate::lattice_transport::two_finder_pairs(tp.first, tp.second, tp.role).to_vec()
+        }
+        HypothesisKind::DirectChart { .. } => return None,
+    };
+
+    let state =
+        crate::lattice_transport::build_lattice_transport(gray, width, height, &finders, budget)?;
+
+    let make_geom = |qr_size: usize| -> RectifiedGeom {
+        let qz = 2usize;
+        let mp = crate::pose_graph::resolve_rectified_pitch(qr_size, qz);
+        let out_sz = (((qr_size + qz * 2) as f64) * mp).round() as usize;
+        RectifiedGeom {
+            qr_size,
+            output_size: out_sz,
+            content_offset: (qz as f64) * mp,
+            module_pitch: mp,
+        }
+    };
+
+    match crate::chart_atlas::execute_lattice_chart_atlas(gray, width, height, &state, budget) {
+        crate::chart_atlas::LatticeChartOutcome::Decoded(hit) => {
+            let qr_size = hit.payload.version.matrix_size();
+            let geom = make_geom(qr_size);
+            let mut hom = task.best_hom.unwrap_or(PlanarHomography {
+                version: hit.payload.version,
+                geom,
+                img_to_rect: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+                rect_to_img: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+                source_quad: hit.corners_px,
+            });
+            hom.version = hit.payload.version;
+            hom.geom = geom;
+            hom.source_quad = hit.corners_px;
+            let mut rectified = Vec::new();
+            let _ = warp_grid_into(
+                gray,
+                width,
+                height,
+                SURFACE_GRID_N,
+                &hit.control_grid_33x33,
+                geom.output_size,
+                &mut rectified,
+            );
+            Some(build_mesh_hit_details(
+                hit.payload,
+                &hom,
+                hit.soft_grid,
+                rectified,
+                hit.control_grid_33x33,
+                0.0,
+                0.0,
+                task.best_align_corr,
+                sensor_scale,
+                hit.stage_tag,
+            ))
+        }
+        crate::chart_atlas::LatticeChartOutcome::SeedPde(seed) => {
+            if !budget.can_afford_us(3_200) {
+                return None;
+            }
+            let ver = Version::from_matrix_size(seed.qr_size)?;
+            let geom = make_geom(seed.qr_size);
+            let missing_finders = !matches!(task.kind, HypothesisKind::ThreeFinder(_));
+            let pde_res = SURFACE_FIELD.with_borrow_mut(|sf| {
+                sf.set_existing_grid(&seed.control_grid_33x33);
+                let ptr = sf.solve_and_warp(
+                    gray,
+                    width,
+                    height,
+                    geom.qr_size,
+                    geom.output_size,
+                    geom.content_offset,
+                    geom.module_pitch,
+                    true,
+                    6,
+                );
+                if ptr.is_null() {
+                    None
+                } else {
+                    let (basins, topo_code) = sf.extract_topological_basins_and_code(geom.qr_size);
+                    Some((
+                        sf.warped_slice().to_vec(),
+                        sf.grid_coords_slice().to_vec(),
+                        basins,
+                        topo_code,
+                    ))
+                }
+            });
+            if let Some((pw, coords, basins, topo_code)) = pde_res {
+                if let Some(out) = evaluate_rectified_samplers_with_basins_and_code(
+                    &pw,
+                    geom,
+                    false,
+                    true,
+                    missing_finders,
+                    budget,
+                    &basins,
+                    topo_code,
+                ) {
+                    if let Some(dec) = out.payload {
+                        let mut hom = task.best_hom.unwrap_or(PlanarHomography {
+                            version: ver,
+                            geom,
+                            img_to_rect: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+                            rect_to_img: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+                            source_quad: seed.corners_px,
+                        });
+                        hom.version = dec.version;
+                        hom.geom = geom;
+                        hom.source_quad = seed.corners_px;
+                        return Some(build_mesh_hit_details(
+                            dec,
+                            &hom,
+                            out.soft,
+                            pw,
+                            coords,
+                            0.0,
+                            0.0,
+                            task.best_align_corr,
+                            sensor_scale,
+                            "chart-pde-handoff",
+                        ));
+                    }
+                }
+            }
+            None
+        }
+        crate::chart_atlas::LatticeChartOutcome::Exhausted => None,
+    }
 }
 
 // ==================== POSE GRAPH & CHANNEL HELPERS ====================

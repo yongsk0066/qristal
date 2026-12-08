@@ -45,6 +45,7 @@ jobs:
           cargo_ver=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
           grep -q "\"version\": \"${cargo_ver}\"" packages/web/package.json
           grep -q "\"version\": \"${cargo_ver}\"" packages/web/jsr.json
+          grep -q "version = \"${cargo_ver}\"" packages/android/build.gradle.kts
 
       - name: Check Rust Formatting (Core & Bench)
         run: |
@@ -113,6 +114,37 @@ jobs:
             -o smoke_c99
           ./smoke_c99
           rm -f smoke_c99
+
+      - name: Android C99 JNI Bridge OpenJDK Smoke Test (POSIX)
+        if: runner.os != 'Windows'
+        run: |
+          if [ -z "${JAVA_HOME:-}" ]; then
+            JAVA_HOME=$(dirname "$(dirname "$(readlink -f "$(command -v javac)")")")
+          fi
+          jni_os="linux"
+          lib_ext="so"
+          extra_libs="-lpthread -ldl -lm"
+          if [ "${RUNNER_OS}" = "macOS" ]; then
+            jni_os="darwin"
+            lib_ext="dylib"
+            extra_libs="-lpthread -lm"
+          fi
+          tmp_jni=$(mktemp -d)
+          mkdir -p "${tmp_jni}/classes"
+          cc -std=c99 -O2 -Wall -Wextra -Werror -shared -fPIC \
+            -I "${JAVA_HOME}/include" \
+            -I "${JAVA_HOME}/include/${jni_os}" \
+            -I crates/qristal-ffi/include \
+            packages/android/src/main/cpp/qristal_jni.c \
+            target/release/libqristal_ffi.a \
+            ${extra_libs} \
+            -o "${tmp_jni}/libqristal_jni.${lib_ext}"
+          "${JAVA_HOME}/bin/javac" -d "${tmp_jni}/classes" \
+            packages/android/test/dev/qristal/android/internal/QristalNative.java \
+            packages/android/test/dev/qristal/android/internal/JniSmokeTest.java
+          "${JAVA_HOME}/bin/java" -Dqristal.jni.lib="${tmp_jni}/libqristal_jni.${lib_ext}" \
+            -cp "${tmp_jni}/classes" dev.qristal.android.internal.JniSmokeTest
+          rm -rf "${tmp_jni}"
 
   wasm-web:
     name: WebAssembly SIMD128 & @qristal/web SDK

@@ -33,6 +33,98 @@ pub struct CreaseFold {
     pub fold_deg: f64,
 }
 
+/// Kinematics model used for multi-crease (`extra_creases`) paper folding.
+/// - `LegacyPiecewiseAffine`: Preserves exact backward compatibility with historical `Axis 22` scenes.
+/// - `RigidSo3`: Exact 3D `SO(3)` Rodrigues dihedral rotation around each rigidly transported hinge line
+///   (exact facet-wise isometry: `||J_x|| = ||J_y|| = 1`, `J_x · J_y = 0`, zero seam tearing).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OrigamiKinematics {
+    #[default]
+    LegacyPiecewiseAffine,
+    RigidSo3,
+}
+
+/// Exact 3D `SO(3)` Rodrigues rotation of vector `v` around unit axis `k` by angle `theta` (rad).
+#[inline]
+fn rodrigues_rotate(v: [f64; 3], k: [f64; 3], theta: f64) -> [f64; 3] {
+    let (s, c) = theta.sin_cos();
+    let kv = k[0] * v[0] + k[1] * v[1] + k[2] * v[2];
+    let cx = k[1] * v[2] - k[2] * v[1];
+    let cy = k[2] * v[0] - k[0] * v[2];
+    let cz = k[0] * v[1] - k[1] * v[0];
+    let one_m_c = 1.0 - c;
+    [
+        v[0] * c + cx * s + k[0] * kv * one_m_c,
+        v[1] * c + cy * s + k[1] * kv * one_m_c,
+        v[2] * c + cz * s + k[2] * kv * one_m_c,
+    ]
+}
+
+/// Applies a sequence of non-crossing origami creases using exact isometric 3D `SO(3)` Rodrigues
+/// hinge rotations in the rigidly transported 3D frame.
+///
+/// Every point `(lx0, ly0, lz0)` on any flat facet undergoes an exact composition of rigid `SE(3)`
+/// motions (`J^T J = I_2`), while every crease line remains `C^0`-continuous (`||ΔP|| = 0`).
+pub fn apply_rigid_so3_creases(
+    lx0: f64,
+    ly0: f64,
+    lz0: f64,
+    qr_half: f64,
+    creases: &[CreaseFold],
+) -> [f64; 3] {
+    let mut p = [lx0, ly0, lz0];
+    // Pre-track how prior folds transport subsequent crease hinge origins & tangent axes
+    let n = creases.len();
+    let mut origins = Vec::with_capacity(n);
+    let mut axes = Vec::with_capacity(n);
+    let mut norms = Vec::with_capacity(n);
+    let mut hinges = Vec::with_capacity(n);
+    let mut thetas = Vec::with_capacity(n);
+
+    for fold in creases {
+        let (ny, nx) = fold.angle_deg.to_radians().sin_cos();
+        let hinge_pos = (fold.hinge - 0.5) * 2.0 * qr_half;
+        origins.push([hinge_pos * nx, hinge_pos * ny, 0.0]);
+        // Unit tangent along crease line (`k · n = 0`): rotating `+n` by `fold_deg` lifts `+n` toward `+z`!
+        axes.push([ny, -nx, 0.0]);
+        norms.push([nx, ny]);
+        hinges.push(hinge_pos);
+        thetas.push(fold.fold_deg.to_radians());
+    }
+
+    for m in 0..n {
+        let [nx, ny] = norms[m];
+        let s_m = lx0 * nx + ly0 * ny - hinges[m];
+        let o_m = origins[m];
+        let k_m = axes[m];
+        let theta_m = thetas[m];
+
+        if s_m > 0.0 {
+            let rel = [p[0] - o_m[0], p[1] - o_m[1], p[2] - o_m[2]];
+            let rot = rodrigues_rotate(rel, k_m, theta_m);
+            p = [o_m[0] + rot[0], o_m[1] + rot[1], o_m[2] + rot[2]];
+        }
+
+        // Rigidly transport any later crease whose flat-paper anchor lies in the rotated half-space
+        for j in (m + 1)..n {
+            let [jnx, jny] = norms[j];
+            let j_anchor_x = hinges[j] * jnx;
+            let j_anchor_y = hinges[j] * jny;
+            if j_anchor_x * nx + j_anchor_y * ny - hinges[m] > 0.0 {
+                let rel_o = [
+                    origins[j][0] - o_m[0],
+                    origins[j][1] - o_m[1],
+                    origins[j][2] - o_m[2],
+                ];
+                let rot_o = rodrigues_rotate(rel_o, k_m, theta_m);
+                origins[j] = [o_m[0] + rot_o[0], o_m[1] + rot_o[1], o_m[2] + rot_o[2]];
+                axes[j] = rodrigues_rotate(axes[j], k_m, theta_m);
+            }
+        }
+    }
+    p
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct DisjointBasinSlip {
     /// Seam normal angle in degrees in `(u, v)` card plane.
@@ -106,6 +198,7 @@ pub struct SceneReq {
     pub crease_hinge: f64,
     pub crease_fold_deg: f64,
     pub extra_creases: Vec<CreaseFold>,
+    pub origami_kinematics: OrigamiKinematics,
     pub disjoint_basin_slip: Option<DisjointBasinSlip>,
     pub has_moire: bool,
     pub moire_period_px: f64,
@@ -187,6 +280,7 @@ impl Default for SceneReq {
             crease_hinge: 0.5,
             crease_fold_deg: 0.0,
             extra_creases: Vec::new(),
+            origami_kinematics: OrigamiKinematics::LegacyPiecewiseAffine,
             disjoint_basin_slip: None,
             has_moire: false,
             moire_period_px: 0.0,
@@ -717,20 +811,31 @@ pub fn render_scene(req: &SceneReq) -> SceneResp {
                 ly = crease_h + diff.signum() * d * crease_cos;
             }
         }
-        for fold in &req.extra_creases {
-            let (ny, nx) = fold.angle_deg.to_radians().sin_cos();
-            let hinge_pos = (fold.hinge - 0.5) * 2.0 * qr_half;
-            let proj = lx * nx + ly * ny;
-            let diff = proj - hinge_pos;
-            // Fold the positive half-space (`diff > 0`) along the dihedral hinge so multiple
-            // origami folds compose isometrically without collapsing the opposite anchor half.
-            if diff > 0.0 {
-                let (fs, fc) = fold.fold_deg.to_radians().sin_cos();
-                let new_proj = hinge_pos + diff * fc;
-                let delta = new_proj - proj;
-                lx += delta * nx;
-                ly += delta * ny;
-                lz += diff * fs;
+        if !req.extra_creases.is_empty() {
+            match req.origami_kinematics {
+                OrigamiKinematics::LegacyPiecewiseAffine => {
+                    for fold in &req.extra_creases {
+                        let (ny, nx) = fold.angle_deg.to_radians().sin_cos();
+                        let hinge_pos = (fold.hinge - 0.5) * 2.0 * qr_half;
+                        let proj = lx * nx + ly * ny;
+                        let diff = proj - hinge_pos;
+                        if diff > 0.0 {
+                            let (fs, fc) = fold.fold_deg.to_radians().sin_cos();
+                            let new_proj = hinge_pos + diff * fc;
+                            let delta = new_proj - proj;
+                            lx += delta * nx;
+                            ly += delta * ny;
+                            lz += diff * fs;
+                        }
+                    }
+                }
+                OrigamiKinematics::RigidSo3 => {
+                    let [rx, ry, rz] =
+                        apply_rigid_so3_creases(lx, ly, lz, qr_half, &req.extra_creases);
+                    lx = rx;
+                    ly = ry;
+                    lz = rz;
+                }
             }
         }
         [lx, ly, lz]
@@ -1978,5 +2083,219 @@ pub fn generate_adversarial_negative_gray8(idx: usize) -> (&'static str, usize, 
         1 => ("aztec_datamatrix_impostor", w, h, gray),
         2 => ("qr_shell_noncodeword_impostor", w, h, gray),
         _ => ("periodic_grating_typography", w, h, gray),
+    }
+}
+
+/// Builds the `v0.4` isometric `RigidSo3` Multi-Crease Origami ablation suite (`Axis 28`).
+///
+/// Uses exact 3D `SO(3)` Rodrigues hinge rotations (isometric on every facet, ISO-standard finders)
+/// so multi-fold vision robustness is measured cleanly without `LegacyPiecewiseAffine` stretching
+/// or historical finder-stencil artifacts.
+pub fn build_v04_rigid_so3_origami_suite() -> Vec<AblationScene> {
+    let payload = "https://qristal.dev/v04/rigid-so3-origami-chart-atlas";
+    let qr = encode_str(
+        payload,
+        EncodeOptions {
+            ec_level: EcLevel::M,
+            version: Version::new(5),
+            mask: Some(2),
+            emit_utf8_eci: false,
+        },
+    )
+    .expect("valid V5-M QR");
+
+    let specs: &[(&str, Vec<CreaseFold>)] = &[
+        (
+            "2-fold parallel accordion (34° / -30°)",
+            vec![
+                CreaseFold {
+                    angle_deg: 0.0,
+                    hinge: 0.36,
+                    fold_deg: 34.0,
+                },
+                CreaseFold {
+                    angle_deg: 0.0,
+                    hinge: 0.66,
+                    fold_deg: -30.0,
+                },
+            ],
+        ),
+        (
+            "2-fold oblique accordion (38° / -34° @ 18°)",
+            vec![
+                CreaseFold {
+                    angle_deg: 18.0,
+                    hinge: 0.34,
+                    fold_deg: 38.0,
+                },
+                CreaseFold {
+                    angle_deg: 18.0,
+                    hinge: 0.64,
+                    fold_deg: -34.0,
+                },
+            ],
+        ),
+        (
+            "3-fold parallel zig-zag (32° / -46° / 36°)",
+            vec![
+                CreaseFold {
+                    angle_deg: 0.0,
+                    hinge: 0.28,
+                    fold_deg: 32.0,
+                },
+                CreaseFold {
+                    angle_deg: 0.0,
+                    hinge: 0.52,
+                    fold_deg: -46.0,
+                },
+                CreaseFold {
+                    angle_deg: 0.0,
+                    hinge: 0.74,
+                    fold_deg: 36.0,
+                },
+            ],
+        ),
+        (
+            "3-fold oblique zig-zag (36° / -50° / 38° @ -14°)",
+            vec![
+                CreaseFold {
+                    angle_deg: -14.0,
+                    hinge: 0.27,
+                    fold_deg: 36.0,
+                },
+                CreaseFold {
+                    angle_deg: -14.0,
+                    hinge: 0.51,
+                    fold_deg: -50.0,
+                },
+                CreaseFold {
+                    angle_deg: -14.0,
+                    hinge: 0.73,
+                    fold_deg: 38.0,
+                },
+            ],
+        ),
+    ];
+
+    let mut scenes = Vec::with_capacity(specs.len());
+    for (idx, (desc, creases)) in specs.iter().enumerate() {
+        let req = SceneReq {
+            width: 720,
+            height: 720,
+            matrix_n: qr.size,
+            matrix: qr.modules.clone(),
+            fill_ratio: 0.72,
+            pitch_deg: 10.0,
+            yaw_deg: -12.0,
+            roll_deg: 5.0,
+            extra_creases: creases.clone(),
+            origami_kinematics: OrigamiKinematics::RigidSo3,
+            lambertian_strength: 0.35,
+            blur_sigma: 0.35,
+            noise_sigma: 1.8,
+            background: 2,
+            seed: 2800 + idx as u32,
+            ..SceneReq::default()
+        };
+        let resp = render_scene(&req);
+        scenes.push(AblationScene {
+            id: format!("ablation-axis28-L{}", idx + 1),
+            axis: "axis28_rigid_so3_origami",
+            level: idx + 1,
+            description: format!("Rigid SO(3) {desc}"),
+            expected_payload: payload.to_owned(),
+            width: req.width,
+            height: req.height,
+            corners: resp.corners,
+            rgba: gray_to_rgba8(&resp.gray),
+        });
+    }
+    scenes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rigid_so3_multi_crease_is_exact_isometry_and_c0_continuous() {
+        let qr_half = 0.5_f64;
+        let creases = vec![
+            CreaseFold {
+                angle_deg: 15.0,
+                hinge: 0.32,
+                fold_deg: 42.0,
+            },
+            CreaseFold {
+                angle_deg: 15.0,
+                hinge: 0.65,
+                fold_deg: -55.0,
+            },
+            CreaseFold {
+                angle_deg: 15.0,
+                hinge: 0.82,
+                fold_deg: 38.0,
+            },
+        ];
+
+        // 1. Verify exact 3D Euclidean isometry (`J^T J = I_2`) in the interior of all 4 facets
+        let eps = 1e-6;
+        let test_pts = [(-0.42, -0.10), (-0.02, 0.12), (0.22, -0.15), (0.42, 0.08)];
+        for &(x, y) in &test_pts {
+            let px1 = apply_rigid_so3_creases(x + eps, y, 0.0, qr_half, &creases);
+            let px0 = apply_rigid_so3_creases(x - eps, y, 0.0, qr_half, &creases);
+            let py1 = apply_rigid_so3_creases(x, y + eps, 0.0, qr_half, &creases);
+            let py0 = apply_rigid_so3_creases(x, y - eps, 0.0, qr_half, &creases);
+            let jx = [
+                (px1[0] - px0[0]) / (2.0 * eps),
+                (px1[1] - px0[1]) / (2.0 * eps),
+                (px1[2] - px0[2]) / (2.0 * eps),
+            ];
+            let jy = [
+                (py1[0] - py0[0]) / (2.0 * eps),
+                (py1[1] - py0[1]) / (2.0 * eps),
+                (py1[2] - py0[2]) / (2.0 * eps),
+            ];
+            let nx2 = jx[0] * jx[0] + jx[1] * jx[1] + jx[2] * jx[2];
+            let ny2 = jy[0] * jy[0] + jy[1] * jy[1] + jy[2] * jy[2];
+            let dot = jx[0] * jy[0] + jx[1] * jy[1] + jx[2] * jy[2];
+            assert!((nx2 - 1.0).abs() < 1e-9, "||J_x||^2 = {nx2} at ({x},{y})");
+            assert!((ny2 - 1.0).abs() < 1e-9, "||J_y||^2 = {ny2} at ({x},{y})");
+            assert!(dot.abs() < 1e-9, "J_x . J_y = {dot} at ({x},{y})");
+        }
+
+        // 2. Verify C^0 continuity across every crease line (no seam jump!)
+        let delta = 1e-7;
+        for fold in &creases {
+            let (ny, nx) = fold.angle_deg.to_radians().sin_cos();
+            let h = (fold.hinge - 0.5) * 2.0 * qr_half;
+            for &t in &[-0.25_f64, 0.0, 0.25] {
+                let bx = h * nx + t * (-ny);
+                let by = h * ny + t * nx;
+                let p_minus = apply_rigid_so3_creases(
+                    bx - delta * nx,
+                    by - delta * ny,
+                    0.0,
+                    qr_half,
+                    &creases,
+                );
+                let p_plus = apply_rigid_so3_creases(
+                    bx + delta * nx,
+                    by + delta * ny,
+                    0.0,
+                    qr_half,
+                    &creases,
+                );
+                let dist = ((p_plus[0] - p_minus[0]).powi(2)
+                    + (p_plus[1] - p_minus[1]).powi(2)
+                    + (p_plus[2] - p_minus[2]).powi(2))
+                .sqrt();
+                assert!(
+                    dist < 1e-5,
+                    "crease discontinuity {dist} across hinge {}",
+                    fold.hinge
+                );
+            }
+        }
     }
 }

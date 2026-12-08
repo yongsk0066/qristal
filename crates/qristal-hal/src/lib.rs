@@ -2,6 +2,12 @@
 
 extern crate alloc;
 
+pub mod linalg;
+pub use linalg::{
+    householder_qr_rank_and_solve, jacobi_symmetric_eigen, matrix_rank_qr,
+    solve_damped_linear_system, sqrt_f64_nostd,
+};
+
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
@@ -366,6 +372,105 @@ pub fn extract_luma_roi(
                     &mut dummy_hist,
                 );
             }
+        }
+    }
+    true
+}
+
+/// Zero-copy strided planar luma extraction supporting arbitrary `row_stride` AND `pixel_stride >= 1`
+/// (e.g., Android CameraX `YUV_420_888` `Y` plane `DirectByteBuffer` with `pixelStride == 1` or `2`).
+pub fn extract_luma_planar_strided(
+    data: &[u8],
+    width: usize,
+    height: usize,
+    row_stride: usize,
+    pixel_stride: usize,
+    dst_gray: &mut [u8],
+    hist: &mut [u32; 256],
+) -> bool {
+    if width == 0
+        || height == 0
+        || pixel_stride == 0
+        || dst_gray.len() < width.saturating_mul(height)
+    {
+        return false;
+    }
+    let Some(min_row_span) = (width - 1)
+        .checked_mul(pixel_stride)
+        .and_then(|v| v.checked_add(1))
+    else {
+        return false;
+    };
+    if row_stride < min_row_span {
+        return false;
+    }
+    let Some(needed) = row_stride
+        .checked_mul(height - 1)
+        .and_then(|v| v.checked_add(min_row_span))
+    else {
+        return false;
+    };
+    if data.len() < needed {
+        return false;
+    }
+
+    hist.fill(0);
+    if pixel_stride == 1 {
+        for y in 0..height {
+            let src_row = &data[(y * row_stride)..(y * row_stride + width)];
+            let dst_row = &mut dst_gray[(y * width)..((y + 1) * width)];
+            dst_row.copy_from_slice(src_row);
+            for &v in src_row {
+                hist[usize::from(v)] += 1;
+            }
+        }
+        return true;
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    if pixel_stride == 2 {
+        use core::arch::aarch64::*;
+        let chunks = width / 16;
+        for y in 0..height {
+            let row_base = y * row_stride;
+            let dst_row = &mut dst_gray[(y * width)..((y + 1) * width)];
+            for c in 0..chunks {
+                let x = c * 16;
+                // SAFETY: `row_base + (x + 15) * 2 + 1 < needed <= data.len()` when `x + 16 <= width`.
+                // Wait: for the last pixel `x + 15`, byte index `(x + 15) * 2 + 1` is only guaranteed
+                // in-bounds if `row_base + (x + 16) * 2 <= data.len()`, so guard `chunks` on `row_base + (x + 16) * 2 <= data.len()`.
+                if row_base + (x + 16) * 2 <= data.len() {
+                    unsafe {
+                        let pair = vld2q_u8(data.as_ptr().add(row_base + x * 2));
+                        vst1q_u8(dst_row.as_mut_ptr().add(x), pair.0);
+                    }
+                    for k in 0..16 {
+                        hist[usize::from(dst_row[x + k])] += 1;
+                    }
+                } else {
+                    for k in 0..16 {
+                        let v = data[row_base + (x + k) * 2];
+                        dst_row[x + k] = v;
+                        hist[usize::from(v)] += 1;
+                    }
+                }
+            }
+            for x in (chunks * 16)..width {
+                let v = data[row_base + x * 2];
+                dst_row[x] = v;
+                hist[usize::from(v)] += 1;
+            }
+        }
+        return true;
+    }
+
+    for y in 0..height {
+        let row_base = y * row_stride;
+        let dst_row = &mut dst_gray[(y * width)..((y + 1) * width)];
+        for x in 0..width {
+            let v = data[row_base + x * pixel_stride];
+            dst_row[x] = v;
+            hist[usize::from(v)] += 1;
         }
     }
     true
@@ -782,32 +887,37 @@ impl VerificationLedger {
             .saturating_add(touched_rv_bits.saturating_sub(Self::ADAPTIVE_SELECTION_PENALTY_BITS))
     }
 
-    /// Atomically reserves and spends `2^{-r_{v,eff}}` from the frame's Boole Union-Bound budget
-    /// BEFORE inspecting whether the trial's syndrome check passes.
+    /// Atomically reserves and spends `trial_count * 2^{-r_{v,eff}}` from the frame's Boole
+    /// Union-Bound budget BEFORE inspecting whether the trial's syndrome check passes.
     ///
-    /// Returns `Some((effective_rv_bits, cumulative_log2_fpr))` iff `eff_rv >= 26` and cumulative
-    /// frame false-positive bound remains `<= target_alpha_q48`.
+    /// Returns `Some((effective_rv_bits, cumulative_log2_fpr))` iff `eff_rv >= 26`, `trial_count >= 1`,
+    /// and cumulative frame false-positive bound remains `<= target_alpha_q48`.
     #[inline]
-    pub fn try_admit_trial(
+    pub fn try_admit_trials(
         &self,
         holdout_rv_bits: usize,
         touched_rv_bits: usize,
+        trial_count: u64,
     ) -> Option<(usize, i32)> {
+        if trial_count == 0 {
+            return None;
+        }
         let eff_rv = Self::effective_codimension(holdout_rv_bits, touched_rv_bits);
         if eff_rv < 26 {
             return None;
         }
         // In Q48 fixed-point (`1.0 = 2^48`), `2^-eff_rv = 2^(48 - eff_rv)`.
-        // Clamp minimum cost to `1` Q48 unit (`2^-48`) so even `eff_rv >= 48` trials increment strictly.
-        let cost_q48 = if eff_rv >= 48 {
+        // Clamp minimum per-trial cost to `1` Q48 unit (`2^-48`) so even `eff_rv >= 48` trials increment strictly.
+        let unit_cost_q48 = if eff_rv >= 48 {
             1u64
         } else {
             1u64 << (48 - eff_rv)
         };
+        let cost_q48 = unit_cost_q48.checked_mul(trial_count)?;
 
         let mut prev = self.spent_alpha_q48.load(Ordering::Relaxed);
         let new_spent = loop {
-            let cand = prev.saturating_add(cost_q48);
+            let cand = prev.checked_add(cost_q48)?;
             if cand > self.target_alpha_q48 {
                 return None;
             }
@@ -821,17 +931,26 @@ impl VerificationLedger {
                 Err(actual) => prev = actual,
             }
         };
-        self.trials.fetch_add(1, Ordering::Relaxed);
+        self.trials
+            .fetch_add(trial_count as usize, Ordering::Relaxed);
 
-        // Conservative integer ceiling of `log2(new_spent / 2^48)`:
-        // if `new_spent` has highest set bit at `b` (`2^b <= new_spent < 2^(b+1)`),
-        // `ceil_log2(new_spent) <= (64 - new_spent.leading_zeros())`, minus `48`.
         let ceil_log2_q48 = if new_spent.is_power_of_two() {
             (63 - new_spent.leading_zeros()) as i32
         } else {
             (64 - new_spent.leading_zeros()) as i32
         };
         Some((eff_rv, ceil_log2_q48 - 48))
+    }
+
+    /// Atomically reserves and spends `2^{-r_{v,eff}}` from the frame's Boole Union-Bound budget
+    /// BEFORE inspecting whether the trial's syndrome check passes.
+    #[inline]
+    pub fn try_admit_trial(
+        &self,
+        holdout_rv_bits: usize,
+        touched_rv_bits: usize,
+    ) -> Option<(usize, i32)> {
+        self.try_admit_trials(holdout_rv_bits, touched_rv_bits, 1)
     }
 
     #[inline]
@@ -973,6 +1092,31 @@ fn fwht_f32x4_sse(spectrum: &mut [[f32; 4]]) {
     }
 }
 
+/// Pure `#![no_std]` 1-lane in-place Fast Walsh-Hadamard Transform (`N = 2^k`).
+/// Used for exact `< 0.5 us` L2 Quotient-Optical stability radius certification (`rho_cert`).
+#[inline]
+pub fn fwht_f32_inplace(spectrum: &mut [f32]) {
+    let n = spectrum.len();
+    if n <= 1 || !n.is_power_of_two() {
+        return;
+    }
+    let mut h = 1usize;
+    while h < n {
+        let step = h << 1;
+        let mut base = 0usize;
+        while base < n {
+            for j in base..(base + h) {
+                let u = spectrum[j];
+                let v = spectrum[j + h];
+                spectrum[j] = u + v;
+                spectrum[j + h] = u - v;
+            }
+            base += step;
+        }
+        h = step;
+    }
+}
+
 /// Hardware-dispatched 4-lane (`f32x4` SIMD128 / NEON / SSE / Scalar) in-place Fast Walsh-Hadamard Transform.
 ///
 /// Evaluates 4 parallel real Walsh spectra (`[E_sparse, g_DC, g_gradX, g_gradY]`) simultaneously in
@@ -1014,11 +1158,6 @@ impl<'a> BudgetTracker<'a> {
         abort_flag: Option<&'a core::sync::atomic::AtomicBool>,
     ) -> Self {
         let start_us = clock.now_us();
-        let alpha_q48 = if policy.max_hypothesis_evaluations >= 256 {
-            VerificationLedger::DEFAULT_TARGET_ALPHA_Q48 << 6
-        } else {
-            VerificationLedger::DEFAULT_TARGET_ALPHA_Q48 << 4
-        };
         Self {
             clock,
             start_us,
@@ -1026,7 +1165,7 @@ impl<'a> BudgetTracker<'a> {
             max_evals: policy.max_hypothesis_evaluations,
             evals: AtomicUsize::new(0),
             abort_flag,
-            ledger: VerificationLedger::new(alpha_q48),
+            ledger: VerificationLedger::new(VerificationLedger::DEFAULT_TARGET_ALPHA_Q48),
         }
     }
 

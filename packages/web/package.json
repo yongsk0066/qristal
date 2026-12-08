@@ -1,6 +1,6 @@
 {
   "name": "@qristal/web",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Zero-dependency WebAssembly SIMD128 + optional WebGPU TypeScript SDK for the pure-Rust qristal QR vision & algebraic codec engine",
   "type": "module",
   "license": "MIT OR Apache-2.0",

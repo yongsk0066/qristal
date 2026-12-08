@@ -22,6 +22,10 @@
    14. `codeword_quotient_identifiability`  (Theorem 7A: General Non-Witness c(u₁)=c(u₂) ↔ u₁⊕u₂ ∈ K ∩ ker F)
    15. `codeword_image_kernel_equiv`        (Theorem 7B: Exact Alias Free-ness F(K)={0} ↔ K ⊆ ker F)
    16. `zero_cochain_triangle_coboundary`   (Theorem 8: 0-Cochain Loop Identity (z_a⊕z_b)⊕(z_b⊕z_c)⊕(z_c⊕z_a)=0)
+   17. `mincut_dual_slack_persistency`      (Theorem 9: Integer Graph-TV KKT Dual Persistency Slack Lower Bound)
+   18. `fault_tolerant_topological_separation` (Theorem 10: Fault-Tolerant Codeword Separation under 2e + s < d_top)
+   19. `dual_channel_seam_erasure_pareto`   (Theorem 11: MDS Dual-Channel Seam-Erasure Dominance e_U + 2 t_O < d_min)
+   20. `chart_rank1_hinge_and_cycle_closure` (Theorem 12: CHART Rank-1 Projective Hinge Continuity & Cycle Closure)
 -/
 
 namespace Qristal.GICT
@@ -808,6 +812,378 @@ theorem zero_cochain_triangle_coboundary {V : Type} (z : V → Bool) (a b c : V)
     xor (xor (xor (z a) (z b)) (xor (z b) (z c))) (xor (z c) (z a)) = false := by
   cases z a <;> cases z b <;> cases z c <;> rfl
 
+/-! ## Section 8: Theorems 9–12 — Unified `v0.4` Lattice–CHART–GICT Theorems -/
+
+/-- Sum of an `Int`-valued function over a list. -/
+def intListSum {ι : Type} (l : List ι) (f : ι → Int) : Int :=
+  match l with
+  | [] => 0
+  | x :: xs => f x + intListSum xs f
+
+theorem intListSum_le {ι : Type} (l : List ι) (f g : ι → Int)
+    (h : ∀ x ∈ l, f x ≤ g x) :
+    intListSum l f ≤ intListSum l g := by
+  induction l with
+  | nil => exact Int.le_refl 0
+  | cons a rest ih =>
+    simp only [intListSum]
+    have ha : f a ≤ g a := h a List.mem_cons_self
+    have hr : intListSum rest f ≤ intListSum rest g :=
+      ih (fun x hx => h x (List.mem_cons_of_mem a hx))
+    omega
+
+theorem intListSum_sub {ι : Type} (l : List ι) (f g : ι → Int) :
+    intListSum l (fun x => f x - g x) = intListSum l f - intListSum l g := by
+  induction l with
+  | nil => rfl
+  | cons a rest ih =>
+    simp only [intListSum]
+    omega
+
+/-- Constructive integer absolute value `|x| : Int`. -/
+def intAbs (x : Int) : Int :=
+  if x < 0 then -x else x
+
+theorem intAbs_mul_ge (a b : Int) : a * b ≤ intAbs a * intAbs b := by
+  unfold intAbs
+  split <;> split
+  · rw [Int.neg_mul_neg]; exact Int.le_refl _
+  · have h1 : a * b ≤ 0 := Int.mul_nonpos_of_nonpos_of_nonneg (by omega) (by omega)
+    have h2 : 0 ≤ (-a) * b := Int.mul_nonneg (by omega) (by omega)
+    omega
+  · have h1 : a * b ≤ 0 := Int.mul_nonpos_of_nonneg_of_nonpos (by omega) (by omega)
+    have h2 : 0 ≤ a * (-b) := Int.mul_nonneg (by omega) (by omega)
+    omega
+  · exact Int.le_refl _
+
+theorem int_mul_eq_zero_left (a b : Int) (hb : b ≠ 0) (hab : a * b = 0) : a = 0 := by
+  by_cases ha : a = 0
+  · exact ha
+  · have hda : a > 0 ∨ a < 0 := by omega
+    have hdb : b > 0 ∨ b < 0 := by omega
+    cases hda with
+    | inl ha_pos =>
+      cases hdb with
+      | inl hb_pos =>
+        have h := Int.mul_pos ha_pos hb_pos
+        omega
+      | inr hb_neg =>
+        have h := Int.mul_pos ha_pos (show 0 < -b by omega)
+        rw [Int.mul_neg] at h
+        omega
+    | inr ha_neg =>
+      cases hdb with
+      | inl hb_pos =>
+        have h := Int.mul_pos (show 0 < -a by omega) hb_pos
+        rw [Int.neg_mul] at h
+        omega
+      | inr hb_neg =>
+        have h := Int.mul_pos (show 0 < -a by omega) (show 0 < -b by omega)
+        rw [Int.neg_mul_neg] at h
+        omega
+
+theorem intAbs_of_nonneg (x : Int) (hx : 0 ≤ x) : intAbs x = x := by
+  unfold intAbs; split <;> omega
+
+theorem intAbs_of_neg (x : Int) (hx : x < 0) : intAbs x = -x := by
+  unfold intAbs; split <;> omega
+
+theorem le_intAbs (x : Int) : x ≤ intAbs x := by
+  unfold intAbs; split <;> omega
+
+theorem neg_le_intAbs (x : Int) : -x ≤ intAbs x := by
+  unfold intAbs; split <;> omega
+
+/-- Per-edge integer KKT subgradient gap inequality for weighted Graph-TV:
+    if `0 ≤ w`, `-w ≤ p ≤ w`, and KKT complementary slackness `w * |z| = p * z` holds, then
+    for EVERY integer perturbation `dh`:
+      `(w - |p|) * |dh| ≤ w * |z + dh| - w * |z| - p * dh`. -/
+theorem edge_kkt_subgradient_slack_le (w p z dh : Int)
+    (hw : 0 ≤ w)
+    (hp_lo : -w ≤ p)
+    (hp_hi : p ≤ w)
+    (hkkt : w * intAbs z = p * z) :
+    (w - intAbs p) * intAbs dh ≤ w * intAbs (z + dh) - w * intAbs z - p * dh := by
+  by_cases hz0 : z = 0
+  · subst hz0
+    have h0 : intAbs 0 = 0 := rfl
+    rw [Int.zero_add, h0, Int.mul_zero, Int.sub_zero, Int.sub_mul]
+    have hmul := intAbs_mul_ge p dh
+    omega
+  · by_cases hw0 : w = 0
+    · subst hw0
+      have hp0 : p = 0 := by omega
+      subst hp0
+      have h0 : intAbs 0 = 0 := rfl
+      rw [h0, Int.sub_self, Int.zero_mul, Int.zero_mul, Int.zero_mul, Int.zero_mul, Int.sub_zero, Int.sub_zero]
+      exact Int.le_refl 0
+    · have hzd : z > 0 ∨ z < 0 := by omega
+      cases hzd with
+      | inl hz_pos =>
+        have habs_z : intAbs z = z := intAbs_of_nonneg z (by omega)
+        rw [habs_z] at hkkt ⊢
+        have hpw : w = p := by
+          have hmul : (w - p) * z = 0 := by rw [Int.sub_mul]; omega
+          have hzero := int_mul_eq_zero_left (w - p) z hz0 hmul
+          omega
+        subst hpw
+        have habs_w : intAbs w = w := intAbs_of_nonneg w hw
+        rw [habs_w, Int.sub_self, Int.zero_mul]
+        have hmul_le : w * (z + dh) ≤ w * intAbs (z + dh) :=
+          Int.mul_le_mul_of_nonneg_left (le_intAbs (z + dh)) hw
+        rw [Int.mul_add] at hmul_le
+        omega
+      | inr hz_neg =>
+        have habs_z : intAbs z = -z := intAbs_of_neg z hz_neg
+        rw [habs_z] at hkkt ⊢
+        have hpmw : p = -w := by
+          have hmul : (w + p) * z = 0 := by
+            rw [Int.add_mul]
+            have hneg : w * (-z) = -(w * z) := Int.mul_neg w z
+            omega
+          have hzero := int_mul_eq_zero_left (w + p) z hz0 hmul
+          omega
+        subst hpmw
+        have habs_mw : intAbs (-w) = w := by
+          have h := intAbs_of_neg (-w) (by omega)
+          rw [Int.neg_neg] at h
+          exact h
+        rw [habs_mw, Int.sub_self, Int.zero_mul]
+        have hmul_le : w * (-(z + dh)) ≤ w * intAbs (z + dh) :=
+          Int.mul_le_mul_of_nonneg_left (neg_le_intAbs (z + dh)) hw
+        have hrew : w * (-(z + dh)) = w * (-z) + (-w) * dh := by
+          rw [Int.neg_add, Int.mul_add, Int.mul_neg, Int.mul_neg, Int.neg_mul]
+        rw [hrew] at hmul_le
+        omega
+
+/-- **Theorem 9 (Integer Graph-TV KKT Dual Persistency Slack Lower Bound)**:
+    Let `x : V → Int` be a primal integer lattice address field and `p : E → Int` be a box-feasible
+    dual circulation (`-w e ≤ p e ≤ w e`) satisfying edge-wise KKT complementary slackness
+    `w e * |z_e| = p e * z_e` (where `z_e = x(v e) - x(u e) - d e`).
+    For EVERY integer perturbation `h : V → Int` satisfying dual circulation conservation
+    `∑_e p e * (h(v e) - h(u e)) = 0`, the exact Graph-TV energy increase is lower-bounded by
+    the residual dual-slack cut capacity:
+      `∑_e (w e - |p e|) * |h(v e) - h(u e)| ≤ F(x + h) - F(x)`.
+    In particular, whenever `cut_cap > 0` bounds the slack cut separating anchor `a` from `v`,
+    every perturbation with `h v ≠ h a` is strictly suboptimal, certifying exact address persistency! -/
+theorem mincut_dual_slack_persistency {V E : Type}
+    (edges : List E)
+    (src dst : E → V)
+    (w d p : E → Int)
+    (x h : V → Int)
+    (hw : ∀ e ∈ edges, 0 ≤ w e)
+    (hp_lo : ∀ e ∈ edges, -(w e) ≤ p e)
+    (hp_hi : ∀ e ∈ edges, p e ≤ w e)
+    (hkkt : ∀ e ∈ edges,
+      w e * intAbs (x (dst e) - x (src e) - d e) = p e * (x (dst e) - x (src e) - d e))
+    (hflow_zero : intListSum edges (fun e => p e * (h (dst e) - h (src e))) = 0) :
+    intListSum edges
+      (fun e => (w e - intAbs (p e)) * intAbs (h (dst e) - h (src e))) ≤
+      intListSum edges
+        (fun e => w e * intAbs ((x (dst e) + h (dst e)) - (x (src e) + h (src e)) - d e)) -
+      intListSum edges
+        (fun e => w e * intAbs (x (dst e) - x (src e) - d e)) := by
+  have hsum := intListSum_le edges
+    (fun e => (w e - intAbs (p e)) * intAbs (h (dst e) - h (src e)))
+    (fun e =>
+      w e * intAbs ((x (dst e) + h (dst e)) - (x (src e) + h (src e)) - d e) -
+      w e * intAbs (x (dst e) - x (src e) - d e) -
+      p e * (h (dst e) - h (src e)))
+    (fun e he => by
+      have harg : (x (dst e) + h (dst e)) - (x (src e) + h (src e)) - d e =
+          (x (dst e) - x (src e) - d e) + (h (dst e) - h (src e)) := by omega
+      rw [harg]
+      exact edge_kkt_subgradient_slack_le (w e) (p e)
+        (x (dst e) - x (src e) - d e) (h (dst e) - h (src e))
+        (hw e he) (hp_lo e he) (hp_hi e he) (hkkt e he))
+  rw [intListSum_sub, intListSum_sub, hflow_zero, Int.sub_zero] at hsum
+  exact hsum
+
+/-- **Theorem 10 (Fault-Tolerant Topological Codeword Separation `e₁ + e₂ + s < d_top`)**:
+    Suppose `K` is the algebraic quotient kernel, `F` is the linear codeword flip map, and `T` is
+    the linear topological check map over finite check list `checks` with fault-tolerant codeword
+    separation distance `d_top`:
+      `∀ h, K h → F h ≠ 0 → d_top ≤ countWhere checks (T h)`.
+    Let `erased : Out → Bool` mark at most `s` erased topological checks (`countWhere checks erased ≤ s`),
+    and let `b : Out → Bool` be an observed noisy topological syndrome vector.
+    If two algebraic solutions `u₁, u₂` satisfy `K (u₁ ⊕ u₂)` and disagree with `b` on at most `e₁`
+    and `e₂` non-erased checks respectively, with `e₁ + e₂ + s < d_top`, then `F u₁ = F u₂`
+    IDENTICALLY (unique codeword recovery under up to `e` topological faults + `s` seam erasures)! -/
+theorem fault_tolerant_topological_separation {U Bit Out : Type}
+    (checks : List Out)
+    (K : (U → Bool) → Prop)
+    (F : (U → Bool) → (Bit → Bool))
+    (hF_lin : ∀ u1 u2, F (bvXor u1 u2) = bvXor (F u1) (F u2))
+    (T : (U → Bool) → (Out → Bool))
+    (hT_lin : ∀ u1 u2, T (bvXor u1 u2) = bvXor (T u1) (T u2))
+    (d_top : Nat)
+    (hd_top : ∀ h, K h → (∃ i : Bit, F h i = true) → d_top ≤ countWhere checks (T h))
+    (erased b : Out → Bool)
+    (u1 u2 : U → Bool)
+    (hdiff_K : K (bvXor u1 u2))
+    (s e1 e2 : Nat)
+    (hs : countWhere checks erased ≤ s)
+    (he1 : countWhere checks (fun c => !erased c && xor (T u1 c) (b c)) ≤ e1)
+    (he2 : countWhere checks (fun c => !erased c && xor (T u2 c) (b c)) ≤ e2)
+    (hsep : e1 + e2 + s < d_top) :
+    F u1 = F u2 := by
+  let h := bvXor u1 u2
+  have hFh_zero : ∀ i : Bit, F h i = false := by
+    intro i
+    cases hfi : F h i with
+    | false => rfl
+    | true =>
+      have hdist : d_top ≤ countWhere checks (T h) := hd_top h hdiff_K ⟨i, hfi⟩
+      have hcover : ∀ c : Out, T h c = true →
+          (erased c || ((!erased c && xor (T u1 c) (b c)) || (!erased c && xor (T u2 c) (b c)))) = true := by
+        intro c htc
+        have htc' : xor (T u1 c) (T u2 c) = true := by
+          have hlin : T h c = xor (T u1 c) (T u2 c) := congrFun (hT_lin u1 u2) c
+          rw [← hlin]
+          exact htc
+        cases her : erased c <;> cases h1 : T u1 c <;> cases h2 : T u2 c <;> cases hb : b c <;>
+          simp_all
+      have hmono := countWhere_mono checks (T h)
+        (fun c => erased c || ((!erased c && xor (T u1 c) (b c)) || (!erased c && xor (T u2 c) (b c))))
+        hcover
+      have hor1 := countWhere_or_le checks erased
+        (fun c => (!erased c && xor (T u1 c) (b c)) || (!erased c && xor (T u2 c) (b c)))
+      have hor2 := countWhere_or_le checks
+        (fun c => !erased c && xor (T u1 c) (b c))
+        (fun c => !erased c && xor (T u2 c) (b c))
+      omega
+  have hzero_vec : F h = bvZero := by
+    funext i
+    exact hFh_zero i
+  rw [hF_lin u1 u2, bvXor_eq_zero_iff] at hzero_vec
+  exact hzero_vec
+
+/-- **Theorem 11 (MDS Dual-Channel Seam-Erasure Dominance `e_U + 2 * t_O < d_min`)**:
+    In a linear symbol code `C` of minimum symbol distance `C.min_dist`, let `U : Bit → Bool`
+    be a seam-erasure mask with `symWeight(U) ≤ e_U` erased symbols and `y : Bit → Bool` be a
+    received hard-decision vector.
+    If two codewords `c₁, c₂ ∈ C` each disagree with `y` on at most `t_O` symbols OUTSIDE `U`,
+    and `e_U + 2 * t_O < C.min_dist`, then `c₁ = c₂` IDENTICALLY.
+    Converting `k` corrupted crease symbols from un-erased errors (`2k` cost) into marked seam
+    erasures (`1k` cost) strictly doubles the recoverable crease distortion budget! -/
+theorem dual_channel_seam_erasure_pareto {Bit Sym : Type} [DecidableEq Sym]
+    (bitsUniv : List Bit) (symsUniv : List Sym) (σ : Bit → Sym)
+    (hbits_complete : ∀ i : Bit, i ∈ bitsUniv)
+    (C : LinearSymbolCode Bit Sym bitsUniv symsUniv σ)
+    (U y c1 c2 : Bit → Bool)
+    (hc1 : C.mem c1)
+    (hc2 : C.mem c2)
+    (eU tO : Nat)
+    (heU : symWeight bitsUniv symsUniv σ U ≤ eU)
+    (ht1 : symWeight bitsUniv symsUniv σ (fun i => !U i && bvXor y c1 i) ≤ tO)
+    (ht2 : symWeight bitsUniv symsUniv σ (fun i => !U i && bvXor y c2 i) ≤ tO)
+    (hmds : eU + 2 * tO < C.min_dist) :
+    c1 = c2 := by
+  let diff := bvXor c1 c2
+  have hdiff_mem : C.mem diff := C.add_mem hc1 hc2
+  have hdiff_zero : diff = bvZero := by
+    funext i
+    cases hdi : diff i with
+    | false => rfl
+    | true =>
+      have hdist : C.min_dist ≤ symWeight bitsUniv symsUniv σ diff :=
+        C.dist_bound diff hdiff_mem ⟨i, hbits_complete i, hdi⟩
+      have hsym_cover : ∀ s : Sym, symActive bitsUniv σ diff s = true →
+          (symActive bitsUniv σ U s ||
+            (symActive bitsUniv σ (fun j => !U j && bvXor y c1 j) s ||
+             symActive bitsUniv σ (fun j => !U j && bvXor y c2 j) s)) = true := by
+        intro s hs
+        rw [symActive, list_any_true_iff] at hs
+        obtain ⟨j, hj_mem, hj_and⟩ := hs
+        cases hsig : decide (σ j = s) with
+        | false =>
+          rw [hsig, Bool.false_and] at hj_and
+          contradiction
+        | true =>
+          rw [hsig, Bool.true_and] at hj_and
+          cases hUj : U j with
+          | true =>
+            have h1 : symActive bitsUniv σ U s = true := by
+              rw [symActive, list_any_true_iff]
+              exact ⟨j, hj_mem, by rw [hsig, hUj]; rfl⟩
+            rw [h1]
+            rfl
+          | false =>
+            have hcases : xor (y j) (c1 j) = true ∨ xor (y j) (c2 j) = true := by
+              have hxor_diff : xor (c1 j) (c2 j) = true := hj_and
+              cases hyj : y j <;> cases h1j : c1 j <;> cases h2j : c2 j <;> simp_all
+            cases hcases with
+            | inl h1t =>
+              have ha1 : symActive bitsUniv σ (fun k => !U k && bvXor y c1 k) s = true := by
+                rw [symActive, list_any_true_iff]
+                exact ⟨j, hj_mem, by simp [hsig, hUj, bvXor, h1t]⟩
+              simp [ha1]
+            | inr h2t =>
+              have ha2 : symActive bitsUniv σ (fun k => !U k && bvXor y c2 k) s = true := by
+                rw [symActive, list_any_true_iff]
+                exact ⟨j, hj_mem, by simp [hsig, hUj, bvXor, h2t]⟩
+              simp [ha2]
+      have hmono := countWhere_mono symsUniv (symActive bitsUniv σ diff)
+        (fun s => symActive bitsUniv σ U s ||
+          (symActive bitsUniv σ (fun j => !U j && bvXor y c1 j) s ||
+           symActive bitsUniv σ (fun j => !U j && bvXor y c2 j) s))
+        hsym_cover
+      have hor1 := countWhere_or_le symsUniv (symActive bitsUniv σ U)
+        (fun s => symActive bitsUniv σ (fun j => !U j && bvXor y c1 j) s ||
+                  symActive bitsUniv σ (fun j => !U j && bvXor y c2 j) s)
+      have hor2 := countWhere_or_le symsUniv
+        (symActive bitsUniv σ (fun j => !U j && bvXor y c1 j))
+        (symActive bitsUniv σ (fun j => !U j && bvXor y c2 j))
+      unfold symWeight at hdist heU ht1 ht2
+      omega
+  exact (bvXor_eq_zero_iff c1 c2).mp hdiff_zero
+
+/-- 3D dot product in `Int^3` for exact projective geometry proofs. -/
+def dot3 (a b : Fin 3 → Int) : Int :=
+  a 0 * b 0 + a 1 * b 1 + a 2 * b 2
+
+/-- `3 × 3` matrix-vector product over `Int`. -/
+def matVec3 (H : Fin 3 → Fin 3 → Int) (x : Fin 3 → Int) : Fin 3 → Int :=
+  fun i => H i 0 * x 0 + H i 1 * x 1 + H i 2 * x 2
+
+/-- CHART Rank-1 Projective Hinge transition `H_g = λ H_f + a l^T` (`3 DoF` per crease). -/
+def rank1HingeMat (lam : Int) (H : Fin 3 → Fin 3 → Int) (a l : Fin 3 → Int) : Fin 3 → Fin 3 → Int :=
+  fun i j => lam * H i j + a i * l j
+
+/-- **Theorem 12 (CHART Rank-1 Projective Hinge Continuity & Cycle Closure)**:
+    1. **Exact Crease Continuity**: For ANY projective homography `H_f`, nonzero scale `lam`,
+       3-DoF hinge vector `a`, crease line `l`, and ANY homogeneous point `x` lying on the crease
+       (`dot3 l x = 0`), the rank-1 coupled facet homography `H_g = lam * H_f + a * l^T` maps `x`
+       to the EXACT same projective point: `H_g x = lam * (H_f x)`.
+    2. **Exact Cohomological Cycle Closure**: Around ANY 3-facet vertex `(f, g, k)`, the additive
+       facet transition 1-cochain `Δ(p, q) := H(q) - H(p)` satisfies exact zero-holonomy closure
+       `Δ(f, g) + Δ(g, k) + Δ(k, f) = 0` entrywise. -/
+theorem chart_rank1_hinge_and_cycle_closure {Facet : Type}
+    (lam : Int)
+    (H : Fin 3 → Fin 3 → Int)
+    (a l x : Fin 3 → Int)
+    (hon_crease : dot3 l x = 0)
+    (atlas : Facet → Fin 3 → Fin 3 → Int)
+    (f g k : Facet) :
+    (∀ i : Fin 3, matVec3 (rank1HingeMat lam H a l) x i = lam * matVec3 H x i) ∧
+    (∀ i j : Fin 3,
+      (atlas g i j - atlas f i j) + (atlas k i j - atlas g i j) + (atlas f i j - atlas k i j) = 0) := by
+  constructor
+  · intro i
+    unfold matVec3 rank1HingeMat
+    unfold dot3 at hon_crease
+    have hlhs :
+        (lam * H i 0 + a i * l 0) * x 0 +
+        (lam * H i 1 + a i * l 1) * x 1 +
+        (lam * H i 2 + a i * l 2) * x 2 =
+        lam * (H i 0 * x 0 + H i 1 * x 1 + H i 2 * x 2) +
+        a i * (l 0 * x 0 + l 1 * x 1 + l 2 * x 2) := by
+      simp only [Int.add_mul, Int.mul_add, Int.mul_assoc]
+      omega
+    rw [hlhs, hon_crease, Int.mul_zero, Int.add_zero]
+  · intro i j
+    omega
+
 end Qristal.GICT
 
 -- Axiom hygiene audit: verify every theorem uses zero `sorryAx` and only standard Lean 4 logic!
@@ -827,3 +1203,7 @@ end Qristal.GICT
 #print axioms Qristal.GICT.codeword_quotient_identifiability
 #print axioms Qristal.GICT.codeword_image_kernel_equiv
 #print axioms Qristal.GICT.zero_cochain_triangle_coboundary
+#print axioms Qristal.GICT.mincut_dual_slack_persistency
+#print axioms Qristal.GICT.fault_tolerant_topological_separation
+#print axioms Qristal.GICT.dual_channel_seam_erasure_pareto
+#print axioms Qristal.GICT.chart_rank1_hinge_and_cycle_closure

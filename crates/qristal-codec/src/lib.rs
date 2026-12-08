@@ -12,14 +12,16 @@ pub mod encode;
 pub mod gf_rs;
 #[rustfmt::skip]
 mod jis_table;
+pub mod quotient_join;
 pub mod tables;
 
 pub use binary_nullspace::{
     decode_coupled_disjoint_basins, decode_coupled_disjoint_basins_certified,
     decode_coupled_disjoint_basins_with_context, evaluate_matrix_geometric_observability,
     try_disjoint_phase_slip_recovery, try_disjoint_phase_slip_recovery_with_context,
-    try_rs_binary_nullspace_block, try_rs_binary_nullspace_block_with_ledger,
-    try_rs_walsh_quotient_optical_block, DisjointBasinCandidate, MaskObservabilityEntry,
+    try_rs_binary_nullspace_block, try_rs_binary_nullspace_block_with_holdout,
+    try_rs_binary_nullspace_block_with_ledger, try_rs_walsh_quotient_optical_block,
+    try_rs_walsh_quotient_optical_block_certified, DisjointBasinCandidate, MaskObservabilityEntry,
     ModuleOpticalContext, ParityBudgetDecomposition, RecoveryCertificate, TopologicalConstraintSet,
     MAX_COUPLED_PARITY_ROWS, MIN_BLOCK_CODIMENSION_BITS, MIN_COUPLED_CODIMENSION_BITS,
 };
@@ -32,6 +34,10 @@ pub use decode::{
 pub use encode::{
     encode_bytes, encode_str, evaluate_iso_mask_penalty, synthesize_exact_matrix, EncodeError,
     EncodeOptions, EncodedQr,
+};
+pub use quotient_join::{
+    rank_marginal_module_gain, solve_quotient_syndrome_join, DisconnectedIsland, IslandShiftOption,
+    MarginalModuleGain, QuotientJoinStats,
 };
 pub use tables::{BlockGroup, BlockLayout, EcLevel, Version};
 
@@ -974,6 +980,177 @@ mod tests {
             )
             .is_none(),
             "two distinct valid ISO payloads in quotient fiber must be rejected rather than risking a misdecode"
+        );
+    }
+
+    #[test]
+    fn iso18004_finder_stencils_exact_symmetry_across_v1_to_v40() {
+        let expected_7x7 = |r: usize, c: usize| -> u8 {
+            let dark = r == 0
+                || r == 6
+                || c == 0
+                || c == 6
+                || ((2..=4).contains(&r) && (2..=4).contains(&c));
+            u8::from(dark)
+        };
+        for v_num in 1..=40u8 {
+            let ver = Version(v_num);
+            let n = ver.matrix_size();
+            for lr in 0..7 {
+                for lc in 0..7 {
+                    let want = Some(expected_7x7(lr, lc));
+                    assert_eq!(tables::fixed_function_bit(ver, lr, lc), want, "TL v{v_num}");
+                    assert_eq!(
+                        tables::fixed_function_bit(ver, lr, n - 7 + lc),
+                        want,
+                        "TR v{v_num} ({lr},{lc})"
+                    );
+                    assert_eq!(
+                        tables::fixed_function_bit(ver, n - 7 + lr, lc),
+                        want,
+                        "BL v{v_num} ({lr},{lc})"
+                    );
+                }
+            }
+            // Verify 8th-module white separators around all 3 finders
+            for k in 0..8 {
+                assert_eq!(tables::fixed_function_bit(ver, 7, k), Some(0));
+                assert_eq!(tables::fixed_function_bit(ver, k, 7), Some(0));
+                assert_eq!(tables::fixed_function_bit(ver, 7, n - 8 + k), Some(0));
+                assert_eq!(tables::fixed_function_bit(ver, k, n - 8), Some(0));
+                assert_eq!(tables::fixed_function_bit(ver, n - 8, k), Some(0));
+                assert_eq!(tables::fixed_function_bit(ver, n - 8 + k, 7), Some(0));
+            }
+        }
+    }
+
+    #[test]
+    fn meet_in_the_middle_quotient_syndrome_join_solves_six_islands_and_ranks_marginal_gain() {
+        let msg = "HTTPS://QRISTAL.DEV/V04/MITM-QUOTIENT-SYNDROME-JOIN";
+        let enc = encode_str(
+            msg,
+            EncodeOptions {
+                ec_level: EcLevel::M,
+                version: Version::new(5),
+                mask: Some(2),
+                emit_utf8_eci: false,
+            },
+        )
+        .unwrap();
+        let n = enc.size; // 37x37
+        let clean = grid_from_encoded(&enc);
+
+        let build_shifted = |dr: isize, dc: isize| -> SoftGrid {
+            let mut llr = alloc::vec![0.0_f32; n * n];
+            for r in 0..n {
+                let sr = (r as isize + dr).clamp(0, (n - 1) as isize) as usize;
+                for c in 0..n {
+                    let sc = (c as isize + dc).clamp(0, (n - 1) as isize) as usize;
+                    llr[r * n + c] = clean.llr[sr * n + sc];
+                }
+            }
+            SoftGrid { size: n, llr }
+        };
+
+        // 6 spatially disjoint interior islands (`2x3` tiles), each with 5 discrete shift candidates
+        // (`5^6 = 15,625` total combinations -> `125 + 125` MITM evaluations!).
+        let shift_defs: [(isize, isize); 5] = [(0, 0), (0, 1), (0, -1), (1, 0), (-1, 0)];
+        let true_choice = [1usize, 3, 2, 4, 1, 2]; // non-trivial shift on every island!
+        let mut base_llr = clean.llr.clone();
+        let mut island_masks = alloc::vec![alloc::vec![0u8; n * n]; 6];
+
+        for (ii, &(r0, c0)) in [
+            (10usize, 10usize),
+            (10, 18),
+            (10, 26),
+            (20, 10),
+            (20, 18),
+            (20, 26),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let (tdr, tdc) = shift_defs[true_choice[ii]];
+            for r in r0..(r0 + 7).min(n - 1) {
+                for c in c0..(c0 + 7).min(n - 1) {
+                    if !tables::is_function_module(enc.version, r, c) {
+                        island_masks[ii][r * n + c] = 1;
+                        // Corrupt `base_llr` by inverse true shift so applying `(tdr, tdc)` restores `clean`!
+                        let sr = (r as isize - tdr).clamp(0, (n - 1) as isize) as usize;
+                        let sc = (c as isize - tdc).clamp(0, (n - 1) as isize) as usize;
+                        base_llr[r * n + c] = clean.llr[sr * n + sc];
+                    }
+                }
+            }
+        }
+        // Also add a 12-module seam erasure collar outside the islands to exercise `\pi_U` quotient projection
+        let mut erasure_mask = alloc::vec![0u8; n * n];
+        let mut seam_cands = Vec::new();
+        for c in 10..26 {
+            let r = 18usize;
+            if !tables::is_function_module(enc.version, r, c) {
+                erasure_mask[r * n + c] = 1;
+                base_llr[r * n + c] = -base_llr[r * n + c]; // inverted seam noise!
+                seam_cands.push((r as u8, c as u8));
+            }
+        }
+
+        let base_grid = SoftGrid::new(n, base_llr).unwrap();
+        assert!(
+            decode_soft_grid(&base_grid, false).is_none(),
+            "6 shifted islands + inverted seam exceed plain bounded-distance decoding"
+        );
+
+        let island_candidate_grids: Vec<Vec<SoftGrid>> = (0..6)
+            .map(|ii| {
+                let (tdr, tdc) = shift_defs[true_choice[ii]];
+                shift_defs
+                    .iter()
+                    .map(|&(dr, dc)| {
+                        // Candidate shift `(dr, dc)` samples physical island at `(r + dr - tdr, c + dc - tdc)`
+                        // so when `(dr, dc) == (tdr, tdc)`, all modules inside island `ii` align with `clean`!
+                        build_shifted(dr - tdr, dc - tdc)
+                    })
+                    .collect()
+            })
+            .collect();
+
+        let opt_lists: Vec<Vec<IslandShiftOption<'_>>> = (0..6)
+            .map(|ii| {
+                shift_defs
+                    .iter()
+                    .enumerate()
+                    .map(|(oi, &(dr, dc))| IslandShiftOption {
+                        du: dc as i8,
+                        dv: dr as i8,
+                        grid: &island_candidate_grids[ii][oi],
+                        prior_cost: if oi == 0 { 0.0 } else { 0.25 },
+                    })
+                    .collect()
+            })
+            .collect();
+        let islands: Vec<DisconnectedIsland<'_>> = (0..6)
+            .map(|ii| DisconnectedIsland {
+                mask: &island_masks[ii],
+                options: &opt_lists[ii],
+            })
+            .collect();
+
+        let ledger = qristal_hal::VerificationLedger::default();
+        let ctx = ModuleOpticalContext::with_ledger(&base_grid, Some(&ledger));
+        let (dec, stats) = solve_quotient_syndrome_join(&ctx, &erasure_mask, &islands)
+            .expect("MITM quotient syndrome join must recover all 6 shifted islands");
+        assert_eq!(dec.text, msg);
+        assert_eq!(stats.left_states, 125);
+        assert_eq!(stats.right_states, 125);
+        assert!(stats.quotient_key_bits >= 32);
+
+        // Verify Active Marginal Module Gain Oracle (`rank_marginal_module_gain`)
+        let gains = rank_marginal_module_gain(enc.version, EcLevel::M, &erasure_mask, &seam_cands);
+        assert_eq!(gains.len(), seam_cands.len());
+        assert!(
+            gains.iter().any(|g| g.parity_rank_gain == 1),
+            "non-redundant seam erasures must report parity_rank_gain == 1"
         );
     }
 }

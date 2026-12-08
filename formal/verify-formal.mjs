@@ -60,8 +60,8 @@ function verifyLean4() {
     .split('\n')
     .map((l) => l.trim())
     .filter(Boolean);
-  if (lines.length < 16) {
-    throw new Error(`Expected >= 16 #print axioms lines from GictProofs.lean, got ${lines.length}:\n${out}`);
+  if (lines.length < 20) {
+    throw new Error(`Expected >= 20 #print axioms lines from GictProofs.lean, got ${lines.length}:\n${out}`);
   }
   for (const line of lines) {
     if (line.includes('sorryAx')) {
@@ -113,6 +113,10 @@ async function verifyTlaPlus() {
     {
       tla: 'GictUnifiedKernel.tla',
       cfg: 'GictUnifiedKernel.cfg',
+    },
+    {
+      tla: 'ChartAnytimeCertification.tla',
+      cfg: 'ChartAnytimeCertification.cfg',
     },
   ];
 

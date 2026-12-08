@@ -384,10 +384,10 @@ pub fn fixed_function_bit(version: Version, row: usize, col: usize) -> Option<u8
         return Some(u8::from(dark));
     }
     if row < 8 && col + 8 >= size {
-        let lc = col + 7 - (size - 1);
         if row == 7 || col + 8 == size {
             return Some(0);
         }
+        let lc = col - (size - 7);
         let dark = row == 0
             || row == 6
             || lc == 0
@@ -399,7 +399,7 @@ pub fn fixed_function_bit(version: Version, row: usize, col: usize) -> Option<u8
         if row + 8 == size || col == 7 {
             return Some(0);
         }
-        let lr = row + 7 - (size - 1);
+        let lr = row - (size - 7);
         let dark = lr == 0
             || lr == 6
             || col == 0

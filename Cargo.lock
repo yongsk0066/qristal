@@ -4,7 +4,7 @@ version = 3
 
 [[package]]
 name = "qristal-cli"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "qristal-codec",
  "qristal-hal",
@@ -14,7 +14,7 @@ dependencies = [
 
 [[package]]
 name = "qristal-codec"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "qristal-hal",
  "qristal-trace",
@@ -22,7 +22,7 @@ dependencies = [
 
 [[package]]
 name = "qristal-ffi"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "qristal-codec",
  "qristal-hal",
@@ -32,15 +32,15 @@ dependencies = [
 
 [[package]]
 name = "qristal-hal"
-version = "0.3.0"
+version = "0.4.0"
 
 [[package]]
 name = "qristal-trace"
-version = "0.3.0"
+version = "0.4.0"
 
 [[package]]
 name = "qristal-vision"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "qristal-codec",
  "qristal-hal",
@@ -49,7 +49,7 @@ dependencies = [
 
 [[package]]
 name = "qristal-wasm"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "qristal-codec",
  "qristal-hal",

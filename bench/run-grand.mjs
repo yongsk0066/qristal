@@ -152,12 +152,63 @@ async function mapConcurrent(items, concurrency, fn) {
   return out;
 }
 
+const MAX_INFLIGHT_PIXEL_BYTES = 64 * 1024 * 1024; // Strict 64 MiB pixel-byte backpressure ceiling
+
 /**
- * Sharded persistent `qristal-bench stream-qrb3` daemon pool (`Gray8` 1 B/px & `Rgba8` 4 B/px).
+ * Counting byte-budget semaphore enforcing bounded in-flight uncompressed pixel RAM (`<= 64 MiB`).
+ */
+class ByteBudgetSemaphore {
+  constructor(maxBytes) {
+    this.maxBytes = maxBytes;
+    this.usedBytes = 0;
+    this.waiters = [];
+  }
+
+  async acquire(bytes) {
+    const cost = Math.max(1, Math.min(bytes, this.maxBytes));
+    if (this.usedBytes + cost <= this.maxBytes) {
+      this.usedBytes += cost;
+      return cost;
+    }
+    await new Promise((resolveWaiter) => {
+      this.waiters.push({ cost, resolveWaiter });
+    });
+    return cost;
+  }
+
+  release(cost) {
+    this.usedBytes = Math.max(0, this.usedBytes - cost);
+    while (this.waiters.length > 0) {
+      const head = this.waiters[0];
+      if (this.usedBytes + head.cost <= this.maxBytes) {
+        this.waiters.shift();
+        this.usedBytes += head.cost;
+        head.resolveWaiter();
+      } else {
+        break;
+      }
+    }
+  }
+}
+
+function writeBufferWithBackpressure(stream, buf) {
+  return new Promise((resolveWrite, rejectWrite) => {
+    const ok = stream.write(buf, (err) => {
+      if (err) rejectWrite(err);
+    });
+    if (ok) resolveWrite();
+    else stream.once('drain', resolveWrite);
+  });
+}
+
+/**
+ * Sharded persistent `qristal-bench stream-qrb3` daemon pool (`Gray8` 1 B/px & `Rgba8` 4 B/px)
+ * with zero `Buffer.concat` copies and strict per-daemon stdin `drain` backpressure.
  */
 class Qrb3DaemonPool {
   constructor(binPath, deadlineMs, workerCount) {
     this.daemons = [];
+    this.rrCursor = 0;
     const perWorkerThreads = deadlineMs > 0 ? 2 : 1;
     for (let i = 0; i < workerCount; i++) {
       const proc = spawn(
@@ -178,72 +229,71 @@ class Qrb3DaemonPool {
         while (pending.length > 0) pending.shift().reject(err);
       });
       proc.stdin.write(Buffer.from('QRB3', 'ascii'));
-      this.daemons.push({ proc, rl, pending });
+      this.daemons.push({ proc, rl, pending, writeChain: Promise.resolve() });
     }
   }
 
+  encodeFrameHeader(f) {
+    const idBytes = Buffer.from(f.id, 'utf8');
+    const hdr = Buffer.allocUnsafe(23 + idBytes.length);
+    let off = 0;
+    hdr.writeUInt8(1, off);
+    off += 1;
+    hdr.writeUInt32LE(idBytes.length, off);
+    off += 4;
+    idBytes.copy(hdr, off);
+    off += idBytes.length;
+    hdr.writeUInt32LE(f.width, off);
+    off += 4;
+    hdr.writeUInt32LE(f.height, off);
+    off += 4;
+    hdr.writeUInt32LE(f.maxSymbols || 1, off);
+    off += 4;
+    hdr.writeUInt8(0, off); // measure_isolated = false for bulk grand throughput
+    off += 1;
+    hdr.writeUInt8(f.pixFmt ?? 0, off); // 0 = Gray8, 1 = Rgba8
+    off += 1;
+    hdr.writeUInt32LE(f.pixels.byteLength, off);
+    return hdr;
+  }
+
+  /**
+   * Streams a single frame to the next worker with serialized per-pipe `drain` backpressure
+   * (zero `Buffer.concat` peak duplication).
+   */
+  evaluateOneFrame(frame) {
+    const daemon = this.daemons[this.rrCursor % this.daemons.length];
+    this.rrCursor = (this.rrCursor + 1) % this.daemons.length;
+    const hdr = this.encodeFrameHeader(frame);
+    const pixels = frame.pixels;
+
+    return new Promise((resolveRow, rejectRow) => {
+      daemon.writeChain = daemon.writeChain
+        .then(async () => {
+          daemon.pending.push({ resolve: resolveRow, reject: rejectRow });
+          await writeBufferWithBackpressure(daemon.proc.stdin, hdr);
+          await writeBufferWithBackpressure(daemon.proc.stdin, pixels);
+        })
+        .catch(rejectRow);
+    });
+  }
+
   async evaluateFrames(frames) {
-    const promises = new Array(frames.length);
-    const chunks = this.daemons.map(() => []);
-
-    for (let i = 0; i < frames.length; i++) {
-      const f = frames[i];
-      const dIdx = i % this.daemons.length;
-      const daemon = this.daemons[dIdx];
-      const idBytes = Buffer.from(f.id, 'utf8');
-      const hdr = Buffer.allocUnsafe(23 + idBytes.length);
-      let off = 0;
-      hdr.writeUInt8(1, off);
-      off += 1;
-      hdr.writeUInt32LE(idBytes.length, off);
-      off += 4;
-      idBytes.copy(hdr, off);
-      off += idBytes.length;
-      hdr.writeUInt32LE(f.width, off);
-      off += 4;
-      hdr.writeUInt32LE(f.height, off);
-      off += 4;
-      hdr.writeUInt32LE(f.maxSymbols || 1, off);
-      off += 4;
-      hdr.writeUInt8(0, off); // measure_isolated = false for bulk grand throughput
-      off += 1;
-      hdr.writeUInt8(f.pixFmt ?? 0, off); // 0 = Gray8, 1 = Rgba8
-      off += 1;
-      hdr.writeUInt32LE(f.pixels.byteLength, off);
-
-      promises[i] = new Promise((resolveRow, rejectRow) => {
-        daemon.pending.push({ resolve: resolveRow, reject: rejectRow });
-      });
-      chunks[dIdx].push(hdr, f.pixels);
-    }
-
-    await Promise.all(
-      this.daemons.map((daemon, dIdx) => {
-        const c = chunks[dIdx];
-        if (c.length === 0) return Promise.resolve();
-        return new Promise((res, rej) => {
-          const ok = daemon.proc.stdin.write(Buffer.concat(c), (err) => (err ? rej(err) : null));
-          if (ok) res();
-          else daemon.proc.stdin.once('drain', res);
-        });
-      }),
-    );
-
-    return Promise.all(promises);
+    return Promise.all(frames.map((f) => this.evaluateOneFrame(f)));
   }
 
   async close() {
     await Promise.all(
-      this.daemons.map(
-        (daemon) =>
-          new Promise((res) => {
-            daemon.proc.on('close', () => {
-              daemon.rl.close();
-              res();
-            });
-            daemon.proc.stdin.end(Buffer.from([0]));
-          }),
-      ),
+      this.daemons.map(async (daemon) => {
+        await daemon.writeChain;
+        await new Promise((res) => {
+          daemon.proc.on('close', () => {
+            daemon.rl.close();
+            res();
+          });
+          daemon.proc.stdin.end(Buffer.from([0]));
+        });
+      }),
     );
   }
 }
@@ -628,18 +678,29 @@ with open(f"{d}/qrdn10-raw.json", "w") as f:
 }
 
 /**
- * Streams a shard in bounded `CHUNK = 128` frame batches (`<= 96 MB` RSS!) into `Qrb3DaemonPool`.
+ * Streams a shard under a strict `64 MiB` uncompressed pixel-byte semaphore with per-frame `drain`
+ * backpressure (eliminates fixed `CHUNK=128` + `Buffer.concat` RSS spikes on high-res RGBA8 frames).
  */
 async function evaluateShardStreaming(shardPath, tasks, sharp, pool, label) {
   const fd = openSync(shardPath, 'r');
-  const CHUNK = 128;
-  const results = [];
+  const budget = new ByteBudgetSemaphore(MAX_INFLIGHT_PIXEL_BYTES);
+  const results = new Array(tasks.length);
   const t0 = performance.now();
+  let completed = 0;
+  const maxConcurrency = Math.max(4, pool.daemons.length * 4);
+  let cursor = 0;
+
   try {
-    for (let base = 0; base < tasks.length; base += CHUNK) {
-      const slice = tasks.slice(base, base + CHUNK);
-      const frames = await Promise.all(
-        slice.map(async (task) => {
+    const runners = Array.from({ length: Math.min(maxConcurrency, tasks.length) }, async () => {
+      while (true) {
+        const idx = cursor++;
+        if (idx >= tasks.length) break;
+        const task = tasks[idx];
+        const bpp = task.useGray8 ? 1 : 4;
+        const estDim = task.evalLongSide || 1600;
+        const estBytes = Math.min(MAX_INFLIGHT_PIXEL_BYTES, estDim * estDim * bpp);
+        let held = await budget.acquire(estBytes);
+        try {
           const compBuf = Buffer.allocUnsafe(task.length);
           readSync(fd, compBuf, 0, task.length, task.offset);
           let img = sharp(compBuf, { failOn: 'none' }).rotate();
@@ -650,9 +711,10 @@ async function evaluateShardStreaming(shardPath, tasks, sharp, pool, label) {
               kernel: 'cubic',
             });
           }
+          let frame;
           if (task.useGray8) {
             const { data, info } = await img.greyscale().raw().toBuffer({ resolveWithObject: true });
-            return {
+            frame = {
               id: task.id,
               width: info.width,
               height: info.height,
@@ -660,27 +722,37 @@ async function evaluateShardStreaming(shardPath, tasks, sharp, pool, label) {
               pixFmt: 0,
               pixels: data,
             };
+          } else {
+            const { data, info } = await img.ensureAlpha().raw().toBuffer({ resolveWithObject: true });
+            frame = {
+              id: task.id,
+              width: info.width,
+              height: info.height,
+              maxSymbols: 1,
+              pixFmt: 1,
+              pixels: data,
+            };
           }
-          const { data, info } = await img.ensureAlpha().raw().toBuffer({ resolveWithObject: true });
-          return {
-            id: task.id,
-            width: info.width,
-            height: info.height,
-            maxSymbols: 1,
-            pixFmt: 1,
-            pixels: data,
-          };
-        }),
-      );
-      const rows = await pool.evaluateFrames(frames);
-      results.push(...rows);
-      if ((base + CHUNK) % 1024 === 0 || base + CHUNK >= tasks.length) {
-        const dt = (performance.now() - t0) / 1000;
-        console.error(
-          `[grand/stream] ${label}: ${Math.min(tasks.length, base + CHUNK)}/${tasks.length} (${dt.toFixed(1)}s, ${(Math.min(tasks.length, base + CHUNK) / Math.max(dt, 1e-3)).toFixed(0)} img/s)`,
-        );
+          // Release excess estimated budget once exact pixel byte size is known
+          const actualBytes = Math.max(1, Math.min(frame.pixels.byteLength, MAX_INFLIGHT_PIXEL_BYTES));
+          if (held > actualBytes) {
+            budget.release(held - actualBytes);
+            held = actualBytes;
+          }
+          results[idx] = await pool.evaluateOneFrame(frame);
+          completed += 1;
+          if (completed % 1024 === 0 || completed === tasks.length) {
+            const dt = (performance.now() - t0) / 1000;
+            console.error(
+              `[grand/stream] ${label}: ${completed}/${tasks.length} (${dt.toFixed(1)}s, ${(completed / Math.max(dt, 1e-3)).toFixed(0)} img/s)`,
+            );
+          }
+        } finally {
+          budget.release(held);
+        }
       }
-    }
+    });
+    await Promise.all(runners);
   } finally {
     closeSync(fd);
   }

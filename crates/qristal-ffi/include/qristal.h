@@ -73,6 +73,42 @@ QristalDecodeResult* qristal_decode_image(
 
 void qristal_decode_result_free(QristalDecodeResult* result);
 
+/* Zero-copy strided planar decode writing canonical QRS1 binary wire bytes.
+ * Supports arbitrary row_stride and pixel_stride >= 1 (e.g. Android CameraX YUV_420_888 Y-plane).
+ * If out_wire_buf is non-NULL and out_wire_cap >= needed bytes, writes directly into out_wire_buf;
+ * otherwise retains bytes inside engine's wire scratch buffer (inspect via qristal_engine_wire_ptr). */
+size_t qristal_decode_planar_wire(
+    QristalEngine* engine,
+    const uint8_t* plane_ptr,
+    size_t width,
+    size_t height,
+    size_t row_stride,
+    size_t pixel_stride,
+    QristalPixelFormat format,
+    uint32_t deadline_ms,
+    uint32_t max_symbols,
+    uint8_t with_trace,
+    uint8_t* out_wire_buf,
+    size_t out_wire_cap
+);
+
+/* Encodes UTF-8 or raw bytes into canonical QRE1 binary wire bytes. */
+size_t qristal_encode_wire(
+    QristalEngine* engine,
+    const uint8_t* input_ptr,
+    size_t input_len,
+    uint8_t is_raw_bytes,
+    QristalEcLevel ec_level,
+    uint8_t version_or_zero,
+    int8_t mask_or_neg1,
+    uint8_t emit_utf8_eci,
+    uint8_t* out_wire_buf,
+    size_t out_wire_cap
+);
+
+const uint8_t* qristal_engine_wire_ptr(const QristalEngine* engine);
+size_t qristal_engine_wire_len(const QristalEngine* engine);
+
 QristalEncodeResult* qristal_encode_utf8(
     const char* text_utf8,
     QristalEcLevel ec_level,

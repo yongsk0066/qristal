@@ -1157,3 +1157,37 @@ fn main() {
         process::exit(1);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use qristal_sim::build_v04_rigid_so3_origami_suite;
+
+    #[test]
+    fn axis28_rigid_so3_origami_decodes_via_unified_engine() {
+        let scenes = build_v04_rigid_so3_origami_suite();
+        let clock = StdClock::new();
+        let mut engine = VisionEngine::new();
+        let cfg = build_decode_config(0, 1);
+        let mut solved = 0usize;
+        for scene in &scenes {
+            let view = ImageView::rgba8(&scene.rgba, scene.width, scene.height).unwrap();
+            let res = engine.decode(view, &cfg, &clock);
+            if let Some(sym) = res.symbols.first() {
+                assert_eq!(
+                    sym.payload.text, scene.expected_payload,
+                    "wrong payload on {}",
+                    scene.id
+                );
+                solved += 1;
+            }
+        }
+        assert!(
+            solved == scenes.len(),
+            "expected all {} RigidSo3 origami scenes to decode, solved {}/{}",
+            scenes.len(),
+            solved,
+            scenes.len()
+        );
+    }
+}

@@ -4,10 +4,13 @@ use alloc::vec;
 use alloc::vec::Vec;
 use qristal_trace::{RsBlockTrace, SegmentTrace};
 
-use crate::binary_nullspace::{try_rs_walsh_quotient_optical_block, ModuleOpticalContext};
+use crate::binary_nullspace::{
+    try_rs_walsh_quotient_optical_block_certified, ModuleOpticalContext,
+};
 use crate::charset::{decode_byte_segment, decode_kanji_13bit, is_supported_eci};
 use crate::gf_rs::{
-    decode_rs_block_adaptive_rescue, decode_rs_block_bounded_distance, RsBlockOutcome,
+    decode_rs_block_adaptive_rescue_with_holdout, decode_rs_block_bounded_distance,
+    is_block_adaptive_rescue_feasible, RsBlockOutcome,
 };
 use crate::tables::{
     character_count_bits, fixed_function_bit, format_copy2_coord, mask_bit, zigzag_data_coords,
@@ -818,16 +821,16 @@ fn decode_soft_grid_single_orientation(
 
         let use_2d_psf_first = fmt_allow_osd && fmt.hamming_errors <= 1 && ctx.has_optical_psf();
 
+        // Stage A (`0` VerificationLedger burn): run deterministic bounded-distance recovery across
+        // ALL blocks first, aborting immediately on any unfeasible block without spending ledger mass!
         let mut all_blocks_ok = true;
-        let mut data_codewords = Vec::with_capacity(layout.total_data_codewords);
-        let mut rs_traces = Vec::with_capacity(num_blocks);
-        let mut total_rs_fixed = 0usize;
-        let mut block_stream_map: Option<Vec<Vec<usize>>> = None;
+        let mut block_outcomes: Vec<Option<RsBlockOutcome>> = vec![None; num_blocks];
+        let mut pending_blocks: Vec<usize> = Vec::new();
+        let mut holdout_rv_bits = 0usize;
 
         for bi in 0..num_blocks {
-            let (d_cnt, tot_cnt) = layout.block_spec(bi);
-            // Phase A: Deterministic bounded-distance & Chase-II recovery (`0` VerificationLedger burn)
-            let mut outcome = decode_rs_block_bounded_distance(
+            let (_, tot_cnt) = layout.block_spec(bi);
+            if let Some(out) = decode_rs_block_bounded_distance(
                 &block_bufs[bi],
                 ec_len,
                 &block_er[bi],
@@ -835,84 +838,106 @@ fn decode_soft_grid_single_orientation(
                 &block_wm[bi],
                 &block_bllr[bi],
                 fmt_allow_osd,
-            );
+            ) {
+                if out.method == "zero-syndrome" {
+                    holdout_rv_bits += ec_len * 8;
+                } else if out.method == "berlekamp-massey" {
+                    holdout_rv_bits += ec_len.saturating_sub(out.errors_fixed * 2) * 8;
+                }
+                block_outcomes[bi] = Some(out);
+            } else if ctx.bounded_distance_only
+                || !is_block_adaptive_rescue_feasible(
+                    tot_cnt,
+                    ec_len,
+                    &block_bllr[bi],
+                    fmt_allow_osd,
+                    use_2d_psf_first,
+                )
+            {
+                all_blocks_ok = false;
+                break;
+            } else {
+                pending_blocks.push(bi);
+            }
+        }
 
-            // Phase B: Adaptive 4-Lane Walsh-Quotient 2D PSF / GF(2) Nullspace / OSD-2 rescue,
-            // aborting immediately at `bi` on failure so misaligned multi-block poses never scan `bi+1..B`!
-            if outcome.is_none() && !ctx.bounded_distance_only {
-                if use_2d_psf_first {
-                    let bmap = block_stream_map.get_or_insert_with(|| {
-                        let mut m: Vec<Vec<usize>> = (0..num_blocks)
-                            .map(|k| vec![0usize; layout.block_spec(k).1])
-                            .collect();
-                        let mut sp = 0usize;
-                        for col in 0..max_data_len {
-                            for k in 0..num_blocks {
-                                if col < layout.block_spec(k).0 {
-                                    m[k][col] = sp;
-                                    sp += 1;
-                                }
-                            }
-                        }
-                        for col in 0..ec_len {
-                            for k in 0..num_blocks {
-                                let dc = layout.block_spec(k).0;
-                                m[k][dc + col] = sp;
+        if !all_blocks_ok {
+            continue;
+        }
+
+        // Stage B: Only reached when EVERY block either succeeded in Stage A or passed the O(1)
+        // algebraic feasibility pre-gate (`0` premature ledger burn on misaligned multi-block poses!).
+        let mut block_stream_map: Option<Vec<Vec<usize>>> = None;
+        for &bi in &pending_blocks {
+            let (_, tot_cnt) = layout.block_spec(bi);
+            let mut outcome: Option<RsBlockOutcome> = None;
+
+            if use_2d_psf_first {
+                let bmap = block_stream_map.get_or_insert_with(|| {
+                    let mut m: Vec<Vec<usize>> = (0..num_blocks)
+                        .map(|k| vec![0usize; layout.block_spec(k).1])
+                        .collect();
+                    let mut sp = 0usize;
+                    for col in 0..max_data_len {
+                        for k in 0..num_blocks {
+                            if col < layout.block_spec(k).0 {
+                                m[k][col] = sp;
                                 sp += 1;
                             }
                         }
-                        m
-                    });
-                    let mut bit_coords = Vec::with_capacity(tot_cnt * 8);
-                    for &sp_idx in &bmap[bi] {
-                        bit_coords.extend_from_slice(&coords[(sp_idx * 8)..((sp_idx + 1) * 8)]);
                     }
-                    let mut walsh_corr = vec![0u8; tot_cnt];
-                    if try_rs_walsh_quotient_optical_block(
-                        &block_bufs[bi],
-                        ec_len,
-                        &block_bllr[bi],
-                        &bit_coords,
-                        fmt.mask,
-                        ctx,
-                        &mut walsh_corr,
-                    ) {
-                        let fixed = block_bufs[bi]
-                            .iter()
-                            .zip(walsh_corr.iter())
-                            .filter(|&(a, b)| a != b)
-                            .count();
-                        outcome = Some(RsBlockOutcome {
-                            corrected: walsh_corr,
-                            errors_fixed: fixed,
-                            method: "walsh-quotient-4lane",
-                        });
+                    for col in 0..ec_len {
+                        for k in 0..num_blocks {
+                            let dc = layout.block_spec(k).0;
+                            m[k][dc + col] = sp;
+                            sp += 1;
+                        }
                     }
+                    m
+                });
+                let mut bit_coords = Vec::with_capacity(tot_cnt * 8);
+                for &sp_idx in &bmap[bi] {
+                    bit_coords.extend_from_slice(&coords[(sp_idx * 8)..((sp_idx + 1) * 8)]);
                 }
-
-                if outcome.is_none() {
-                    outcome = decode_rs_block_adaptive_rescue(
-                        &block_bufs[bi],
-                        ec_len,
-                        &block_bllr[bi],
-                        fmt_allow_osd,
-                        ctx.ledger,
-                    );
+                let mut walsh_corr = vec![0u8; tot_cnt];
+                if try_rs_walsh_quotient_optical_block_certified(
+                    &block_bufs[bi],
+                    ec_len,
+                    &block_bllr[bi],
+                    &bit_coords,
+                    fmt.mask,
+                    holdout_rv_bits,
+                    ctx,
+                    &mut walsh_corr,
+                )
+                .is_some()
+                {
+                    let fixed = block_bufs[bi]
+                        .iter()
+                        .zip(walsh_corr.iter())
+                        .filter(|&(a, b)| a != b)
+                        .count();
+                    outcome = Some(RsBlockOutcome {
+                        corrected: walsh_corr,
+                        errors_fixed: fixed,
+                        method: "walsh-quotient-4lane",
+                    });
                 }
             }
 
+            if outcome.is_none() {
+                outcome = decode_rs_block_adaptive_rescue_with_holdout(
+                    &block_bufs[bi],
+                    ec_len,
+                    &block_bllr[bi],
+                    fmt_allow_osd,
+                    holdout_rv_bits,
+                    ctx.ledger,
+                );
+            }
+
             if let Some(out) = outcome {
-                total_rs_fixed += out.errors_fixed;
-                data_codewords.extend_from_slice(&out.corrected[..d_cnt]);
-                rs_traces.push(RsBlockTrace {
-                    block_index: bi,
-                    total_codewords: tot_cnt,
-                    data_codewords: d_cnt,
-                    ec_codewords: ec_len,
-                    corrected_errors: out.errors_fixed,
-                    method: out.method,
-                    success: true,
-                });
+                block_outcomes[bi] = Some(out);
             } else {
                 all_blocks_ok = false;
                 break;
@@ -921,6 +946,25 @@ fn decode_soft_grid_single_orientation(
 
         if !all_blocks_ok {
             continue;
+        }
+
+        let mut data_codewords = Vec::with_capacity(layout.total_data_codewords);
+        let mut rs_traces = Vec::with_capacity(num_blocks);
+        let mut total_rs_fixed = 0usize;
+        for (bi, opt_out) in block_outcomes.into_iter().enumerate() {
+            let (d_cnt, tot_cnt) = layout.block_spec(bi);
+            let out = opt_out.expect("all_blocks_ok guarantees every block outcome");
+            total_rs_fixed += out.errors_fixed;
+            data_codewords.extend_from_slice(&out.corrected[..d_cnt]);
+            rs_traces.push(RsBlockTrace {
+                block_index: bi,
+                total_codewords: tot_cnt,
+                data_codewords: d_cnt,
+                ec_codewords: ec_len,
+                corrected_errors: out.errors_fixed,
+                method: out.method,
+                success: true,
+            });
         }
 
         let Some((text, raw_bytes, segments, structured_append, fnc1_first, fnc1_second)) =

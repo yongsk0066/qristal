@@ -63,7 +63,7 @@ pub enum HypothesisKind {
     },
 }
 
-/// Quantized execution rungs (`0.18ms -> 1.8ms -> 3.8ms -> 7.5ms`) preventing single-pose starvation.
+/// Quantized execution rungs (`0.18ms -> 1.8ms -> 3.8ms -> 7.5ms -> 8.5ms`) preventing single-pose starvation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum HypothesisRung {
     /// `~0.18 ms`: Camera-space landmark / sub-Nyquist lattice / local Golay(18,6) + unrefined warp + 5-tap LLR + fast RS.
@@ -74,6 +74,8 @@ pub enum HypothesisRung {
     Rung2UnifiedMeshHingeDeblur = 2,
     /// `~7.50 ms`: `65x65` Quadrature Itoh Phase-Locked `SurfaceField` PDE (seeded from Rung 2 mesh) + `SO(2)` Cylindrical / Radial `ManifoldCalibrator`.
     Rung3PhaseFieldAndCylinder = 3,
+    /// `~8.50 ms`: Bottom-Up Integer Lattice Transport (`Tree -> Exact Graph-TV Min-Cut + KKT Dual Persistency`) + CHART Rank-1 Crease Atlas + Disconnected-Island Quotient Syndrome Join.
+    Rung4LatticeChartAtlas = 4,
 }
 
 impl HypothesisRung {
@@ -83,7 +85,8 @@ impl HypothesisRung {
             Self::Rung0SeedProbe => 180,
             Self::Rung1ProjectiveAndAlign => 1_800,
             Self::Rung2UnifiedMeshHingeDeblur => 3_800,
-            Self::Rung3PhaseFieldAndCylinder => 7_500,
+            Self::Rung3PhaseFieldAndCylinder => 3_600,
+            Self::Rung4LatticeChartAtlas => 2_200,
         }
     }
 }
@@ -166,6 +169,7 @@ pub struct HypothesisTask {
     pub best_align_corr: Option<((f64, f64), (f64, f64))>,
     pub best_mesh_coords: Vec<f32>,
     pub recorded_eval: bool,
+    pub tried_lattice_chart: bool,
 }
 
 impl HypothesisTask {
@@ -196,6 +200,7 @@ impl HypothesisTask {
             best_align_corr: None,
             best_mesh_coords: Vec::new(),
             recorded_eval: false,
+            tried_lattice_chart: false,
         }
     }
 }
