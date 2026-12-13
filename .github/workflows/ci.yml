@@ -5,18 +5,30 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  msrv:
+    name: Minimum Rust version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.82.0
+      - name: Check both workspaces
+        run: |
+          cargo check --workspace --all-targets --all-features --locked --offline
+          cargo check --manifest-path bench/Cargo.toml --workspace --all-targets --all-features --locked --offline
+
   quality:
     name: "Format, Clippy, Docs, #![no_std] & Bench Grader"
     runs-on: ubuntu-latest
@@ -30,22 +42,12 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Verify Zero Third-Party Crate Dependencies & Version Lockstep
+      - name: Verify local dependencies and package versions
         run: |
-          total_pkgs=$(grep -c '^name = "' Cargo.lock)
-          own_pkgs=$(grep -c '^name = "qristal-' Cargo.lock)
-          echo "Core Cargo.lock packages: ${own_pkgs} / ${total_pkgs}"
-          test "${total_pkgs}" -eq "${own_pkgs}"
-
-          bench_total=$(grep -c '^name = "' bench/Cargo.lock)
-          bench_own=$(grep -c '^name = "qristal-' bench/Cargo.lock)
-          echo "Bench Cargo.lock packages: ${bench_own} / ${bench_total}"
-          test "${bench_total}" -eq "${bench_own}"
-
-          cargo_ver=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
-          grep -q "\"version\": \"${cargo_ver}\"" packages/web/package.json
-          grep -q "\"version\": \"${cargo_ver}\"" packages/web/jsr.json
-          grep -q "version = \"${cargo_ver}\"" packages/android/build.gradle.kts
+          python3 .github/scripts/check_versions.py
+          python3 .github/scripts/check_docs.py
+          cargo metadata --offline --locked --format-version 1 >/dev/null
+          cargo metadata --offline --locked --manifest-path bench/Cargo.toml --format-version 1 >/dev/null
 
       - name: Check Rust Formatting (Core & Bench)
         run: |
@@ -56,11 +58,20 @@ jobs:
         run: |
           cargo clippy --workspace --all-targets -- -D warnings
           cargo clippy --manifest-path bench/Cargo.toml --all-targets -- -D warnings
+          cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+          cargo clippy --manifest-path bench/Cargo.toml --all-targets --all-features --locked -- -D warnings
+
+      - name: Test learned observations, the action clock and package contents
+        run: |
+          cargo test --workspace --all-features --locked --release
+          cargo test --manifest-path bench/Cargo.toml --locked --all-features --release
+          # Keep Cargo's temporary registry separate from earlier builds with the same version.
+          cargo package --workspace --locked --offline --target-dir "$(mktemp -d)"
 
       - name: Build Rustdoc (-D warnings)
         env:
           RUSTDOCFLAGS: -D warnings
-        run: cargo doc --workspace --no-deps
+        run: cargo doc --workspace --all-features --locked --no-deps
 
       - name: Verify #![no_std] Core Crates (Host & Bare-Metal wasm32-unknown-unknown)
         run: |
@@ -69,6 +80,23 @@ jobs:
 
       - name: Run Standalone Benchmark Grader & Simulator Unit Tests
         run: cargo test --manifest-path bench/Cargo.toml --release
+
+      - name: Check soft decoding positives and structured impostors
+        run: cargo test --release -p qristal-codec --test v1_soft_recovery -- --include-ignored --nocapture
+
+  training:
+    name: Offline observation policy tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Test grouping, scoring and optional archive handling
+        run: |
+          python -m pip install numpy scipy scikit-learn
+          python -B -m unittest discover -s bench/training -v
+          python -B -m unittest discover -s bench -p "test_*receipts.py" -v
 
   native:
     name: Native (${{ matrix.os }}) & C99 FFI
@@ -93,10 +121,12 @@ jobs:
       - name: CLI Encode -> Scan Round-Trip Smoke Test (16ms & 42ms)
         shell: bash
         run: |
-          ./target/release/qristal encode "qristal-ci-cli-roundtrip-v03" --ec Q --out ci_qr.pgm
-          out=$(./target/release/qristal scan ci_qr.pgm --deadline-ms 16 --json)
-          echo "${out}"
-          echo "${out}" | grep -q '"text":"qristal-ci-cli-roundtrip-v03"'
+          ./target/release/qristal encode "qristal-ci-cli-roundtrip" --ec Q --out ci_qr.pgm
+          for ms in 16 42; do
+            out=$(./target/release/qristal scan ci_qr.pgm --deadline-ms "$ms" --json)
+            echo "${out}"
+            echo "${out}" | grep -q '"text":"qristal-ci-cli-roundtrip"'
+          done
           rm -f ci_qr.pgm
 
       - name: C99 FFI Strict Compile & Execute Smoke Test (POSIX)
@@ -146,6 +176,45 @@ jobs:
             -cp "${tmp_jni}/classes" dev.qristal.android.internal.JniSmokeTest
           rm -rf "${tmp_jni}"
 
+  android-aar:
+    name: Android AAR and Kotlin consumer
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android, armv7-linux-androideabi, x86_64-linux-android
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Build the AAR and its consumer
+        run: |
+          sdkmanager 'platforms;android-35' 'build-tools;35.0.0' 'cmake;3.22.1' 'ndk;27.0.12077973' 'system-images;android-35;google_apis;x86_64' emulator
+          bash apps/field-android/build.sh
+          apps/field-android/gradlew -p packages/android testDebugUnitTest
+          apps/field-android/gradlew -p apps/field-android testDebugUnitTest assembleDebugAndroidTest
+      - name: Run the consumer contract on Android
+        shell: bash
+        run: |
+          sudo chmod a+rw /dev/kvm
+          echo no | avdmanager create avd -n qristal -k 'system-images;android-35;google_apis;x86_64'
+          "$ANDROID_HOME/emulator/emulator" -avd qristal -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect > "$RUNNER_TEMP/emulator.log" 2>&1 &
+          adb wait-for-device
+          for i in $(seq 1 120); do
+            if [ "$(adb shell getprop sys.boot_completed | tr -d '\r')" = 1 ]; then break; fi
+            sleep 2
+          done
+          adb shell input keyevent 82
+          apps/field-android/gradlew -p apps/field-android connectedDebugAndroidTest
+
+      - name: Test adaptive AAR and consumer
+        run: |
+          QRISTAL_OBSERVATION=ADAPTIVE bash apps/field-android/build.sh
+          apps/field-android/gradlew -p packages/android -PqristalLearnedLattice=true testReleaseUnitTest
+          apps/field-android/gradlew -p apps/field-android -Pobservation=ADAPTIVE testDebugUnitTest connectedDebugAndroidTest
+
   wasm-web:
     name: WebAssembly SIMD128 & @qristal/web SDK
     runs-on: ubuntu-latest
@@ -162,12 +231,15 @@ jobs:
         with:
           node-version: '24'
 
-      - name: Build qristal-wasm (wasm32 SIMD128)
-        env:
-          RUSTFLAGS: -C target-feature=+simd128
+      - name: Exercise the checked-in WebAssembly before rebuilding
         run: |
-          cargo build --profile wasm-release --target wasm32-unknown-unknown -p qristal-wasm
-          cp target/wasm32-unknown-unknown/wasm-release/qristal_wasm.wasm packages/web/wasm/qristal_wasm.wasm
+          node packages/web/test/policy.mjs analytic
+          npm --prefix packages/web run build
+          npm --prefix packages/web test
+          (cd packages/web && npx --yes jsr@0.16.1 publish --dry-run)
+
+      - name: Build qristal-wasm (wasm32 SIMD128)
+        run: npm --prefix packages/web run build:wasm
 
       - name: Typecheck & Build @qristal/web (dist/*.js + dist/*.d.ts)
         run: |
@@ -177,8 +249,15 @@ jobs:
       - name: Run @qristal/web End-to-End Smoke Tests (src & dist) & Dry-Run Pack
         working-directory: packages/web
         run: |
+          node test/policy.mjs analytic
           npm test
           npm pack --dry-run
+
+      - name: Exercise the adaptive Wasm build separately
+        run: |
+          npm --prefix packages/web run build:wasm -- --adaptive
+          node packages/web/test/policy.mjs adaptive
+          npm --prefix packages/web test
 
   formal:
     name: "Formal Verification (Lean 4 Constructive Proofs & TLA+ TLC)"

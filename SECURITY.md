@@ -1,31 +1,19 @@
-# Security Policy
+# Security policy
 
-## Security Model & Supply-Chain Posture
+## Reporting a vulnerability
 
-`qristal` processes untrusted camera frames and arbitrary QR byte payloads, so security and determinism are first-class design constraints:
+Report suspected memory-safety errors, denial of service, incorrect acceptance or unsafe handle use through [private vulnerability reporting](https://github.com/yongsk0066/qristal/security/advisories/new). Keep these reports out of public issues. We aim to acknowledge reports within 48 hours and publish a fix and advisory promptly once verified.
 
-- **Zero Supply-Chain Dependencies**: All 7 Rust crates and `@qristal/web` have **zero third-party runtime dependencies**, eliminating transitive supply-chain attack surface.
-- **Bounded Memory & Monotonic Deadlines**:
-  - `SensorPyramid` caps internal `L0` working buffers (`MAX_L0_DIMENSION = 2048`) while reading higher-resolution sensor ROIs (`12.2 MP+`) via bounds-checked strided `ImageView` slices.
-  - `BudgetTracker::can_afford_us` enforces deterministic microsecond and evaluation caps against adversarial fractal/checkerboard inputs (preventing CPU denial-of-service in real-time camera or server pipelines).
-- **Minimal, Audited `unsafe` Surface**:
-  - `qristal-trace` and `qristal-codec` contain zero `unsafe` blocks.
-  - `unsafe` is restricted to architecture-gated SIMD intrinsics (`aarch64-neon`, `wasm32-simd128`, `x86_64-avx2` in `qristal-hal`), resident arena slice views, and the C99 FFI boundary (`qristal-ffi`), where every pointer and buffer stride/length is validated prior to dereference.
+Include the component and version, target architecture, toolchain, observation policy, frame dimensions, stride and the smallest input or call sequence that reproduces the issue. Remove credentials, location and unrelated people or QR data. A synthetic reproducer is ideal.
 
-## Supported Versions
+## Supported line
 
-| Version | Supported |
-| :--- | :---: |
-| `0.2.x` | Yes |
-| `< 0.2.0` | No |
+Security fixes target the 0.5.x line. Earlier lines have no ongoing maintenance commitment. See the [changelog](CHANGELOG.md) for release status.
 
-## Reporting a Vulnerability
+## Trust boundaries
 
-Please **do not** open a public GitHub issue for suspected memory-safety bugs, FFI boundary vulnerabilities, or denial-of-service vectors.
-
-Instead, report vulnerabilities privately via **[GitHub Private Vulnerability Reporting](https://github.com/yongsk0066/qristal/security/advisories/new)**. Include:
-1. Affected crate/target (`qristal-vision`, `qristal-codec`, `qristal-ffi`, `qristal-wasm`, or `@qristal/web`),
-2. Target architecture & compiler version (`rustc --version`),
-3. Minimal reproduction input (e.g., dimensions, `DecodeConfig`, or minimized input bytes).
-
-We aim to acknowledge reports within **48 hours** and publish a fix and advisory promptly once verified.
+- Treat pixels, decoded bytes and URLs as untrusted input. QR error correction checks consistency. Applications are responsible for authenticating content and deciding whether to open a link.
+- Validate dimensions, strides and buffer lifetimes. Native callers must uphold the [C pointer and ownership contract](crates/qristal-ffi/include/qristal.h), including during cancellation. Length checks cannot establish the validity of a raw pointer.
+- Set an input size limit, a search budget and a limit on concurrent requests. The engine checks costs and cancellation at work boundaries. Offline search permits substantially more work. Provide independent resource limits when isolating untrusted workloads.
+- Traces and field records can contain original pixels, decoded data, camera metadata and coordinates. Restrict access and remove sensitive attachments before sharing a report.
+- The seven Rust crates use only local crate dependencies and the JavaScript package has no runtime npm dependencies. Review native toolchains, Android libraries, package workflows and optional development tools separately.

@@ -5,6 +5,37 @@ All notable changes to `qristal` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-13
+
+This source milestone includes the previously unreleased 0.4 development cycle. See the [measurements and limitations](docs/BENCHMARKS.md) for the tested configuration.
+
+The [release workflow](.github/workflows/release.yml) builds native archives. The Rust registry step covers six crates. `qristal-wasm` supplies the module for the Web package. The [Android AAR](packages/android/README.md) is available as a source build or through local Maven publication. A source commit does not publish those packages.
+
+### Added
+
+- The fifth scheduler stage reconstructs module addresses with integer lattice transport, fits piecewise charts and checks bounded assignments against Reed–Solomon constraints. It can revisit uncertain regions and continue work on a registered track.
+- Optional Learned and Adaptive policies rank edge, address, view and remeasurement proposals. The default remains Analytic. All policies use the same acceptance checks.
+- Reciprocal-lattice estimates, graph dual certificates, crease pursuit and local sampling along a moving edge provide additional evidence for difficult reads. Compatible exposures can constrain the same codeword.
+- The Android AAR supports direct camera planes, cooperative shutdown and explicit policy selection. The field app archives actual samples, camera information, optional location and separate offline replay results.
+- QRS1 includes sampling and transpose information. Native modes 4 and 5 can also return QRT2 recovery records for successful reads and misses. A read can expose the initial and accepted sample grids, or the constraints used for an ordered optical correction.
+- Added proofs and finite controls for recovery, integer optimal faces, candidate ownership and observation order. See [verification scope](docs/ARCHITECTURE.md#verification).
+
+### Changed
+
+- The engine accounts for follow-up observations during discovery and distinguishes paused work from a completed attempt. Native-resolution observations can retain priority over expensive rectifications.
+- The C interface exposes policy selection, cancellation preparation, shutdown and engine failure. The Web SDK reports the active policy, search status and the winning sampling method.
+- Benchmark output defaults to `bench/.cache/reports/`. Grand hides ungraded payloads by default. Their text and raw bytes were removed from the older public Grand report without changing its scores.
+- Polygon grading maximizes one-to-one matches before spatial score. QR-DN targets use independently checked labels. Arena and Grand record the policy used for each measurement.
+
+### Fixed
+
+- Added an image-based second measurement for extreme extrapolation on curved symbols. The replacement must improve optical agreement and decode to the same code. The trace retains the original measurement when requested.
+- Corrected rank accounting for crease constraints, observation support, partial-bit erasures and codeword ambiguity. Version 1 ordered-statistics recovery now checks the terminator, alignment and padding.
+- Fixed Android lifetime and input checks, preserved sample order on transposition and stopped substituting a rendered raster for direct measurements.
+- Extended the Reed–Solomon locator workspace at maximum erasure degree.
+- Large regions can use a smaller detector image and sample the original sensor plane. Phase correction, finder scans and resampling now check for cancellation during processing. The engine discards incomplete warps.
+- The field app records stage intervals and admission decisions on misses as well as hits. The 42 ms search remains cooperative.
+
 ## [0.3.1] - 2026-12-08
 
 ### Added

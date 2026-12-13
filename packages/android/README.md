@@ -1,36 +1,86 @@
-# `dev.qristal:qristal-android` — Zero-Copy Native Android QR SDK
+# qristal for Android
 
-Zero-dependency pure-Rust QR restoration engine (`qristal`) packaged for Android (`arm64-v8a` NEON, `armeabi-v7a`, `x86_64`) with **zero YUV→RGB color conversion**, **zero camera pixel copies**, **zero JNI object-reflection overhead**, and **Android 15+ (API 35) 16 KB ELF page alignment**.
+The 0.5.0 AAR supplies a Kotlin API and Rust libraries for arm64-v8a, armeabi-v7a and x86_64. The minimum Android API level is 24. The native libraries use 16 KiB segment alignment.
 
-## Highlights
+## Build and integrate
 
-- **Zero-Copy CameraX `YUV_420_888` Ingest**: Passes `ImageProxy.planes[0].buffer` (`DirectByteBuffer` luma `Y` plane) with arbitrary `rowStride`, `pixelStride`, and `cropRect` directly into Rust (`ImageView::with_stride` / ARM64 NEON `vld2q_u8`) in ~15 ns.
-- **Zero-Copy `Bitmap` Ingest**: Locks `Bitmap.Config.ARGB_8888` and `ALPHA_8` pixels in-place via `<android/bitmap.h>` (`AndroidBitmap_lockPixels`).
-- **Zero-Reflection `QRS1`/`QRE1` Wire Bridge**: Writes compact binary results (`~300 B` steady-state) straight into a reusable `DirectByteBuffer`, keeping steady-state 60fps allocations near zero and making ProGuard/R8 consumer rules completely immune to Kotlin data-class obfuscation.
-- **Sub-Millisecond Coroutine Preemption**: `QristalEngine.requestAbort()` writes an `AtomicBool` checked at every sub-millisecond rung checkpoint inside `AnytimeScheduler`, safely aborting in-flight frames before `imageProxy.close()`.
-- **No Unnecessary Rotation Copy**: Decodes directly on unrotated sensor buffers and maps the 4 returned corner points onto `PreviewView` / Jetpack Compose `Canvas` via `QristalCoordinateTransform`.
+Use JDK 17, the Android SDK with platform 35, build-tools 35.0.0, CMake 3.22.1 and NDK 27.0.12077973. Set `ANDROID_HOME` and run from the repository root.
 
-## Quick Start (CameraX + Kotlin Coroutines)
+```sh
+rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+apps/field-android/gradlew -p packages/android assembleRelease
+```
+
+Copy `packages/android/build/outputs/aar/qristal-android-release.aar` to your app module's `libs` directory. A Kotlin app using CameraX can declare the following dependencies.
 
 ```kotlin
-val engine = QristalEngine.create()
+dependencies {
+    implementation(files("libs/qristal-android-release.aar"))
+    implementation("androidx.camera:camera-core:1.4.1")
+}
+```
+
+For a local Maven build, run `apps/field-android/gradlew -p packages/android publishToMavenLocal` and use `dev.qristal:qristal-android:0.5.0` with `mavenLocal()`. CameraX is supplied by the application. The [field app](../../apps/field-android/README.md) uses the AAR directly.
+
+## Decode a camera stream
+
+Reuse one `dev.qristal.android.QristalEngine` per stream. In this fragment, `imageAnalysis` is the bound CameraX use case and `executor` is a single-thread executor owned by the application.
+
+```kotlin
+val engine = QristalEngine()
 val analyzer = QristalCameraXAnalyzer(
     engine = engine,
-    options = QristalDecodeOptions(deadlineMs = 16, maxSymbols = 1),
-    onDecoded = { output ->
-        output.symbols.firstOrNull()?.let { sym ->
-            Log.i("Qristal", "Decoded V${sym.version} (${sym.channel}): ${sym.text}")
-        }
+    options = DecodeOptions(deadlineMs = 42, maxSymbols = 1, withGeometry = true),
+    onResult = { result, width, height, rotation ->
+        // Post the preview update to the UI thread.
+        // The analyzer closes the ImageProxy after this callback.
     }
 )
-imageAnalysis.setAnalyzer(Executors.newSingleThreadExecutor(), analyzer)
+imageAnalysis.setAnalyzer(executor, analyzer)
 ```
 
-## Building Native Libraries (Android NDK)
+Stop new work with `imageAnalysis.clearAnalyzer()`. Drain queued callbacks, close the engine and shut down any executor you own. `requestAbort()` signals cooperative cancellation. `close()` blocks until active native users have finished and releases the handle. Encode and decode calls on a shared engine are serialized. Preserve the distinction between an exception, an empty result and a successful read. `SearchStatus.COMPLETE` includes an early accepted read.
 
-```bash
-# Cross-compile staticlib `libqristal_ffi.a` for each Android ABI (16 KB ELF alignment enabled)
-cargo build --release --target aarch64-linux-android -p qristal-ffi
-cargo build --release --target armv7-linux-androideabi -p qristal-ffi
-cargo build --release --target x86_64-linux-android -p qristal-ffi
+The analyzer passes a direct Y plane and its crop to JNI. `decodeDirectPlane` accepts a direct buffer with row and pixel strides. The engine gathers strided luma as needed. `decodeByteArray` accepts heap data. Bitmap decoding locks ARGB_8888 or ALPHA_8 pixels during the call.
+
+## Select a policy
+
+The default build uses Analytic. Build both fitted options with the command below. It writes the same AAR filename. Save the AAR hash when comparing builds.
+
+```sh
+apps/field-android/gradlew -p packages/android -PqristalLearnedLattice=true assembleRelease
 ```
+
+Select `ObservationPolicy.ADAPTIVE`, `LEARNED` or `ANALYTIC` when constructing the engine. Requesting an unavailable policy fails at creation. This example reads a sequence of packed Gray8 crops of equal dimensions.
+
+```kotlin
+val options = DecodeOptions(deadlineMs = 42, maxSymbols = 1, withRecovery = true)
+QristalEngine(policy = ObservationPolicy.ADAPTIVE).use { engine ->
+    for (pixels in frames) {
+        val result = engine.decodeByteArray(pixels, width, height, options = options)
+        val receipt = result.trace?.recovery?.toByteArray()
+        // Keep any receipt with its source crop, timestamp and AAR identity.
+    }
+}
+```
+
+## Interpret a trace
+
+`DecodeOptions` defaults to 30 ms, one symbol and no trace. The CameraX helper's own default is 28 ms. Set the budget explicitly for comparisons. The first applicable row below wins.
+
+| Options enabled | Native mode | Evidence |
+| --- | ---: | --- |
+| `withRecovery` and `withTrace` | 5 | Full trace with QRT2 |
+| `withRecovery` | 4 | Winning samples and QRT2, including recorded attempts on a miss |
+| `withTrace` | 1 | Full trace, including preprocessing and finder proposals |
+| `withSamples` | 3 | Winning samples and a raster only if consumed |
+| `withGeometry` | 2 | Winning geometry, when available |
+| None | 0 | Symbols, timing and search status |
+
+QRS1 bytes 70 and 71 hold the revision and sampling flags. Revision 1 identifies the sampler and uses the high flag bit for transpose. Revision 2 adds QRT2. Legacy revision 0 cannot identify the sampler reliably. Modes 2 and 3 omit snapshots on misses.
+
+For the first winning symbol, `moduleCenters[2*i]` and `moduleCenters[2*i+1]` locate `softLlr[i]` in the unrotated input crop when centers are present. Negative scores indicate dark cells. These arrays already follow decoder order. Map logical indices to raw [QRT2](src/main/kotlin/dev/qristal/android/RecoveryTrace.kt) indices with `recovery.inputIndex(i, trace.transposed)`. Check `trace.sampling` before interpreting an empty raster. An exposure-integrated measurement may use multiple taps around a reference center.
+
+The plane API returns corners in input space. The CameraX analyzer rotates and optionally mirrors **corners** into upright space. Apply that transform once to trace positions before mapping to the preview. Four corners alone give no evidence of curvature along an edge.
+
+The [recovery contract](../../docs/RECOVERY_CONTRACT.md) describes incomplete searches, registration, remeasurement, and the limits of a verifier result. An offline replay is a separate measurement.

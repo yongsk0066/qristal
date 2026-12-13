@@ -1,219 +1,137 @@
-# `qristal` Multi-Platform Integration Guide
+# Integrating qristal 0.5.0
 
-`qristal` (`v0.3.0`) exposes four first-class integration surfaces backed by the exact same pure-Rust kernel:
+Use the [Rust API](#rust), [Android AAR](#android), [Web SDK](#web), [C99 ABI](#c99) or [CLI](#command-line) from the same checkout. This guide works before any registry publication.
 
-1. [**Rust Crates (`qristal-vision`, `qristal-codec`, `qristal-hal`)**](#1-rust-integration)
-2. [**Web, Web Worker & Node.js (`@qristal/web` on npm & JSR)**](#2-web--nodejs-qristalweb)
-3. [**C99 / CMake / `pkg-config` / Python / Swift FFI (`qristal-ffi`)**](#3-c99-ffi--foreign-language-bindings)
-4. [**Native CLI, `cargo-binstall` & Binary Batch/Stream Protocols (`qristal-cli`, `qristal-bench`)**](#4-native-cli--binary-batch-protocols)
+## Choose a budget and policy
 
----
+Use one engine per stream. For independent still-image evaluations, create a fresh engine per image. Reusing a registered track can change the work needed for a frame.
 
-## 1. Rust Integration
+| Request | Engine behavior |
+| --- | --- |
+| 16 ms | Short camera search, fewer hypothesis evaluations |
+| 42 ms | Longer camera search with time reserved for return |
+| 0 ms | Bounded offline search, up to 650 ms for one symbol or 1,500 ms for multiple symbols in the deadline constructor |
 
-Add workspace/git or `crates.io` dependencies to your `Cargo.toml`:
+The engine checks elapsed time, cancellation and work estimates at cooperative boundaries. An operation already running can overrun the budget. Measure the complete call on the target device. Count empty returns, search status and deadline overruns separately. A search can end normally on its first accepted symbol.
+
+The default is **Analytic**. The **Learned** and **Adaptive** policies add fitted proposals. Enabling support and choosing a policy are separate steps for Rust, C and Android. The Wasm module fixes its policy at build time. See the [recovery contract](RECOVERY_CONTRACT.md) for the exact scope of verification.
+
+## Rust
+
+Create a binary crate beside the `qristal` checkout and add the dependency below. Rust 1.82 or later is required.
 
 ```toml
 [dependencies]
-qristal-hal = "0.3"
-qristal-codec = "0.3"
-qristal-vision = "0.3"
+qristal-vision = { path = "../qristal/crates/qristal-vision", version = "0.5.0" }
 ```
 
-### Multi-Core Frame Decoding, Exact Monotonic Deadlines & Cooperative Abort
+The example encodes a QR, renders it into a packed Gray8 buffer and reads it with a trace. The quiet zone is four modules on each side.
 
 ```rust
-use std::sync::atomic::{AtomicBool, Ordering};
-use qristal_hal::{
-    BudgetPolicy, ImageView, NativeWorkStealingPool, PixelFormat, StdClock,
+use qristal_vision::{
+    encode_str, DecodeConfig, EncodeOptions, ImageView, RecordingTraceSink, StdClock,
+    VisionEngine,
 };
-use qristal_trace::{NullTraceSink, RecordingTraceSink};
-use qristal_vision::{DecodeConfig, VisionEngine};
 
-pub fn scan_rgba_frame(
-    rgba: &[u8],
-    width: usize,
-    height: usize,
-    row_stride: usize,
-    cancel_flag: &AtomicBool,
-) {
-    let mut engine = VisionEngine::new();
-    let view = ImageView::with_stride(rgba, width, height, row_stride, PixelFormat::Rgba8)
-        .expect("valid strided RGBA8 frame");
-
-    let max_symbols = 8;
-    let cfg = DecodeConfig {
-        // Canonical constructor: 16 => exact 16,000 us (60 fps), 42 => 42,000 us (24 fps),
-        // 0 => exhaustive offline. Never rounds 16 ms up to 42 ms.
-        budget: BudgetPolicy::from_deadline_ms(16, max_symbols),
-        max_symbols,
-        allow_landmark_fast_path: true,
-    };
-
-    let clock = StdClock::new();
-    let pool = NativeWorkStealingPool::default();
-
-    // Production path: NullTraceSink compiles away all diagnostic overhead (0 instructions)
-    let mut sink = NullTraceSink;
-    let res = engine.decode_with_pool_trace_and_abort(
-        view,
-        &cfg,
-        &clock,
-        &pool,
-        &mut sink,
-        Some(cancel_flag),
-    );
-
-    for sym in &res.symbols {
-        println!(
-            "Decoded V{}-{:?} (mask {}, channel {}): {}",
-            sym.payload.version.0,
-            sym.payload.ec_level,
-            sym.payload.mask,
-            sym.channel,
-            sym.payload.text
-        );
+fn main() {
+    let qr = encode_str("qristal", EncodeOptions::default()).unwrap();
+    let pitch = 8;
+    let side = (qr.size + 8) * pitch;
+    let mut pixels = vec![255u8; side * side];
+    for (i, &cell) in qr.modules.iter().enumerate() {
+        if cell == 0 {
+            continue;
+        }
+        let x = (4 + i % qr.size) * pitch;
+        let y = (4 + i / qr.size) * pitch;
+        for row in y..y + pitch {
+            let start = row * side + x;
+            pixels[start..start + pitch].fill(0);
+        }
     }
-
-    // Diagnostic path: pass RecordingTraceSink::new() to inspect pyramid & RS block traces
-    cancel_flag.store(false, Ordering::Relaxed);
-    let mut debug_trace = RecordingTraceSink::new();
-    let _ = engine.decode_with_pool_and_trace(view, &cfg, &clock, &pool, &mut debug_trace);
-    let _snapshot = debug_trace.into_snapshot();
+    let view = ImageView::gray8(&pixels, side, side).unwrap();
+    let mut engine = VisionEngine::new();
+    let mut trace = RecordingTraceSink::new();
+    let config = DecodeConfig::realtime_42ms();
+    let result = engine.decode_with_trace(view, &config, &StdClock::new(), &mut trace);
+    let snapshot = trace.into_snapshot();
+    println!("{:?}  {} samples", result.status, snapshot.soft_llr.len());
+    for symbol in result.symbols {
+        println!("{}  {}", symbol.channel, symbol.payload.text);
+    }
 }
 ```
 
-### `#![no_std] + alloc` Bare-Metal Codec & Custom Hardware Clock
+Use `ImageView::with_stride` for padded buffers. Pass a `BudgetPolicy::from_deadline_ms(deadline_ms, max_symbols)` in `DecodeConfig` for custom budgets. Use `decode` when no diagnostic snapshot is needed. For explicit worker and cancellation control, pass a pool, trace sink and `Some(&AtomicBool)` to `decode_with_pool_trace_and_abort`. Collect the trace on the original invocation. A second call may use different observations.
 
-`qristal-trace`, `qristal-hal` (`default-features = false`), and `qristal-codec` (`default-features = false, features = ["decode", "encode"]`) compile without `std` on both host and bare-metal targets (`wasm32-unknown-unknown`, embedded ARM/RISC-V). Implement `qristal_hal::MonotonicClock` (or wrap a hardware cycle register with `FnClock(|| timer_us())`).
+To opt in, add `features = ["learned-lattice"]` to the dependency and construct `VisionEngine::with_lattice_policy(qristal_vision::LatticePolicy::Adaptive)`. For embedded work, the trace, HAL and codec crates support `no_std` with `alloc` and default features disabled. Choose the codec's `decode` and `encode` features as needed.
 
----
+## Android
 
-## 2. Web & Node.js (`@qristal/web`)
+Set up JDK 17 and the SDK and NDK versions listed in the [AAR guide](../packages/android/README.md). From the repository root, build an AAR with the optional policies.
 
-Install from npm or JSR:
-
-```bash
-npm install @qristal/web
-# or: npx jsr add @qristal/web
+```sh
+rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+apps/field-android/gradlew -p packages/android -PqristalLearnedLattice=true assembleRelease
 ```
 
-### Real-Time `60 fps` (`16 ms`) / `24 fps` (`42 ms`) Camera Web Worker Recipe
+Use `QristalEngine(policy = ObservationPolicy.ADAPTIVE)` in Kotlin. `DecodeOptions(deadlineMs = 42, maxSymbols = 1, withRecovery = true)` requests the actual samples and a QRT2 receipt. For an overlay alone use `withGeometry = true`. The camera analyzer rotates symbol corners, while traces remain in unrotated crop coordinates. Keep the engine alive until camera callbacks have drained.
 
-Run `QristalWebEngine` inside a dedicated Web Worker so camera UI rendering stays locked at `60/120 Hz`:
+The [field app](../apps/field-android/README.md) records observations and optional sensor metadata. `QRISTAL_OBSERVATION=ADAPTIVE apps/field-android/build.sh` builds both components with matching options.
 
-```ts
-// qr.worker.ts
-import { QristalWebEngine } from '@qristal/web';
+## Web
 
-let enginePromise: Promise<QristalWebEngine> | null = null;
+Use `npm --prefix packages/web run build` to build the ESM wrapper against the committed Analytic module. For a local test package run `npm pack` inside `packages/web`. The [Web SDK](../packages/web/README.md) includes a runnable round trip and the Adaptive rebuild commands.
 
-self.onmessage = async (
-  ev: MessageEvent<
-    | { type: 'abort' }
-    | { type: 'frame'; rgba: Uint8ClampedArray; width: number; height: number }
-  >
-) => {
-  enginePromise ??= QristalWebEngine.create();
-  const engine = await enginePromise;
+Worker threads help keep camera UI responsive. Decode calls are synchronous. Keep at most one pending camera frame if the capture rate exceeds the read rate. Inspect `engine.observationPolicy`, `result.searchStatus` and `result.trace?.sampling`. The Web reader takes QRS1 revisions 0 and 1.
 
-  if (ev.data.type === 'abort') {
-    engine.requestAbort();
-    return;
-  }
+## C99
 
-  const result = engine.decodeRgba(ev.data.rgba, ev.data.width, ev.data.height, {
-    deadlineMs: 16,   // Exact 16 ms monotonic budget (or 42 for 24 fps, 0 for offline)
-    maxSymbols: 4,
-  });
-  self.postMessage(result);
-};
+The [public header](../crates/qristal-ffi/include/qristal.h) and [C99 example](../crates/qristal-ffi/examples/smoke_c99.c) define the ABI. Build and run the example on Linux or macOS from the repository root.
+
+```sh
+cargo build --release --locked -p qristal-ffi
+cc -std=c99 -O2 -Wall -Wextra -Werror \
+  crates/qristal-ffi/examples/smoke_c99.c -I crates/qristal-ffi/include \
+  target/release/libqristal_ffi.a -lpthread -ldl -lm -o smoke_c99
+./smoke_c99
 ```
 
-### Optional WebGPU Luma Pre-Pass
+Use `--features learned-lattice` for a library that accepts all four construction codes. Policy 0 resolves to Learned in that library and Analytic in the standard build. Select 2 or 4 explicitly for matched comparisons.
 
-When processing `4K` (`3840x2160`) or `12.2 MP` frames in WebGPU-capable browsers, `QristalWebGpuPreprocessor` (`@qristal/web/webgpu`) offloads `RGBA8 -> Gray8` Q16 BT.709 conversion to a WGSL compute shader before calling `engine.decodeGray(gray, width, height, opts)` (4x smaller JS-to-Wasm copy):
+| Operation | Host obligation |
+| --- | --- |
+| `qristal_engine_create` or `qristal_engine_create_with_policy` | Check for null. Codes are 0 for default, 2 for Analytic, 3 for Learned and 4 for Adaptive. |
+| `qristal_decode_image` | Serialize access. Supply a valid pixel allocation for all rows. Free the owned result with `qristal_decode_result_free`. |
+| `qristal_engine_prepare_decode` | Optional. With the host admission lock held, clear a previous abort before admitting one decode. This preserves a cancellation arriving between admission and the native call. |
+| `qristal_engine_request_abort` | Signal the current decode while keeping the handle alive. A subsequent unprepared decode resets a transient abort. |
+| `qristal_engine_failed` | Retire a failed handle after an intercepted Rust panic. |
+| `qristal_engine_shutdown` and `qristal_engine_destroy` | Stop admitting work, signal sticky shutdown, join all native users and then destroy the handle once. |
+| `qristal_encode_utf8` | Free the matrix with `qristal_encode_result_free`. Use `qristal_encode_wire` for binary payloads. |
 
-```ts
-import { QristalWebEngine } from '@qristal/web';
-import { QristalWebGpuPreprocessor } from '@qristal/web/webgpu';
+### Strided input and owned results
 
-const engine = await QristalWebEngine.create();
-const gpu = await QristalWebGpuPreprocessor.tryCreate();
+`qristal_decode_planar_wire` supports Gray8 with independent row and pixel strides. For positive dimensions and explicit strides the minimum readable span in bytes is `(height - 1) * row_stride + (width - 1) * pixel_stride + 1`. Check arithmetic and the last row against the actual buffer. Use a pixel stride of four for packed RGBA8 or BGRA8. Keep input and output allocations distinct. The caller owns their lifetimes.
 
-if (gpu) {
-  const gray = await gpu.convertRgbaToGray8(rgbaBytes, width, height);
-  if (gray) {
-    const out = engine.decodeGray(gray, width, height, { deadlineMs: 16 });
-  }
-}
+The return value is the serialized length. Check zero for failure. If the destination was null or too small, retrieve the existing result from `qristal_engine_wire_ptr` and `qristal_engine_wire_len`. Copy it before the next operation or handle destruction. Retrying the decode would create a new observation.
+
+| `with_trace` | QRS1 evidence |
+| ---: | --- |
+| 0 | Result only |
+| 1 | Full diagnostic trace |
+| 2 | First winning geometry |
+| 3 | First winning samples |
+| 4 | Samples plus QRT2, including recorded attempts on a miss |
+| 5 | Full diagnostic trace plus QRT2 |
+
+Modes 2 and 3 omit a trace on a miss. Use a revision 2 reader for QRT2. See the [writer](../crates/qristal-trace/src/wire/recovery.rs) and [Android parser](../packages/android/src/main/kotlin/dev/qristal/android/RecoveryTrace.kt). As in Rust, preserve raw payload bytes independently of text conversion.
+
+## Command line
+
+```sh
+cargo build --locked --release -p qristal-cli
+target/release/qristal encode "qristal" --ec Q --out sample.pgm
+target/release/qristal scan sample.pgm --deadline-ms 42 --max-symbols 1 --json
 ```
 
----
-
-## 3. C99 FFI & Foreign Language Bindings
-
-Build from source or download a prebuilt release archive (`qristal-v0.3.0-<target>.{tar.gz,zip}`):
-
-```bash
-cargo build --release -p qristal-ffi
-```
-
-Header: [`crates/qristal-ffi/include/qristal.h`](../crates/qristal-ffi/include/qristal.h)
-
-### Thread-Safety & Cooperative Cancellation Rules
-- Each `QristalEngine*` instance owns reusable per-worker scratch arenas; use **one `QristalEngine*` per worker thread** for decode calls.
-- **`qristal_engine_request_abort(QristalEngine* engine)`** is atomic and **safe to call from any thread** (e.g., a watchdog or UI cancel button) while `qristal_decode_image` is running on a worker thread; the flag resets automatically at the start of the next `qristal_decode_image` call.
-- `qristal_encode_utf8` is stateless and thread-safe across all threads.
-- Always release returned structs via `qristal_decode_result_free` and `qristal_encode_result_free`.
-
-### CMake (`find_package`) & `pkg-config` Integration
-
-Release archives ship relocatable [`qristalConfig.cmake`](../crates/qristal-ffi/packaging/qristalConfig.cmake) (`lib/cmake/qristal/`) and [`qristal.pc`](../crates/qristal-ffi/packaging/qristal.pc.in) (`lib/pkgconfig/`):
-
-```cmake
-# CMakeLists.txt
-find_package(qristal REQUIRED)
-target_link_libraries(my_scanner PRIVATE qristal::ffi)        # or qristal::ffi_static
-```
-
-```bash
-# pkg-config
-PKG_CONFIG_PATH=/path/to/qristal/lib/pkgconfig \
-  cc app.c $(pkg-config --cflags --libs qristal) -o app
-```
-
-### Python (`ctypes`) Binding Example
-
-```python
-import ctypes
-
-lib = ctypes.CDLL("./target/release/libqristal_ffi.dylib")  # or .so / .dll
-lib.qristal_engine_create.restype = ctypes.c_void_p
-lib.qristal_engine_request_abort.argtypes = [ctypes.c_void_p]
-```
-
----
-
-## 4. Native CLI & Binary Batch Protocols
-
-Install prebuilt binaries via [`cargo-binstall`](https://github.com/cargo-bins/cargo-binstall) or `cargo install`:
-
-```bash
-cargo binstall qristal-cli
-# or: cargo install qristal-cli
-```
-
-```bash
-# 1. Encode to terminal Unicode blocks, Netpbm PGM, or vector SVG
-qristal encode "https://github.com/yongsk0066/qristal" --ec M --out qr.svg
-
-# 2. Scan a Netpbm P5 (.pgm Gray8) or P6 (.ppm RGB8) frame with exact 16ms / 42ms / 0ms budget
-qristal scan photo.ppm --deadline-ms 16 --max-symbols 8 --json
-
-# 3. Run the standalone 28-scene Theoretical Ablation Suite (Axes 22..25 + 4-way PDE ablation)
-cargo run --manifest-path bench/Cargo.toml --release --bin qristal-bench -- ablation
-
-# 4. Run the full 1,374-image cryptographically pinned RGBA8 arena
-node bench/run-arena.mjs
-```
+The [CLI](../crates/qristal-cli/src/main.rs) also writes SVG and reads binary PGM, PPM or raw input with explicit dimensions. `bench-pack` consumes QRB1 batches. See the [benchmark guide](BENCHMARKS.md) for the separate benchmark workspace, graders, streaming protocols and corpus requirements.

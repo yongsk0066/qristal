@@ -14,6 +14,6 @@ body:
     id: proposal
     attributes:
       label: Proposed Design
-      description: How does this fit cleanly into qristal's zero-dependency crate DAG and Anytime 4-Rung scheduler?
+      description: How does this fit cleanly into qristal's local crate dependencies and five-stage AnytimeScheduler (R0–R4)?
     validations:
       required: true

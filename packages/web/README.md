@@ -1,75 +1,59 @@
-# `@qristal/web`
+# @qristal/web
 
-Zero-dependency TypeScript/JavaScript ESM & WebAssembly SIMD128 SDK for **[`qristal`](../../README.md)** (`v0.3.0`) — the pure-Rust Unified Optical–Topological–Algebraic ISO/IEC 18004 QR Vision & Codec Engine.
+The 0.5.0 Web SDK runs the five-stage QR engine in a SIMD128 WebAssembly module. The ESM package includes TypeScript declarations and a default Analytic binary. No runtime npm dependencies are required. Use a SIMD-capable browser or Node.js 18 or later. The source tests use Node.js 24.
 
-## Features
+## Round trip
 
-- **Zero Runtime Dependencies, Zero Neural Weights**: Self-contained WebAssembly SIMD128 module (`wasm/qristal_wasm.wasm`, `~417 KB` packed npm tarball including JS, `.d.ts` declarations, and Wasm) with resident linear-memory frame arenas.
-- **Prebuilt ESM + TypeScript Declarations (`dist/`)**: Ships standard `dist/index.js` + `dist/index.d.ts` (`@qristal/web` and `@qristal/web/webgpu`) compatible out-of-the-box with Vite, Next.js, Webpack, Rollup, Node.js 18+, and JSR.
-- **Single Wasm Boundary Call & Cooperative Abort**: `decodeRgba` and `decodeGray` execute the full 4-Rung Anytime vision + bit-level `GF(2)` / `GF(2^8)` Reed-Solomon nullspace pipeline inside one Wasm invocation (`QRS1` wire format), while `requestAbort()` cooperatively preempts in-flight frames at sub-millisecond rung boundaries.
-- **Exact Monotonic Realtime & Offline Budgets**: Pass `deadlineMs: 16` (exact 60 fps ceiling), `deadlineMs: 42` (24 fps camera), or `deadlineMs: 0` (exhaustive offline recovery on unresized `12.2 MP` photos).
-- **Optional WebGPU Compute Pre-Pass**: Exported via `@qristal/web/webgpu` (`QristalWebGpuPreprocessor`) for GPU-accelerated BT.709 Q16 luma extraction on 4K/12MP video streams.
+This example generates a synthetic Gray8 frame with a four-module quiet zone. It works in an ESM consumer of the built package.
 
----
-
-## Usage
-
-### Decode, Cooperative Preemption & Encode
-
-```ts
+```js
 import { QristalWebEngine } from '@qristal/web';
 
 const engine = await QristalWebEngine.create();
-
-// 1. Encode UTF-8 text or raw bytes into an ISO/IEC 18004 Model 2 matrix
-const encoded = engine.encode('https://github.com/yongsk0066/qristal', {
-  ecLevel: 'Q',     // 'L' | 'M' | 'Q' | 'H'
-  version: 0,       // 0 = automatic minimal version (1..40)
-  mask: -1,         // -1 = automatic 8-mask ISO §7.8 penalty optimizer (0..7)
-  emitUtf8Eci: false,
-});
-console.log(`Encoded V${encoded.version} (${encoded.size}x${encoded.size})`);
-
-// 2. Decode an RGBA8 buffer (e.g., Canvas ImageData or VideoFrame)
-const result = engine.decodeRgba(imageData.data, imageData.width, imageData.height, {
-  deadlineMs: 16,   // 16 = exact 60 fps, 42 = 24 fps, 0 = exhaustive offline
-  maxSymbols: 4,    // 1 = primary fast-path, up to 128 for multi-QR scenes
-  withTrace: false, // true = capture full stage diagnostic telemetry
-});
-
-for (const sym of result.symbols) {
-  console.log({
-    text: sym.text,
-    rawBytes: sym.rawBytes,
-    version: sym.version,
-    ecLevel: sym.ecLevel,
-    corners: sym.corners,
-    channel: sym.channel,
-  });
+const qr = engine.encode('qristal', { ecLevel: 'Q' });
+const pitch = 8;
+const side = (qr.size + 8) * pitch;
+const frame = new Uint8Array(side * side).fill(255);
+for (let y = 0; y < qr.size; ++y) {
+  for (let x = 0; x < qr.size; ++x) {
+    if (!qr.modules[y * qr.size + x]) continue;
+    for (let j = 0; j < pitch; ++j) {
+      const i = ((y + 4) * pitch + j) * side + (x + 4) * pitch;
+      frame.fill(0, i, i + pitch);
+    }
+  }
 }
+const result = engine.decodeGray(frame, side, side, {
+  deadlineMs: 0, maxSymbols: 1, withTrace: true
+});
+console.log(engine.observationPolicy, result.searchStatus, result.symbols[0]?.text);
 ```
 
-### Custom Wasm Asset URL (Vite / Next.js / CDN)
+`create` also accepts a URL, a string resolved relative to the SDK module or a `BufferSource`. With the npm package and a bundler supporting URL imports, pass the URL from `@qristal/web/wasm?url`. The JSR package exposes the main module and `./webgpu`. It loads the bundled Wasm by default. `getSharedQristalEngine()` reuses one instance. Create independent instances for unrelated streams.
 
-```ts
-import { QristalWebEngine } from '@qristal/web';
-import wasmUrl from '@qristal/web/wasm?url';
+## Reading a camera frame
 
-const engine = await QristalWebEngine.create(wasmUrl);
+Use `decodeRgba(imageData.data, imageData.width, imageData.height, options)` for packed RGBA8. `decodeGray` expects one byte per pixel with no row padding. `encode` accepts a string or `Uint8Array`. An optional `QristalWebGpuPreprocessor` is exported by `@qristal/web/webgpu` for luma conversion.
+
+- `deadlineMs` defaults to 0, a bounded offline search. Use 16 or 42 to request a cooperative camera budget. The call is synchronous and may overrun. Run camera decoding in a worker to keep the UI responsive. `requestAbort()` sets a cooperative flag that the next decode clears. A callback on the same event loop cannot interrupt the active call.
+- `maxSymbols` defaults to 1. `result.searchStatus` is `complete`, `budgetLimited`, `deadlineReached` or `cancelled`. Check `symbols` independently. A normal return can include an early success.
+- `withTrace` defaults to false. Inspect `result.trace?.sampling` and `transposed` for the winning sampler. The optional `moduleCenters` data pairs unrotated x/y pixels with `softLlr` in decoder order. A missing center array has length zero. Direct sampling can skip the rectified image. A non-null `chart` reports ranks, shifts and retained and verified join counts.
+- The [Web reader](src/wire.ts) accepts QRS1 revisions 0 and 1. Native QRT2 recovery records require the Android or native API. Preserve raw bytes when text conversion might change payload semantics.
+
+## Build from the repository
+
+Use Node.js 24 and a Rust toolchain with the Wasm target. Run from the repository root. The TypeScript build uses `npx` with a pinned compiler.
+
+```sh
+rustup target add wasm32-unknown-unknown
+npm --prefix packages/web run build:wasm
+npm --prefix packages/web run build
+node packages/web/test/policy.mjs analytic
+npm --prefix packages/web test
 ```
 
----
-
-## API Summary
-
-### `QristalWebEngine`
-- `static create(wasmSource?: URL | string | BufferSource): Promise<QristalWebEngine>`
-- `decodeRgba(rgba: Uint8Array | Uint8ClampedArray, width: number, height: number, options?: QristalDecodeOptions): QristalDecodeWireOutput`
-- `decodeGray(gray: Uint8Array, width: number, height: number, options?: QristalDecodeOptions): QristalDecodeWireOutput`
-- `requestAbort(): void` — Cooperatively preempts an active decode at the next sub-millisecond rung checkpoint (resets automatically at the start of the next decode call).
-- `encode(input: string | Uint8Array, options?: QristalEncodeOptions): QristalEncodeWireOutput`
-- `getSharedQristalEngine(wasmSource?: URL | string | BufferSource): Promise<QristalWebEngine>`
+`npm --prefix packages/web run build:wasm -- --adaptive` overwrites the same Wasm file with the Adaptive build. Verify it with `node packages/web/test/policy.mjs adaptive`. Rebuild without the flag before packaging the default module. `engine.observationPolicy` reports the actual module policy and is undefined for older modules without that export.
 
 ## License
 
-Dual-licensed under **MIT OR Apache-2.0**.
+MIT OR Apache-2.0

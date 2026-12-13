@@ -1,136 +1,141 @@
-# `qristal` Benchmark Methodology, Objectivity Guarantees & Full Results (`v0.3.0`)
+# qristal 0.5.0 measurements
 
-This document specifies the cryptographically pinned evaluation protocol and verified empirical results of **`qristal v0.3.0`** against classical and machine-learning QR engines across **1,374 images** (`1,746` ground-truth QR symbol instances + `374` negative images) and the **28-scene Theoretical Ablation Suite (`Axes 22..25`)**, reproducible via [`bench/run-arena.mjs`](../bench/run-arena.mjs) and committed in [`bench/baselines/v0.3.0-benchmark.json`](../bench/baselines/v0.3.0-benchmark.json).
+The two public reports use **Adaptive** on an Apple M2 Max, macOS 27.3, Rust 1.100.0 and Node 26.15.0. The checked-in Web binary and the default Rust build use **Analytic**. Camera and saved-frame observations below cover one Samsung SM-S938N. These three experiments answer different questions.
 
----
+| Question | Measurement | What counts |
+| --- | --- | --- |
+| How many instances are found in a scene? | [Arena JSON](../bench/baselines/v0.5.0-benchmark.json) | Matches to the scene's payload or spatial annotations |
+| How often are the expected bytes recovered across conditions? | [Grand standard JSON](../bench/baselines/v0.5.0-grand-standard.json) | Graded positives, with exploratory items and negative stress reported separately |
+| Can the caller use a read by the deadline? | [Device and host diagnostics](#deadline-diagnostics) | Exact return with no wrong output and wall time at most 42,000 µs |
 
-## 1. Corpus Composition & Cryptographic Pinning (`1,374` Images)
+Arena and Grand count results under the requested search setting. They do not discard late calls. A zero deadline requests a bounded offline search. See [time accounting](ARCHITECTURE.md#time-cancellation-and-successive-frames).
 
-All upstream dataset commits, metadata digests, and the 860-file external corpus SHA-256 merkle root (`7b845620cafd9a04f3fc879424a848217fece569e006fe7d95e563c52a2de8fd`) are locked in [`bench/datasets.lock.json`](../bench/datasets.lock.json) alongside [`bench/synthetic-514.lock.json`](../bench/synthetic-514.lock.json). Any file mutation or missing sample triggers an immediate `DATASET_DRIFT` or `UNREACHED` failure.
+## Arena
 
-| Suite | Source Corpus (Pinned Commit / Digest) | Images | Ground-Truth Instances / Negatives & Grading Rule |
-| :--- | :--- | :---: | :--- |
-| **`external-labeled` (Suite A)** | `ZXing-C++` (`86c0670f`) + `OpenCV` (`96c6dd1a`) + `BoofCV decoding` + `rqrr` (`a62fda57`) | **`399`** | • **`242` positive images (`281` QR instances)**, graded by **exact normalized payload multiset match** (`0` misdecodes permitted)<br>• **`157` real-world negatives** (`136` strict non-QR / Aztec / DataMatrix / MaxiCode / PDF417 / corrupted-ECC + `21` MicroQR / rMQR / Model-1 QR-adjacent variants) |
-| **`boofcv-camera` (Suite B)** | Peter Abeles `BoofCV V2` (`detection` subset, `metadata.jsonl` `557f1b4d...`, unresized camera JPEGs up to `4032x3024` `12.2 MP`) | **`461`** | • **`1,153` labeled 4-corner QR polygon instances** across 14 physical categories (`blurred`, `bright_spots`, `brightness`, `close`, `curved`, `damaged`, `glare`, `lots`, `monitor`, `nominal`, `noncompliant`, `pathological`, `rotations`, `shadows`)<br>• Graded via **maximum-weight bipartite 4-corner polygon matching** (`IoU >= 0.18` or centroid-in-quad) |
-| **`synthetic-*` (Suite C)** | Deterministic 3D ray-traced optical camera simulator ([`bench/synthetic-514.lock.json`](../bench/synthetic-514.lock.json)) | **`514`** | • **`297` positive images (`312` QR instances**: `298` within theoretical capacity + `14` beyond hard capacity), graded by **exact payload match**<br>• **`217` strict adversarial negatives** (`80` beyond-RS corrupted QRs + `137` 3D-warped non-QR grids & finder decoys) |
-| **Total** | **5 Pinned Sources** | **`1,374`** | **`1,000` positive images (`1,746` QR instances) + `374` negative images (`353` strict non-QR + `21` QR-adjacent)** |
+The [external corpus](../bench/datasets.lock.json) contributes 860 images, the [synthetic set](../bench/synthetic-514.lock.json) another 514. Together they contain 1,746 positive QR instances. Of the 374 negative images, 353 belong to the strict set. Each qristal profile had zero misdecodes, duplicate or extra emissions and false positives in this run.
 
----
+| Engine | Setting | Matches / 1,746 | Recall | Throughput p50 / p95 (ms) |
+| --- | --- | ---: | ---: | ---: |
+| Native | 42 ms | 1,228 | 70.33% | 11.47 / 39.04 |
+| Native | Offline | 1,571 | 89.98% | 11.73 / 650.22 |
+| Wasm SIMD128 | 42 ms | 1,003 | 57.45% | 16.00 / 39.05 |
+| Wasm SIMD128 | Offline | 1,567 | 89.75% | 16.76 / 650.38 |
 
-## 2. Objective Architecture & Statistical Rigor (`bench/`)
+The [grader](../bench/crates/qristal-bench/src/lib.rs) distinguishes exact labels from polygon localization. For polygons, it removes duplicate predictions and uses Hungarian assignment to maximize the number of eligible one-to-one matches before spatial agreement. A localization match alone gives no evidence of exact text. The JSON separates throughput from isolated timing. Third-party rows come from cached results where available. Do not treat those timings as simultaneous measurements.
 
-1. **Bit-Identical Canonical `RGBA8` Input Parity**: Every image is decoded **once** with EXIF orientation applied (`sharp().rotate().ensureAlpha().raw()`) into a `SharedArrayBuffer` (`RGBA8`), and EXIF-rotated ground-truth polygons are transformed identically via `transformExifPolygons`. Both `@qristal/web` (`wasm32-simd128`) and `qristal` Native (`ImageView::rgba8` over `QRB2` binary pipes) evaluate the **exact same `RGBA8` bytes**, eliminating JPEG decoder drift between libjpeg-turbo and browser/Rust decoders.
-2. **Scenario-Derived Observation Completeness (`UNREACHED` Invariant)**: Required observations are derived strictly from the `1,374`-item manifest (`qristal-bench/src/lib.rs`). Any missing output row is classified as `UNREACHED`, kept in all denominators, and fails `check_ratchet`—deleting or skipping hard frames can never improve a score.
-3. **Bipartite 4-Corner Polygon Matching (`match_polygons_bipartite`)**: On multi-QR camera photos (`boofcv-camera`), duplicate overlapping emissions are collapsed first (`IoU >= 0.55`) and matched 1-to-1 against ground-truth 4-corner polygons by maximum-weight bipartite assignment (`duplicateOrExtraEmissions` tracked separately), preventing double-emission of an easy QR from masking a missed QR.
-4. **Throughput vs. Isolated Single-Core Latency**: In addition to 8-worker batch throughput (`throughputP50Ms` / `P95Ms`), `qristal-bench stream-rgba` measures isolated single-core (`SequentialPool`) `N = 3` median latency (`isolatedMedianP50Ms` / `P95Ms`) on every 32nd stratified frame (`43` frames across all suites).
-5. **Wall-Clock Execution Scope**: `bench/run-arena.mjs` completes in **`191.6 s`** (`~3.2 min`) on an 8-worker Apple Silicon host. This wall-clock duration covers **cryptographic SHA-256 merkle verification of 860 external files + EXIF `RGBA8` decoding of 1,374 images (including `461` unresized `12.2 MP` `48.8 MB/frame` photos) + full 4-profile `qristal` evaluation (`Native Offline`, `Native 42ms`, `Wasm Offline`, `Wasm 42ms`) + `N = 3` isolated single-core latency sampling + the 28-scene 4-way PDE ablation suite**. Third-party competitor rows (`ZXing-C++`, `Apple Vision`, `YOLOv8s-seg`, `WeChat`, `rqrr`, `OpenCV`, `jsQR`) are graded from pinned stage result caches rather than re-running PyTorch/CoreML inference on every commit.
-6. **Empirical Clopper-Pearson 95% FPR Confidence Bounds**: Zero observed false positives on a finite corpus does not imply $p_{\text{FP}} = 0$. `qristal-bench` reports exact one-sided 95% Clopper-Pearson upper bounds ($1 - 0.05^{1/N}$): **`0 / 353` → $\le 0.845\%$** on strict non-QR negatives and **`0 / 374` → $\le 0.798\%$** across all negatives.
+The reference and earlier candidate were private development snapshots with the same external data lock. They have no corresponding release tags. The reference runner (SHA-256 prefix `137b57056c4c`) used its source default, Analytic. The earlier candidate (`25b21ca465e4`) recorded Adaptive. The 0.5.0 measurement used `6cdc069b9d75`. These comparisons include policy changes. The historical 0.3.0 JSON at the end of this page describes a different experiment.
 
----
+For the original regression investigation, Native offline scored 1,482 in the reference, 1,476 in the earlier candidate and 1,571 in this run. The improvement in total coexists with losses in individual categories. For example, the BoofCV curved subset went from 57 to 56. The [0.6 plan](ROADMAP.md) calls for retaining both directions of the difference.
 
-## 3. Master Instance-Level Leaderboard (`1,374` Images / `1,746` Positive Instances)
+A second run through the regression command used the same engine sources, input lock and Adaptive Wasm during concurrent local validation. Native matched 1,158 at 42 ms and 1,569 offline. Wasm matched 995 and 1,563. Both had zero wrong, extra and false returns. This run took 241.59 s versus 182.73 s for the reference report. Different host load and a separate Native build limit attribution. The JSON above preserves the original measurement.
 
-| Engine (Paradigm & Weights) | Total Matched (`1,746`) | Suite A Exact (`281`) | BoofCV V2 Instances (`1,153`) | Suite C Within-Theory (`298`) | Suite C Beyond-Theory (`14`) | Strict Non-QR FPR (`353`, 95% UB) | All-Neg FPR (`374`, 95% UB) | Dup / Misdecode | `P50` / `P95` (ms) [Iso `P50`] |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`qristal v0.3 Native` (Offline, `0 B`)** | **`1,440 (82.47%)`** | **`272 (96.80%)`** | **`908 (78.75%)`** *(poly)* | **`257 (86.24%)`** | **`3 (21.4%)`** | **`0` (`≤ 0.845%`)** | **`0` (`≤ 0.798%`)** | **`0` / `0`** | `35.7` / `751.8` [`34.1`] |
-| **`qristal v0.3 Web` (Wasm SIMD128, `0 B`)** | **`1,431 (81.96%)`** | **`270 (96.09%)`** | **`903 (78.32%)`** *(poly)* | **`255 (85.57%)`** | **`3 (21.4%)`** | **`0` (`≤ 0.845%`)** | **`0` (`≤ 0.798%`)** | **`0` / `0`** | `46.6` / `932.9` [—] |
-| **ZXing-C++ v3.2.1 (`Full`)** *(C++20, `0 B`)* | `1,420 (81.33%)` | `263 (93.59%)` | `942 (81.70%)` *(text)* | `214 (71.81%)` | `1 (7.1%)` | `0` (`≤ 0.845%`) | `21` (`5.61%`) | `1` / `1` | `1.1` / `34.9` [—] |
-| **YOLOv8s-seg + ZXing** *(`24.0 MB` ML)* | `1,246 (71.36%)` | `253 (90.04%)` | `770 (66.78%)` *(text)* | `222 (74.50%)` | `1 (7.1%)` | `0` (`≤ 0.845%`) | `18` (`4.81%`) | `1` / `1` | `88.0` / `130.1` [—] |
-| **Apple Vision** *(CoreML / ANE ML)* | `1,104 (63.23%)` | `267 (95.02%)` | `642 (55.68%)` *(text)* | `193 (64.77%)` | `2 (14.3%)` | `0` (`≤ 0.845%`) | `0` (`≤ 0.798%`) | `2` / `2` | `18.5` / `52.9` [—] |
-| **`qristal v0.3 Native` (`42ms` Realtime)** | **`880 (50.40%)`** | `244 (86.83%)` | `439 (38.07%)` *(poly)* | `195 (65.44%)` | `2 (14.3%)` | **`0` (`≤ 0.845%`)** | **`0` (`≤ 0.798%`)** | **`0` / `0`** | **`35.3` / `61.8` [`33.5`]** |
-| **Tencent WeChat QRCode** *(`1.04 MB` CNN+SR)* | `862 (49.37%)` | `224 (79.72%)` | `482 (41.80%)` *(text)* | `155 (52.01%)` | `1 (7.1%)` | `0` (`≤ 0.845%`) | `0` (`≤ 0.798%`) | `7` / `0` | `17.1` / `172.9` [—] |
-| **`qristal v0.3 Web` (`42ms` Realtime)** | **`856 (49.03%)`** | `240 (85.41%)` | `423 (36.69%)` *(poly)* | `191 (64.09%)` | `2 (14.3%)` | **`0` (`≤ 0.845%`)** | **`0` (`≤ 0.798%`)** | **`0` / `0`** | **`40.9` / `70.3` [—]** |
+## Grand standard
 
----
+The [pinned shards](../bench/grand-datasets.lock.json) produced 20,689 evaluations across 5,089 distinct source hashes. The standard offline run matched **7,468 / 10,611** graded positives (70.38%) with zero misdecodes. The mean across 1,561 clusters was 71.25%, with a reported lower 95% bound of 70.24%. Repeated image scales and related captures are dependent.
 
-## 4. Per-Category Instance Breakdown (`qristal v0.3.0 Native`, Polygon-Matched)
+A second Adaptive offline run during concurrent validation matched 7,431 / 10,611, with zero misdecodes and zero alerts on the 10,000 stress inputs. The 37 fewer matches came from the three smallest QR Scan Difficulty scales. Offline search still has a time limit. These totals describe individual runs.
 
-### Suite A (`external-labeled`, `281` Exact-Payload Instances)
+| Track | Exact matches | Interpretation |
+| --- | ---: | --- |
+| Broken QR | 20 / 26 | Another 78 lack a checkable label. Sixteen had exploratory detections. |
+| QR-DN1.0 | 1,324 / 2,250 | One, voted and quad views scored 283, 435 and 606 of 750 each. |
+| QR Scan Difficulty, five scales | 4,818 / 7,000 | 1,389, 1,373, 1,249, 554 and 253 at 1,920, 1,280, 640, 320 and 224 px. |
+| QR Scan Difficulty, factor ladders | 1,306 / 1,335 | Seventeen factors at 1,280 px. |
 
-| Category | `qristal v0.3 Native (Offline)` | `qristal v0.3 Native (42ms)` |
-| :--- | :---: | :---: |
-| **`boofcv/decoding-vcards-urls`** | **`26 / 26 (100.0%)`** | **`26 / 26 (100.0%)`** |
-| **`opencv/camera-pose-orientations`** | **`30 / 30 (100.0%)`** | **`30 / 30 (100.0%)`** |
-| **`opencv/close-lens-perspective`** | **`5 / 5 (100.0%)`** | **`5 / 5 (100.0%)`** |
-| **`opencv/curved-bottles-cylinders`** | **`8 / 8 (100.0%)`** | `2 / 8 (25.0%)` |
-| **`opencv/encode-modes`** | **`14 / 14 (100.0%)`** | **`14 / 14 (100.0%)`** |
-| **`opencv/monitor-real-moire`** | **`5 / 5 (100.0%)`** | **`5 / 5 (100.0%)`** |
-| **`opencv/multiple-camera-qr`** | **`35 / 37 (94.6%)`** | `33 / 37 (89.2%)` |
-| **`rqrr/camera-multi-and-mirrored`** | **`15 / 15 (100.0%)`** | `14 / 15 (93.3%)` |
-| **`zxing/qrcode-1-conformance-v40`** | **`23 / 23 (100.0%)`** | `22 / 23 (95.7%)` |
-| **`zxing/qrcode-2-field-issues`** | **`37 / 42 (88.1%)`** | `30 / 42 (71.4%)` |
-| **`zxing/qrcode-3-camera-shadow-tilt`** | **`52 / 52 (100.0%)`** | `45 / 52 (86.5%)` |
-| **`zxing/qrcode-4-camera-wrinkled`** | **`23 / 24 (95.8%)`** | `18 / 24 (75.0%)` |
+The [25 QR-DN reference labels](../bench/qrdn10-test-targets.json) were checked with ZXing-C++ and OpenCV. The runner verifies the manifest digest before using the test views. For Broken QR the public reports omit `text` and `rawBytesHex` from exploratory detections. Coordinates and counts remain available. This also applies to the older report in this checkout. Its historical scores are unchanged.
 
-### Suite B (`boofcv-camera`, `1,153` Bipartite Polygon-Matched Instances Across `461` Photos)
+The separate adversarial stress test produced 0 alerts in 10,000 generated negatives. The one-sided 95% Clopper–Pearson upper bound is about 0.02995% under the binomial model. Neither this interval nor the verification ledger bounds errors on arbitrary camera input.
 
-| BoofCV V2 Category | Ground-Truth Instances | `qristal v0.3 Native (Offline)` | `qristal v0.3 Native (42ms)` |
-| :--- | :---: | :---: | :---: |
-| **`close`** *(Macro lens distortion)* | `40` | **`40 / 40 (100.0%)`** | `38 / 40 (95.0%)` |
-| **`monitor`** *(Screen Moiré)* | `17` | **`17 / 17 (100.0%)`** | **`17 / 17 (100.0%)`** |
-| **`pathological`** *(Artistic / finder decoys)* | `23` | **`23 / 23 (100.0%)`** | `22 / 23 (95.7%)` |
-| **`shadows`** *(Hard cast shadows)* | `20` | **`20 / 20 (100.0%)`** | `16 / 20 (80.0%)` |
-| **`rotations`** *(3D orientations)* | `133` | **`131 / 133 (98.5%)`** | `128 / 133 (96.2%)` |
-| **`nominal`** *(Standard handheld)* | `78` | **`72 / 78 (92.3%)`** | `63 / 78 (80.8%)` |
-| **`noncompliant`** *(Off-spec quiet zone / ratio)* | `26` | **`23 / 26 (88.5%)`** | `11 / 26 (42.3%)` |
-| **`curved`** *(Bottles & cans)* | `59` | **`52 / 59 (88.1%)`** | `29 / 59 (49.2%)` |
-| **`brightness`** *(Extreme exposure)* | `85` | **`72 / 85 (84.7%)`** | `42 / 85 (49.4%)` |
-| **`bright_spots`** *(Localized spotlights)* | `97` | **`75 / 97 (77.3%)`** | `5 / 97 (5.2%)` |
-| **`glare`** *(Specular reflection)* | `53` | **`40 / 53 (75.5%)`** | `25 / 53 (47.2%)` |
-| **`damaged`** *(Torn & occluded)* | `40` | **`29 / 40 (72.5%)`** | `21 / 40 (52.5%)` |
-| **`lots`** *(12.2 MP 60-QR dense walls)* | `420` | **`276 / 420 (65.7%)`** | `0 / 420` *(offline batch wall)* |
-| **`blurred`** *(Defocus & motion blur)* | `62` | **`36 / 62 (58.1%)`** | `27 / 62 (43.5%)` |
+### Synthetic probes
 
----
+| Fixed experiments | 16 ms | 42 ms | Offline |
+| --- | ---: | ---: | ---: |
+| Axes 22–25, multiple folds, glints, phase discontinuities, tilt and blur | 28 / 28 | 28 / 28 | 28 / 28 |
+| Axes 26–27, multi-block damage and low-pitch optical blur | 3 / 14 | 8 / 14 | 12 / 14 |
 
-## 5. Theoretical Ablation Suite (`Axes 22..25`) & Factorized PDE Analysis
+Axis 22 uses sequential piecewise-affine updates. Axis 28 uses transported 3D hinge rotations in the [simulator](../bench/crates/qristal-sim/src/lib.rs). All four Axis 28 cases passed the separate offline regression test. These small fixed experiments are useful for reproducing a failure. They cannot estimate performance on unseen folds.
 
-Reproduce directly via `./bench/target/release/qristal-bench ablation`:
+## Deadline diagnostics
 
-| Profile | Total (`28` Scenes) | `Axis 22` Multi-Crease Origami | `Axis 23` Scattered Glints (`10..34` B) | `Axis 24` Disjoint Phase Slip | `Axis 25` Steep Tilt + Motion Blur | Mean Latency |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| `qristal v0.2.0` Offline | `13 / 28 (46.4%)` | `2 / 7` | `1 / 7` | `5 / 7` | `5 / 7` | `432.92 ms` |
-| **`qristal v0.3.0` Offline** | **`21 / 28 (75.0%)`** | `0 / 7`* | **`7 / 7 (100%)`** | **`7 / 7 (100%)`** | **`7 / 7 (100%)`** | **`247.82 ms`** |
-| `qristal v0.2.0` `42ms` Realtime | `5 / 28 (17.9%)` | `0 / 7` | `0 / 7` | `0 / 7` | `5 / 7` | `37.14 ms` |
-| **`qristal v0.3.0` `42ms` Realtime** | **`12 / 28 (42.9%)`** | `0 / 7` | **`5 / 7 (71.4%)`** | **`2 / 7 (28.6%)`** | **`5 / 7 (71.4%)`** | **`35.14 ms`** |
-| **`qristal v0.3.0` `16ms` Realtime** | **`5 / 28 (17.9%)`** | `0 / 7` | `0 / 7` | `0 / 7` | **`5 / 7 (71.4%)`** | **`16.21 ms`** |
+These are development comparisons. They use different inputs from the public totals above. The saved bytes, camera frames and individual device logs are outside the repository.
 
-### Factorized 4-Way PDE Regularizer Ablation & Honest Upstream Capture-Basin Finding
-`qristal-bench ablation` separately evaluates four `PdeRegularizerConfig` variants inside `SurfaceFieldSolver`:
-- `(A)` `v0.2` Cauchy `(1 + (g/0.32)^2)^-1` + `floor = 0.08` + Gauss-Seidel (`omega = 1.0`)
-- `(B)` True Geman-McClure `(1 + (g/0.46)^2)^-2` + `floor = 0.08` + Gauss-Seidel (`omega = 1.0`)
-- `(C)` True Geman-McClure + `floor = 0.032` + Gauss-Seidel (`omega = 1.0`)
-- `(D)` `v0.3` Unified True Geman-McClure + `floor = 0.032` + Damped Lexicographic SOR (`omega = 1.28` + `2` GS polish sweeps)
+### High-resolution images
 
-**Empirical Finding**:
-1. When `SensorHighResAndSaliency` is prioritized ahead of `L1`-decoupled radiometric/topological rescue under the `650 ms` single-symbol ceiling, all four PDE variants `(A..D)` decode the same `2 / 7` mild two-crease scenes (`L1: 24°/18°`, `L2: 30°/22°`) while trading off `-2` scenes on `Axes 24..25`; prioritizing `L1/L2` radiometric & Flash-Cubical topological channels maximizes total recall (`21 / 28`, `1,439 / 1,746` on the full arena) at `185 ms` lower mean latency.
-2. More importantly, factorizing `(A..D)` proves that `Axis 22 L3..L7` (`36°..52°` intersecting 2- and 3-crease 3D origami folds) is **not** bottlenecked by the inner `65x65` PDE penalty tail: across 3–4 non-coplanar facets, 3-finder homography shifts the unanchored `BR` corner by **`4..9` modules** in camera space—exceeding `SurfaceFieldSolver`'s `±3.85`-module local Itoh capture basin before PDE relaxation begins. Multi-hinge camera-space piecewise-homography tree search is therefore identified as the dedicated `v0.4` geometric frontier.
+Two passes over the same 92 full-resolution surface photographs (mostly 4,000 × 3,000 or 4,608 × 3,456) used a fresh engine per image and the same scoring rule. Build order was reversed on the second pass. This single-symbol harness explicitly selected Learned on the reference (`c58bcda5b2ba`), Adaptive on the earlier candidate (`b0aff2fab16a`) and each stated policy on the final executable (`3f2479260b50`). The prefixes identify local executable SHA-256 digests. The comparison changes the whole policy, including proposals and admission.
 
----
+| Native host configuration | Pass 1 | Pass 2 | p95 in ms, pass 1 / 2 |
+| --- | ---: | ---: | ---: |
+| Reference | 82 | 82 | 39.07 / 39.08 |
+| Earlier candidate | 63 | 62 | 39.03 / 39.03 |
+| 0.5.0 Analytic | 89 | 88 | 28.09 / 29.34 |
+| 0.5.0 Adaptive | 92 | 92 | 18.22 / 17.45 |
 
-## 6. `20,689`-Frame Grand Benchmark (`QRB3` Public Datasets, Adversarial Stress FPR & 2nd-Gen GASI/GICT)
+Both Adaptive passes recovered the 26 original losses with zero wrong or late calls. With the long edge reduced to 960 pixels both policies scored 91 / 92 twice. Large footprints can now use a filtered detector grid while the reader samples the source image.
 
-Reproduce via `node bench/run-grand.mjs --tier standard` (committed baseline: [`bench/baselines/v0.3.1-grand-standard.json`](../bench/baselines/v0.3.1-grand-standard.json)):
+In other 42 ms host checks, Adaptive scored 494 / 512 on fresh simulated folds and 1,332 / 2,276 on a mixed external set. One external miss took 48.704 ms. The external case stayed unread in 32 isolated retries without another overrun.
 
-- **Overall Track-1 Exact Payload Recall**: **`6,773 / 10,611 (63.83%)`** (`+21` net solves over pre-GASI `v0.3.0` `6,752 / 10,611`), **`0` misdecodes** across all `10,611` positive frames, cluster-adjusted mean recall **`68.24%`** (`1,561` source clusters, 95% LB $\ge 67.14\%$).
-- **Adversarial Non-QR & 3-Finder BCH Impostor Stress FPR (`qristal-bench stress-fpr`)**: **`0 / 10,000` false positives** (exact one-sided 95% Clopper-Pearson upper bound **$\le 0.02995\%$**, `153 img/s`, mean `51.77 ms`) across 5 procedural adversarial families (`qr_shell_noncodeword_impostor` with 3 authentic `7x7` finders + valid BCH(15,5) format bits + random non-RS payload modules, checkerboards, dense text/barcodes, architectural grids, and micro-QR/DataMatrix near-misses).
+### Saved Gray8 and live camera
 
-### Head-to-Head Public Benchmark Comparison (`QR Scan Difficulty` & `Broken QR 104`)
+We compared two Adaptive field builds at 42 ms on the same SM-S938N. The prior candidate is the development APK before the final resolution, geometry and timing fixes (SHA-256 prefix `5c44b0812778`). The 0.5.0 test APK is `9cbdbfdfe488`. These identify local test installations. Replaying saved images controls the pixels. The rear camera saw repeated displays at 1× for the live test, so successive builds received different exposures.
 
-| Public Corpus & Scale / Subset | **`qristal v0.3` (`0 B` ML)** | Huawei HMS | Google ML Kit | Apple Vision | WeChat CNN+SR | ZXing-C++ |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`QSD` 17-Factor Ladders `@1280px` (`/1,335`)** | **`1,162 (#1)`** | `1,158` | `1,069` | `1,101` | `1,071` | `1,072` |
-| **`QSD` Multi-Scale `@1920px` (`/1,400`)** | **`1,334`** | `1,367` | `1,365` | `1,341` | `1,335` | `1,303` |
-| **`QSD` Multi-Scale `@1280px` (`/1,400`)** | **`1,337`** | `1,364` | `1,347` | `1,323` | `1,346` | `1,301` |
-| **`QSD` Multi-Scale `@640px` (`/1,400`)** | **`1,214`** | `1,249` | `1,144` | `1,065` | `1,307` | `1,071` |
-| **`QSD` Multi-Scale `@320px` (`/1,400`)** | **`552`** | `589` | `431` | `321` | `609` | `358` |
-| **`QSD` Multi-Scale `@224px` (`/1,400`)** | **`235`** | `234` | `148` | `73` | `239` | `104` |
-| **`Broken QR 104` Checkable (`/26`)** | **`19 / 26`** | — | — | `21 / 26` *(CIDetector `18`)* | `14 / 26` | — |
-| **`Broken QR 104` Exploratory Unsolved (`/78`)** | **`16 / 78`** *(excluded from Track-1 recall)* | — | — | — | — | — |
-| **`QR-DN1.0` Real Screen-Camera (`/2,250`)** | **`920 / 2,250`** (`one=156, voted=400, quad=364`) | — | — | — | — | — |
+| Saved inputs | Prior candidate, two runs | 0.5.0, two runs |
+| --- | ---: | ---: |
+| Cold, 530 positives per run | 529, 529 | 529, 516 |
+| Continuous, same 530 in order | 530, 530 | 530, 529 |
+| New field captures, 21 single-code references | 14, 14 | 21, 20 |
 
-### 2nd-Gen GASI + GICT Ablation (`Axes 26..27`) & Exact Affine Payload Observability (`gict-analyze`)
+Each 530-image pass also included 22 negatives. No wrong, false or late returns occurred in these saved-input runs. Of 24 new captures, one multi-code image and two without expected bytes were excluded from single-code scoring. Thirteen of the 21 had an independent reader match. Eight use the stored reference only. This small selected sample has limited value for estimating accuracy in the wild.
 
-- **`Axis 26` (Multi-Block `V15..V25` Interior Pleat `BlockSchurQuotientSolver`)**: **`7 / 7 (100%)`** offline, `1 / 7` at `42 ms`.
-- **`Axis 27` (Sub-Nyquist `1.35..2.05 px/mod` 2D PSF Blur + Glints, 4-Lane `Walsh–Quotient`)**: **`3 / 7 (42.9%)`** across **all three profiles** (`offline`, `42 ms`, and `16 ms` at `13.57 ms` mean latency).
-- **`qristal-bench gict-analyze` (`V5-H`, ISO Byte-Mode $\mathbb{F}_2$-Affine Map $q(p) = a \oplus L p$)**: Verifies exact $\mathbb{F}_2$-affine linearity across all `1,369` modules, exact `0.000000` silence probability on fixed-header/pad-inconsistent patches (`0 / 4,000` empirical), exact $2^{-5} = 0.031250$ silence probability on rank-5 payload micro-patches (`0.036250` empirical over `4,000` trials), `4 / 4` MDS Spatial Witness blocks on every localized single-facet pleat, and `100.0%` end-to-end `BlockSchurQuotientSolver` recovery.
+| Live camera measure | Prior candidate, 2 runs | 0.5.0, 3 runs |
+| --- | ---: | ---: |
+| Exact and on time, positive frames | 1,018 / 1,059 | 1,526 / 1,593 |
+| Negative alerts | 0 / 44 | 0 / 67 |
+| Positive presentations acquired | 85 / 86 | 126 / 129 |
+| Axis 22 L7 frames | 65 / 65 | 97 / 97 |
+| All SDK calls over 42 ms, including transitions | 0 / 2,255 | 1 / 3,380 |
+| All-call p95 / max, ms | 39.328 / 40.953 | 39.307 / 42.922 |
+
+The run order was new, new, prior, prior, new. Frame and presentation scores exclude the first and last 250 ms of each display. Neither arm returned wrong bytes in these scored windows. One of 1,660 scored calls exceeded 42 ms in the new build. It is the same call counted in the 3,380-call total. The miss stopped during R4 graph preparation, before a new address solve. The engine took 42.645 ms and the caller measured another 0.277 ms. Two clean runs did not predict the third.
+
+For time to first read, use the first on-time correct exposure at least 75 ms from either display boundary. Measure from display onset to SDK return. Eligible acquisitions were 85 / 86 and 128 / 129. Median / p95 time on those acquisitions was 229.83 / 631.97 ms and 235.79 / 481.75 ms, respectively. L7 median / p95 rose from 229.34 / 299.71 to 246.39 / 387.90 ms across just four and six presentations. Repeated frames in a presentation are correlated. A 42 ms call budget covers only part of this delay.
+
+### Geometry on curved symbols
+
+A successful decode can hide a bad extrapolation. The following values are maximum center errors in source pixels against simulator truth. The three cases were chosen for large historical errors among successful reads.
+
+| Curl case | Prior candidate | 0.5.0 initial grid | 0.5.0 accepted grid |
+| --- | ---: | ---: | ---: |
+| 0351 | 56.404 | 56.480 | 1.512 |
+| 0380 | 69.712 | 69.712 | 1.343 |
+| 0453 | 598.040 | 57.008 | 1.746 |
+
+Compare the last two columns to isolate the second optical measurement. For 0453 most of the change occurred before that step. Across 5,179 centers in the three cases, errors over 10 px fell from 484 to zero. Reference geometry was supplied to the evaluator only.
+
+On a broader 768-image simulation set, 627 decoded. Of these, 123 accepted a second measurement. For their 173,123 centers the pooled RMS fell from 3.46 to 0.71 px and p95 from 6.56 to 1.31 px. Errors over 10 px fell from 3,880 to 45. Across **all** 627 successful reads the largest error was still 30.80 px. Two related sets had maxima above 52 px. These runs share a simulator family and were used in development. They leave physical accuracy on new surfaces open.
+
+## Reproduce the public runs
+
+Use a Rust toolchain with the Wasm target, Node with TypeScript support, `sharp` in `bench/` and `uv` for QR-DN parquet ingestion. Run from the project root. Save work under `target` to preserve the tracked Analytic Wasm and reference reports.
+
+```sh
+rustup target add wasm32-unknown-unknown
+npm --prefix bench install --no-save --package-lock=false sharp
+mkdir -p target/measure
+RUSTFLAGS="-C target-feature=+simd128" cargo build --locked \
+  -p qristal-wasm --target wasm32-unknown-unknown --profile wasm-release \
+  --features adaptive-lattice
+node bench/run-arena.mjs --workers 5 --adaptive-lattice \
+  --wasm-file target/wasm32-unknown-unknown/wasm-release/qristal_wasm.wasm \
+  --out target/measure/arena.json
+node bench/run-grand.mjs --tier standard --workers 5 --adaptive-lattice \
+  --out target/measure/grand.json
+cargo test --locked --release --manifest-path bench/Cargo.toml \
+  -p qristal-bench --features adaptive-lattice axis28_rigid_so3
+```
+
+* [Arena](../bench/run-arena.mjs) requires a prepopulated `QRISTAL_BENCH_CACHE`. Place the pinned checkouts and BoofCV data under `external-qr-datasets/` and the 514 rendered files in `competitor-arena/synthetic-514/`. The manifests alone do not include those images. The runner verifies the external Merkle root. Third-party observations under `competitor-arena/results/` are optional.
+* `node bench/run-grand.mjs --tier regression` delegates to Arena. Supply the same `--adaptive-lattice`, `--wasm-file`, `--workers` and `--out` arguments as in the Arena command above. The standard Grand tier runs Native only.
+* [Grand](../bench/run-grand.mjs) fetches sources on a cache miss and stores shards in `QRISTAL_GRAND_CACHE` or `bench/.cache/grand/`. Upstream availability and access terms apply. Both runners write to `bench/.cache/reports/` by default. Grand includes only channel and coordinates for each ungraded discovery. The optional `--include-exploratory-payloads` flag is for private analysis. Keep such reports out of Git.
+* Check `observationPolicy` in both reports and `wasmObservationPolicy` in Arena. For Analytic, omit `--adaptive-lattice` and use the default Wasm file. Recompute both arms on the same host and label repeated inputs. Wall times, deadline-limited scores and the optional competitor rows can vary.
+
+The [older Arena](../bench/baselines/v0.3.0-benchmark.json) and [older Grand](../bench/baselines/v0.3.1-grand-standard.json) files retain their historical labels and grader semantics. The field tests and optical diagnostics need separate input archives. See the [recovery contract](RECOVERY_CONTRACT.md#reproducing-and-interpreting-measurements) for how to capture and validate a trace.

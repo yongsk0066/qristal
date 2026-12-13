@@ -17,8 +17,12 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  verify:
+    uses: ./.github/workflows/ci.yml
+
   gate:
-    name: Release Gate (Lockstep, Zero-Deps, Tests & Ablation Ratchet)
+    needs: verify
+    name: Check release version and synthetic regressions
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.meta.outputs.version }}
@@ -26,9 +30,6 @@ jobs:
       - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-unknown-unknown
-          components: rustfmt, clippy
 
       - uses: Swatinem/rust-cache@v2
 
@@ -36,38 +37,16 @@ jobs:
         with:
           node-version: '24'
 
-      - name: Verify Version Lockstep & Supply-Chain Hygiene
+      - name: Read the verified release version
         id: meta
         run: |
-          cargo_ver=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
-          npm_ver=$(node -p "require('./packages/web/package.json').version")
-          jsr_ver=$(node -p "require('./packages/web/jsr.json').version")
-          echo "Cargo=${cargo_ver} npm=${npm_ver} jsr=${jsr_ver}"
-          test "${cargo_ver}" = "${npm_ver}"
-          test "${cargo_ver}" = "${jsr_ver}"
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            tag_ver="${GITHUB_REF#refs/tags/v}"
-            test "${cargo_ver}" = "${tag_ver}"
-          fi
-          echo "version=${cargo_ver}" >> "${GITHUB_OUTPUT}"
-
-          # Verify zero third-party Rust crates in both Cargo.lock and bench/Cargo.lock
-          test "$(grep -c '^name = "' Cargo.lock)" -eq "$(grep -c '^name = "qristal-' Cargo.lock)"
-          test "$(grep -c '^name = "' bench/Cargo.lock)" -eq "$(grep -c '^name = "qristal-' bench/Cargo.lock)"
-
-      - name: Verify Bare-Metal #![no_std] Core Crates
-        run: |
-          cargo check -p qristal-trace -p qristal-hal -p qristal-codec --no-default-features
-          cargo check --target wasm32-unknown-unknown -p qristal-trace -p qristal-hal -p qristal-codec --no-default-features
-
-      - name: Run Workspace & Benchmark Grader Release Tests
-        run: |
-          cargo test --workspace --release
-          cargo test --manifest-path bench/Cargo.toml --release
+          version=$(python3 .github/scripts/check_versions.py)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
 
       - name: Run Theoretical Ablation Ratchet Gate (Axes 22..25)
         run: |
-          cargo build --manifest-path bench/Cargo.toml --release
+          cargo build --locked --manifest-path bench/Cargo.toml --release --features qristal-bench/adaptive-lattice
+          test "$(./bench/target/release/qristal-bench observation-policy)" = Adaptive
           ./bench/target/release/qristal-bench ablation --out ablation-gate.json
           node -e '
             const fs = require("node:fs");
@@ -75,7 +54,12 @@ jobs:
             const off = rep.profiles.offline.decoded;
             const rt42 = rep.profiles.realtime_42ms.decoded;
             console.log(`Ablation gate: offline=${off}/28, realtime_42ms=${rt42}/28`);
-            if (off < 20 || rt42 < 10) {
+            const expected = JSON.parse(fs.readFileSync("bench/baselines/v${{ steps.meta.outputs.version }}-benchmark.json", "utf8"));
+            const target = expected.ablation.offline.decoded;
+            if (rt42 < expected.ablation.realtime_42ms.decoded) {
+              console.log("::warning::Fewer 42 ms reads than the Adaptive host reference");
+            }
+            if (off < target || rt42 < 10) {
               throw new Error(`Ablation ratchet regression: offline=${off}, rt42=${rt42}`);
             }
           '
@@ -135,10 +119,10 @@ jobs:
       - name: Build qristal-cli & qristal-ffi
         run: |
           if [ "${{ matrix.target }}" = "x86_64-unknown-linux-musl" ]; then
-            cargo build --release --target ${{ matrix.target }} -p qristal-cli
-            cargo rustc --release --target ${{ matrix.target }} -p qristal-ffi --crate-type staticlib
+            cargo build --locked --release --target ${{ matrix.target }} -p qristal-cli
+            cargo rustc --locked --release --target ${{ matrix.target }} -p qristal-ffi --crate-type staticlib
           else
-            cargo build --release --target ${{ matrix.target }} -p qristal-cli -p qristal-ffi
+            cargo build --locked --release --target ${{ matrix.target }} -p qristal-cli -p qristal-ffi
           fi
         shell: bash
 
@@ -275,7 +259,7 @@ jobs:
         run: |
           for crate in qristal-trace qristal-hal qristal-codec qristal-vision qristal-ffi qristal-cli; do
             echo "Publishing ${crate}..."
-            cargo publish -p "${crate}"
+            cargo publish --locked -p "${crate}"
             sleep 20
           done
 
@@ -300,11 +284,9 @@ jobs:
           registry-url: 'https://registry.npmjs.org'
 
       - name: Build Wasm SIMD128 & @qristal/web Dist
-        env:
-          RUSTFLAGS: -C target-feature=+simd128
         run: |
-          cargo build --profile wasm-release --target wasm32-unknown-unknown -p qristal-wasm
-          cp target/wasm32-unknown-unknown/wasm-release/qristal_wasm.wasm packages/web/wasm/qristal_wasm.wasm
+          npm --prefix packages/web run build:wasm
+          node packages/web/test/policy.mjs analytic
           npm --prefix packages/web run build
           npm --prefix packages/web test
 
@@ -316,4 +298,5 @@ jobs:
         run: npm publish --access public --provenance
 
       - name: Publish to JSR via OIDC
-        run: npx --yes jsr publish --cwd packages/web --allow-dirty
+        working-directory: packages/web
+        run: npx --yes jsr@0.16.1 publish --allow-dirty

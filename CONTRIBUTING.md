@@ -1,65 +1,39 @@
-# Contributing to `qristal`
+# Contributing to qristal
 
-Thank you for your interest in contributing to **`qristal`**! To keep the engine fast, mathematically rigorous, portable across bare-metal `#![no_std]` cores, Native SIMD, C99 FFI, and WebAssembly SIMD128, every change upholds four architectural invariants.
+## Engine changes
 
----
+- Keep the seven Rust crates free of external crate dependencies. Preserve `no_std` with `alloc` in the trace, HAL and codec crates when default features are disabled.
+- Integrate recovery work into the five stages of [`AnytimeScheduler`](crates/qristal-vision/src/scheduler.rs), R0 through R4. Account for the cost of finishing or suspending the work. Keep pending evidence distinct from a completed miss.
+- Preserve the Analytic default. For optional fitted observations, document training inputs, parent splits and quantization. Keep acceptance in the shared verifier. See the [policy guide](docs/OBSERVATION_POLICY.md).
+- Exercise both positive cases and plausible impostors. Report wrong outputs, extra detections and false positives with denominators. A finite test set only measures what happened on that set.
+- Preserve the coordinates, sample order and scores used for a read. Keep replay results separate. See the [recovery contract](docs/RECOVERY_CONTRACT.md).
 
-## Core Architectural Invariants
+## Local checks
 
-1. **Zero External Rust Crates (`0` Third-Party Dependencies)**
-   - Do not add external crates to any `Cargo.toml`. All algorithms (SIMD luma/box kernels, FFT/cepstrum, linear algebra, $\text{GF}(2^8)$ Reed-Solomon, JIS/ECI character tables, binary wire serialization, and CLI Netpbm/SVG codecs) are self-contained inside this workspace and audited by CI.
-2. **Zero Neural Weights & Zero Patchwork Mode Branches**
-   - `qristal` achieves its accuracy through projective/differential geometry, spectral signal processing, and soft-decision algebraic coding (`0 B` external model files).
-   - Never introduce `if !fast_mode` feature cutoffs. New recovery operators must integrate into the **4-Rung `AnytimeScheduler`** (`crates/qristal-vision/src/scheduler.rs`) with calibrated microsecond cost estimates (`BudgetTracker::can_afford_us`).
-3. **Strict `#![no_std] + alloc` Foundation**
-   - `qristal-trace`, `qristal-hal` (with `--no-default-features`), and `qristal-codec` must compile cleanly without `std`.
-4. **Zero False-Positive Invariant (`0.0%` FPR)**
-   - Algebraic verification (ISO/IEC 18004 §7.9.2 BCH(15,5) `d_min = 7`, Golay(18,6) `d_min = 8`, $\text{GF}(2^8)$ Reed-Solomon syndrome closure, and bitstream structural framing) must never be relaxed in ways that admit false decodes on non-QR or corrupted symbols.
+The minimum Rust version is 1.82. Use stable Rust for formatting and lints, and Python 3.11 or newer for the repository checks. Run from the repository root.
 
----
-
-## Development Workflow & Local Verification
-
-Requires **Rust 1.82+** (and **Node.js 18+** if modifying `packages/web`).
-
-### 1. Format & Static Analysis
-```bash
+```sh
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-```
-
-### 2. `#![no_std]` Core Check
-```bash
+cargo fmt --manifest-path bench/Cargo.toml --all -- --check
+cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+cargo clippy --manifest-path bench/Cargo.toml --all-targets --all-features --locked -- -D warnings
 cargo check -p qristal-trace -p qristal-hal -p qristal-codec --no-default-features
+cargo test --workspace --release --locked
+cargo test --workspace --release --all-features --locked
+cargo test --manifest-path bench/Cargo.toml --release --all-features --locked
+python3 .github/scripts/check_versions.py
+python3 .github/scripts/check_docs.py
+python3 -B -m unittest discover -s bench -p 'test_*receipts.py' -v
 ```
 
-### 3. Full Workspace Release Test Suite
-```bash
-cargo test --release --workspace
-```
+For changes to the Rust engine or wire format, rebuild the committed [WebAssembly module](packages/web/README.md) with its default policy. Check the [Android reader](packages/android/README.md) and [C99 example](crates/qristal-ffi/examples/smoke_c99.c) against the same contract. The [CI workflow](.github/workflows/ci.yml) includes both policies, package checks, no_std builds, training tests and the formal runner.
 
-### 4. Build Native CLI, C99 FFI, and WebAssembly SIMD128
-```bash
-cargo build --release -p qristal-cli -p qristal-ffi
+When reporting performance, compare the same input keys, budgets, policies and execution mode. Include losses as well as gains and separate replay from new camera tests. See [benchmark methods](docs/BENCHMARKS.md). Keep local logs, field data, generated trial archives and machine-specific paths out of the repository. Report sensitive issues [privately](SECURITY.md).
 
-rustup target add wasm32-unknown-unknown
-RUSTFLAGS="-C target-feature=+simd128" \
-  cargo build --profile wasm-release --target wasm32-unknown-unknown -p qristal-wasm
-cp target/wasm32-unknown-unknown/wasm-release/qristal_wasm.wasm packages/web/wasm/qristal_wasm.wasm
-```
+## Maintaining a release
 
----
-
-## Pull Request Checklist
-
-- [ ] `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets -- -D warnings` pass with 0 warnings.
-- [ ] `cargo check -p qristal-trace -p qristal-hal -p qristal-codec --no-default-features` succeeds.
-- [ ] `cargo test --release --workspace` passes (including synthetic distortion & deadline regression tests).
-- [ ] If `qristal-vision`, `qristal-codec`, `qristal-hal`, or `qristal-wasm` changed, `packages/web/wasm/qristal_wasm.wasm` has been rebuilt so `@qristal/web` stays in lockstep.
-- [ ] Zero third-party dependencies were added to `Cargo.lock`.
-
----
+Keep the source version, dependency versions and SDK metadata in sync. The field app has its own version. When updating the published measurement tables, retain the old reports, write new runs to temporary paths and verify the policy of both binaries. Remove exploratory decoded bytes and text before adding the [reports](bench/baselines/) to Git. Recheck the [benchmark summary](docs/BENCHMARKS.md), [integration examples](docs/INTEGRATION.md) and [changelog](CHANGELOG.md). A version tag starts the [publication workflow](.github/workflows/release.yml). A push to main runs CI.
 
 ## License
 
-Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in `qristal` shall be dual-licensed under **MIT OR Apache-2.0**, without any additional terms or conditions.
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in qristal is dual-licensed under MIT OR Apache-2.0, without additional terms or conditions.
