@@ -649,6 +649,22 @@ impl CameraModel {
 
 /// Renders a full 3D non-planar + radiometric QR scene deterministically.
 pub fn render_scene(req: &SceneReq) -> SceneResp {
+    render_scene_projected(req, &[], &mut Vec::new())
+}
+
+/// Project normalized, unmirrored card coordinates with the same camera and surface as the renderer.
+/// Coordinates use continuous image edges; a pixel at index (x, y) has center (x+0.5, y+0.5).
+pub fn render_scene_with_probes(req: &SceneReq, uv: &[(f64, f64)]) -> (SceneResp, Vec<Point>) {
+    let mut projected = Vec::with_capacity(uv.len());
+    let image = render_scene_projected(req, uv, &mut projected);
+    (image, projected)
+}
+
+fn render_scene_projected(
+    req: &SceneReq,
+    uv: &[(f64, f64)],
+    projected: &mut Vec<Point>,
+) -> SceneResp {
     let w = req.width;
     let h = req.height;
     let mut rng = Mulberry32(req.seed);
@@ -866,6 +882,7 @@ pub fn render_scene(req: &SceneReq) -> SceneResp {
         pt
     };
 
+    projected.extend(uv.iter().map(|&(u, v)| project_uv(u, v)));
     let p1 = project_uv(0.0, 0.0);
     let p2 = project_uv(1.0, 0.0);
     let p3 = project_uv(0.0, 1.0);
@@ -1494,10 +1511,8 @@ pub fn render_scene(req: &SceneReq) -> SceneResp {
     }
 }
 
-/// Builds the 28-scene deterministic Theoretical Ablation Suite (`Axes 22..25`, 7 levels each).
-pub fn build_theoretical_ablation_suite() -> Vec<AblationScene> {
-    let mut scenes = Vec::with_capacity(28);
-
+/// Canonical Axis 22 requests and labels for both the optical corpus and geometric oracle.
+pub fn axis22_multifold_cases() -> Vec<(SceneReq, String)> {
     // Axis 22: Multi-Crease Origami (2..3 intersecting / oblique C^0 folds + Lambertian shading)
     let orig_qr = encode_str(
         "https://qristal.dev/ablation/axis22-multi-crease-origami",
@@ -1518,6 +1533,7 @@ pub fn build_theoretical_ablation_suite() -> Vec<AblationScene> {
         (36.0, -30.0, 3),
         (42.0, -34.0, 3),
     ];
+    let mut cases = Vec::with_capacity(axis22_folds.len());
     for (idx, &(f1, f2, n_folds)) in axis22_folds.iter().enumerate() {
         let mut creases = vec![
             CreaseFold {
@@ -1553,12 +1569,25 @@ pub fn build_theoretical_ablation_suite() -> Vec<AblationScene> {
             seed: 2200 + idx as u32,
             ..SceneReq::default()
         };
+        cases.push((
+            req,
+            format!("{n_folds}-crease origami ({f1:.0}° / {f2:.0}°) + Lambertian"),
+        ));
+    }
+    cases
+}
+
+/// Builds the 28-scene deterministic Theoretical Ablation Suite (`Axes 22..25`, 7 levels each).
+pub fn build_theoretical_ablation_suite() -> Vec<AblationScene> {
+    let mut scenes = Vec::with_capacity(28);
+
+    for (idx, (req, description)) in axis22_multifold_cases().into_iter().enumerate() {
         let resp = render_scene(&req);
         scenes.push(AblationScene {
             id: format!("ablation-axis22-L{}", idx + 1),
             axis: "axis22_multi_crease_origami",
             level: idx + 1,
-            description: format!("{n_folds}-crease origami ({f1:.0}° / {f2:.0}°) + Lambertian"),
+            description,
             expected_payload: "https://qristal.dev/ablation/axis22-multi-crease-origami".to_owned(),
             width: req.width,
             height: req.height,
@@ -2086,7 +2115,7 @@ pub fn generate_adversarial_negative_gray8(idx: usize) -> (&'static str, usize, 
     }
 }
 
-/// Builds the `v0.4` isometric `RigidSo3` Multi-Crease Origami ablation suite (`Axis 28`).
+/// Builds the four Axis 28 fold cases using the rigid `RigidSo3` hinge model.
 ///
 /// Uses exact 3D `SO(3)` Rodrigues hinge rotations (isometric on every facet, ISO-standard finders)
 /// so multi-fold vision robustness is measured cleanly without `LegacyPiecewiseAffine` stretching

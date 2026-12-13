@@ -88,6 +88,8 @@ pub struct SuiteScore {
     pub total_items: usize,
     pub unreached_items: usize,
     pub expected_instances: usize,
+    /// Predictions on byte-labeled cases that supplied only display text.
+    pub missing_raw_bytes: usize,
     pub matched_instances: usize,
     pub polygon_matched_instances: usize,
     pub duplicate_or_extra_emissions: usize,
@@ -354,19 +356,81 @@ pub fn match_polygons_bipartite(
         }
     }
 
-    edges.sort_by(|a, b| b.0.total_cmp(&a.0));
-    let mut pred_used = vec![false; unique_pred_indices.len()];
-    let mut gt_used = vec![false; gt_polygons.len()];
-    let mut matched = 0usize;
-    for &(_score, u_slot, g_idx) in &edges {
-        if !pred_used[u_slot] && !gt_used[g_idx] {
-            pred_used[u_slot] = true;
-            gt_used[g_idx] = true;
-            matched += 1;
-        }
-    }
+    let matched =
+        optimal_spatial_assignment(unique_pred_indices.len(), gt_polygons.len(), &edges).len();
     let unmatched_unique = unique_pred_indices.len().saturating_sub(matched);
     (matched, duplicate_count + unmatched_unique)
+}
+
+/// Hungarian assignment with zero-weight padding. Each valid edge earns a bonus greater
+/// than the entire possible spatial-score difference between two assignments.
+fn optimal_spatial_assignment(
+    preds: usize,
+    truths: usize,
+    edges: &[(f64, usize, usize)],
+) -> Vec<(usize, usize)> {
+    if edges.is_empty() {
+        return Vec::new();
+    }
+    let n = preds.max(truths);
+    let bonus = 2.0 * (preds.min(truths) + 1) as f64; // spatial scores in [-0.05, 1.15]
+    let mut weights = vec![vec![0.0; n]; n];
+    for &(score, pred, truth) in edges {
+        weights[pred][truth] = bonus + score;
+    }
+    let mut u = vec![0.0; n + 1];
+    let mut v = vec![0.0; n + 1];
+    let mut owner = vec![0; n + 1];
+    let mut previous = vec![0; n + 1];
+    for pred in 1..=n {
+        owner[0] = pred;
+        let mut col = 0;
+        let mut slack = vec![f64::INFINITY; n + 1];
+        let mut used = vec![false; n + 1];
+        loop {
+            used[col] = true;
+            let row = owner[col];
+            let mut next = 0;
+            let mut delta = f64::INFINITY;
+            for j in 1..=n {
+                if used[j] {
+                    continue;
+                }
+                let cost = -weights[row - 1][j - 1] - u[row] - v[j];
+                if cost < slack[j] {
+                    slack[j] = cost;
+                    previous[j] = col;
+                }
+                if slack[j] < delta {
+                    delta = slack[j];
+                    next = j;
+                }
+            }
+            for j in 0..=n {
+                if used[j] {
+                    u[owner[j]] += delta;
+                    v[j] -= delta;
+                } else {
+                    slack[j] -= delta;
+                }
+            }
+            col = next;
+            if owner[col] == 0 {
+                break;
+            }
+        }
+        while col != 0 {
+            let prev = previous[col];
+            owner[col] = owner[prev];
+            col = prev;
+        }
+    }
+    (1..=truths)
+        .filter_map(|col| {
+            let row = owner[col] - 1;
+            (weights[row][col - 1] > 0.0).then_some((row, col - 1))
+        })
+        .collect()
 }
 
 /// Exact one-sided 95% Clopper-Pearson upper confidence bound (in percent `[0, 100]`) for `k` events in `n` trials.
@@ -652,7 +716,11 @@ pub fn grade_engine(
                 let mut had_wrong_payload = false;
 
                 for pred in &non_empty_preds {
-                    let p_bytes: &[u8] = pred.raw_bytes.as_deref().unwrap_or(pred.text.as_bytes());
+                    let Some(p_bytes) = pred.raw_bytes.as_deref() else {
+                        suite_entry.missing_raw_bytes += 1;
+                        cat_entry.missing_raw_bytes += 1;
+                        continue;
+                    };
                     if let Some(slot) = expected_bytes
                         .iter()
                         .enumerate()
@@ -1080,6 +1148,10 @@ impl EngineGradeReport {
 
 fn suite_score_to_json(s: &SuiteScore) -> JsonValue {
     let mut m = BTreeMap::new();
+    m.insert(
+        "missingRawBytes".to_owned(),
+        JsonValue::Number(s.missing_raw_bytes as f64),
+    );
     m.insert(
         "totalItems".to_owned(),
         JsonValue::Number(s.total_items as f64),
@@ -1695,6 +1767,51 @@ mod tests {
     use super::*;
 
     #[test]
+    fn spatial_assignment_matches_an_exhaustive_oracle() {
+        let quad = |x, y| [[x, 0.0], [y, 0.0], [y, 10.0], [x, 10.0]];
+        let preds = [(3.0, 17.0), (11.0, 27.0)].map(|(x, y)| PredictedSymbol {
+            corners: Some(quad(x, y)),
+            text: String::new(),
+            raw_bytes: None,
+        });
+        assert_eq!(
+            match_polygons_bipartite(&preds, &[quad(10.0, 20.0), quad(20.0, 30.0)]),
+            (2, 0)
+        );
+        for mask in 0..512 {
+            let mut edges = Vec::new();
+            for i in 0..9 {
+                if mask & (1 << i) != 0 {
+                    edges.push((((i * 7 + 3) % 9) as f64 / 8.0, i / 3, i % 3));
+                }
+            }
+            let score = |pairs: &[(usize, usize)]| -> (usize, i32) {
+                let mut sum = (0, 0);
+                for &(row, col) in pairs {
+                    if let Some(e) = edges.iter().find(|e| (e.1, e.2) == (row, col)) {
+                        sum.0 += 1;
+                        sum.1 += (e.0 * 8.0) as i32;
+                    }
+                }
+                sum
+            };
+            let mut best = (0, 0);
+            for a in 0..3 {
+                for b in 0..3 {
+                    if a != b {
+                        best = best.max(score(&[(0, a), (1, b), (2, 3 - a - b)]));
+                    }
+                }
+            }
+            assert_eq!(
+                score(&optimal_spatial_assignment(3, 3, &edges)),
+                best,
+                "mask {mask}"
+            );
+        }
+    }
+
+    #[test]
     fn completeness_flags_missing_items_as_unreached_and_never_improves_score() {
         let manifest = vec![
             ManifestItem {
@@ -1924,6 +2041,31 @@ mod tests {
         assert_eq!(rep.cluster_count, 2);
         assert_eq!(rep.cluster_mean_recall_pct, Some(100.0));
         assert!(check_ratchet(&rep, Some(2)).is_empty());
+    }
+
+    #[test]
+    fn text_only_prediction_cannot_establish_byte_equality() {
+        let item = ManifestItem {
+            id: "a".into(),
+            suite: "bytes".into(),
+            category: "simple".into(),
+            cluster_id: None,
+            ground_truth: GroundTruth::ExactPayloadBytesHex(vec![b"abc".to_vec()]),
+        };
+        let predicted = ItemObservation {
+            id: "a".into(),
+            throughput_ms: 1.,
+            isolated_ms: None,
+            symbols: vec![PredictedSymbol {
+                text: "abc".into(),
+                raw_bytes: None,
+                corners: None,
+            }],
+        };
+        let score = grade_engine("test", &[item], &[predicted]);
+        assert_eq!(score.matched_positive_instances, 0);
+        assert_eq!(score.misdecodes, 0);
+        assert_eq!(score.suites["bytes"].missing_raw_bytes, 1);
     }
 
     #[test]

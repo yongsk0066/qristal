@@ -31,13 +31,17 @@ import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 
 const BENCH_DIR = resolve(dirname(fileURLToPath(import.meta.url)));
+const BENCH_VERSION = JSON.parse(readFileSync(join(BENCH_DIR, 'package.json'), 'utf8')).version;
 const REPO_ROOT = resolve(BENCH_DIR, '..');
 
 function parseArgs(argv) {
   const opts = {
+    adaptive: false,
     tier: 'standard', // smoke | regression | standard | full | research
     cacheDir: process.env.QRISTAL_GRAND_CACHE || join(BENCH_DIR, '.cache', 'grand'),
     outPath: null,
+    wasmFile: null,
+    includeExploratoryPayloads: false,
     workers: Math.max(2, Math.min(cpus().length, 8)),
     laddersSeeds: null, // default: 8 in standard (1,352 imgs across all 17 factors), 80 in full/research (all 13,520)
     fprCount: null, // default: 512 in smoke, 10000 in standard, 25000 in full, 100000 in research
@@ -48,7 +52,10 @@ function parseArgs(argv) {
     const a = argv[i];
     if (a === '--tier') opts.tier = argv[++i];
     else if (a === '--cache-dir') opts.cacheDir = resolve(argv[++i]);
+    else if (a === '--adaptive-lattice') opts.adaptive = true;
     else if (a === '--out') opts.outPath = resolve(argv[++i]);
+    else if (a === '--wasm-file') opts.wasmFile = resolve(argv[++i]);
+    else if (a === '--include-exploratory-payloads') opts.includeExploratoryPayloads = true;
     else if (a === '--workers') opts.workers = Math.max(1, Number(argv[++i]));
     else if (a === '--ladders-seeds') opts.laddersSeeds = Math.max(0, Math.min(80, Number(argv[++i])));
     else if (a === '--fpr-count') opts.fprCount = Math.max(0, Number(argv[++i]));
@@ -72,8 +79,11 @@ function parseArgs(argv) {
             ? 25_000
             : 100_000;
   }
+  if (opts.wasmFile && opts.tier !== 'regression') {
+    throw new Error('--wasm-file is only used by --tier regression.');
+  }
   if (!opts.outPath) {
-    opts.outPath = join(BENCH_DIR, 'baselines', `grand-${opts.tier}-report.json`);
+    opts.outPath = join(BENCH_DIR, '.cache', 'reports', `grand-${opts.tier}-report.json`);
   }
   return opts;
 }
@@ -122,7 +132,7 @@ async function fetchWithRetry(url, retries = 4) {
   for (let attempt = 0; attempt <= retries; attempt++) {
     try {
       const res = await fetch(url, {
-        headers: { 'User-Agent': 'qristal-grand-bench/0.3' },
+        headers: { 'User-Agent': `qristal-grand-bench/${BENCH_VERSION}` },
       });
       if (!res.ok) {
         throw new Error(`HTTP ${res.status} for ${url}`);
@@ -539,141 +549,48 @@ async function ensureQsdLaddersShard(cacheDir, lockEntry, numSeeds, seenSha256) 
  * Ingests `devmandan/qr-dn1.0` test split (`25` clean `source_qr` targets + `750 x 3 = 2,250` real
  * screen-camera watermarked test images: `extracted_one`, `extracted_voted`, `extracted_quad`).
  */
-async function ensureQrDn10TestShard(cacheDir, lockEntry, benchBin, sharp, seenSha256) {
+async function ensureQrDn10TestShard(cacheDir, lockEntry, seenSha256) {
   const dir = join(cacheDir, 'qr-dn1.0');
   mkdirSync(dir, { recursive: true });
   const shardPath = join(dir, 'qrdn10-test.qrs3');
   const idxPath = join(dir, 'qrdn10-test.index.json');
 
+  const targetsFile = join(BENCH_DIR, 'qrdn10-test-targets.json');
+  const targetsDigest = sha256Hex(readFileSync(targetsFile));
+  if (targetsDigest !== lockEntry.targetManifestSha256) throw new Error('QR-DN target manifest digest mismatch');
+  const lockDigest = sha256Hex(Buffer.from(JSON.stringify(lockEntry)));
+  const expectedEntries = lockEntry.testAlignedRows * lockEntry.evaluatedViews.length;
   if (existsSync(shardPath) && existsSync(idxPath)) {
     const idx = JSON.parse(readFileSync(idxPath, 'utf8'));
-    if (idx.revisionPrefix === lockEntry.revisionPrefix && idx.entries?.length === 2250) {
+    if (idx.lockSha256 === lockDigest && idx.entries?.length === expectedEntries &&
+        idx.entriesSha256 === sha256Hex(Buffer.from(JSON.stringify(idx.entries))) &&
+        idx.shardSha256 === sha256Hex(readFileSync(shardPath))) {
       for (const e of idx.entries) seenSha256.add(e.sha256);
       return { shardPath, index: idx };
     }
   }
-
-  console.error('[grand/ingest] Downloading QR-DN1.0 test Parquet shards (~375 MB)...');
-  const pFiles = [
-    ['source_test.parquet', `https://huggingface.co/datasets/${lockEntry.repo}/resolve/main/data/source_qr/test.parquet`],
-    ['aligned_0.parquet', `https://huggingface.co/datasets/${lockEntry.repo}/resolve/main/data/aligned/test-00000-of-00002.parquet`],
-    ['aligned_1.parquet', `https://huggingface.co/datasets/${lockEntry.repo}/resolve/main/data/aligned/test-00001-of-00002.parquet`],
-  ];
-  for (const [fname, url] of pFiles) {
-    const dst = join(dir, fname);
-    if (!existsSync(dst)) {
-      writeFileSync(dst, await fetchWithRetry(url));
-    }
+  const upstream = `https://huggingface.co/datasets/${lockEntry.repo}/resolve/${lockEntry.revision}/data`;
+  for (const [name, path] of [
+    ['source_test.parquet', 'source_qr/test.parquet'],
+    ['aligned_0.parquet', 'aligned/test-00000-of-00002.parquet'],
+    ['aligned_1.parquet', 'aligned/test-00001-of-00002.parquet'],
+  ]) {
+    const dst = join(dir, name);
+    if (!existsSync(dst)) writeFileSync(dst, await fetchWithRetry(`${upstream}/${path}`));
+    if (sha256Hex(readFileSync(dst)) !== lockEntry.parquetSha256[name]) throw new Error(`QR-DN digest mismatch for ${name}`);
   }
-
-  // Unpack lossless JPEGs from Parquet into `.qrs3` + temporary clean target blob using `uv run --with pyarrow`
-  const srcBlobPath = join(dir, 'source_qr_test.bin');
-  const srcMetaPath = join(dir, 'source_qr_test.json');
-  const rawIdxPath = join(dir, 'qrdn10-raw.json');
-  const pyUnpack = `
-import hashlib, json, sys
-import pyarrow.parquet as pq
-
-d = sys.argv[1]
-src_t = pq.read_table(f"{d}/source_test.parquet")
-src_meta = []
-with open(f"{d}/source_qr_test.bin", "wb") as f_src:
-    off = 0
-    for i in range(src_t.num_rows):
-        img = src_t["image"][i].as_py()["bytes"]
-        stem = src_t["stem"][i].as_py()
-        f_src.write(img)
-        src_meta.append({"row": i, "stem": stem, "offset": off, "length": len(img)})
-        off += len(img)
-with open(f"{d}/source_qr_test.json", "w") as f:
-    json.dump(src_meta, f)
-
-entries = []
-with open(f"{d}/qrdn10-test.qrs3", "wb") as f_out:
-    off = 0
-    row_global = 0
-    for p_name in ["aligned_0.parquet", "aligned_1.parquet"]:
-        t = pq.read_table(f"{d}/{p_name}")
-        for r in range(t.num_rows):
-            sid = t["sample_id"][r].as_py()
-            src_idx = row_global // 30
-            for view_col in ["extracted_one", "extracted_voted", "extracted_quad"]:
-                jb = t[view_col][r].as_py()["bytes"]
-                sha = hashlib.sha256(jb).hexdigest()
-                f_out.write(jb)
-                entries.append({
-                    "id": f"qrdn10:{view_col}:{sid}",
-                    "view": view_col,
-                    "sampleId": sid,
-                    "srcClusterIdx": src_idx,
-                    "offset": off,
-                    "length": len(jb),
-                    "sha256": sha,
-                })
-                off += len(jb)
-            row_global += 1
-with open(f"{d}/qrdn10-raw.json", "w") as f:
-    json.dump({"totalBytes": off, "entries": entries}, f)
-`;
-  execFileSync('uv', ['run', '--quiet', '--with', 'pyarrow', 'python3', '-c', pyUnpack, dir], {
-    stdio: 'inherit',
-  });
-
-  // Establish ground-truth payloads for the 25 clean `source_qr` test codes and lock them!
-  const srcMeta = JSON.parse(readFileSync(srcMetaPath, 'utf8'));
-  const srcBlob = readFileSync(srcBlobPath);
-  const pool = new Qrb3DaemonPool(benchBin, 0, 2);
-  const srcFrames = await Promise.all(
-    srcMeta.map(async (m) => {
-      const slice = srcBlob.subarray(m.offset, m.offset + m.length);
-      const { data, info } = await sharp(slice).greyscale().raw().toBuffer({ resolveWithObject: true });
-      return { id: `src:${m.row}`, width: info.width, height: info.height, maxSymbols: 1, pixFmt: 0, pixels: data };
-    }),
-  );
-  const decodedSrc = await pool.evaluateFrames(srcFrames);
-  await pool.close();
-
-  const clusterPayloads = new Map();
-  for (let i = 0; i < srcMeta.length; i++) {
-    const syms = decodedSrc[i].symbols || [];
-    if (syms.length !== 1 || !syms[0].text) {
-      throw new Error(`Failed decoding clean QR-DN1.0 source_qr target row ${i} (${srcMeta[i].stem})`);
-    }
-    clusterPayloads.set(i, { stem: srcMeta[i].stem, payload: syms[0].text });
-  }
-
-  const rawIdx = JSON.parse(readFileSync(rawIdxPath, 'utf8'));
-  const entries = [];
-  for (const e of rawIdx.entries) {
-    seenSha256.add(e.sha256);
-    const cl = clusterPayloads.get(e.srcClusterIdx);
-    entries.push({
-      id: e.id,
-      suite: 'qr-dn1.0',
-      category: e.view,
-      clusterId: `qrdn10:${e.srcClusterIdx}:${cl.stem}`,
-      kind: 'exact_payloads',
-      expectedPayloads: [cl.payload],
-      offset: e.offset,
-      length: e.length,
-      sha256: e.sha256,
-    });
-  }
-
-  for (const tmp of [srcBlobPath, srcMetaPath, rawIdxPath]) {
-    if (existsSync(tmp)) unlinkSync(tmp);
-  }
-
+  execFileSync('uv', ['run', '--quiet', '--with', 'pyarrow', 'python3', join(BENCH_DIR, 'unpack-qrdn.py'),
+    dir, targetsFile, JSON.stringify(lockEntry)], {stdio: 'inherit'});
+  const raw = JSON.parse(readFileSync(join(dir, 'qrdn10-raw.json'), 'utf8'));
   const index = {
-    schemaVersion: 1,
-    suiteId: 'qr-dn1.0',
-    revisionPrefix: lockEntry.revisionPrefix,
-    shardSha256: sha256Hex(readFileSync(shardPath)),
-    totalBytes: rawIdx.totalBytes,
-    sourcePayloadsSha256: sha256Hex(Buffer.from(JSON.stringify([...clusterPayloads.entries()]))),
-    entries,
+    schemaVersion: 2, suiteId: 'qr-dn1.0', revisionPrefix: lockEntry.revisionPrefix,
+    lockSha256: lockDigest, sourcePayloadsSha256: targetsDigest,
+    entriesSha256: sha256Hex(Buffer.from(JSON.stringify(raw.entries))),
+    shardSha256: sha256Hex(readFileSync(shardPath)), ...raw,
   };
   writeFileSync(idxPath, `${JSON.stringify(index, null, 2)}\n`);
+  unlinkSync(join(dir, 'qrdn10-raw.json'));
+  for (const e of index.entries) seenSha256.add(e.sha256);
   return { shardPath, index };
 }
 
@@ -762,9 +679,12 @@ async function evaluateShardStreaming(shardPath, tasks, sharp, pool, label) {
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
   if (opts.tier === 'regression') {
-    execFileSync(process.execPath, [join(BENCH_DIR, 'run-arena.mjs'), '--out', opts.outPath], {
-      stdio: 'inherit',
-    });
+    const args = [join(BENCH_DIR, 'run-arena.mjs'), '--out', opts.outPath, '--workers', String(opts.workers)];
+    // The default Grand and Arena caches have different layouts.
+    if (process.argv.slice(2).includes('--cache-dir')) args.push('--cache-dir', opts.cacheDir);
+    if (opts.adaptive) args.push('--adaptive-lattice');
+    if (opts.wasmFile) args.push('--wasm-file', opts.wasmFile);
+    execFileSync(process.execPath, args, { stdio: 'inherit' });
     return;
   }
 
@@ -777,12 +697,16 @@ async function main() {
   );
   if (!opts.skipBuild || !existsSync(benchBin)) {
     console.error('[grand] Building release qristal-bench...');
-    execFileSync('cargo', ['build', '--manifest-path', join(BENCH_DIR, 'Cargo.toml'), '--release'], {
+    execFileSync('cargo', ['build', '--locked', '--manifest-path', join(BENCH_DIR, 'Cargo.toml'), '--release', ...(opts.adaptive ? ['--features', 'qristal-bench/adaptive-lattice'] : [])], {
       stdio: 'inherit',
     });
   }
 
   const tmpId = `${process.pid}-${Date.now()}`;
+  const observationPolicy = execFileSync(benchBin, ['observation-policy'], { encoding: 'utf8' }).trim().toLowerCase();
+  if (observationPolicy !== (opts.adaptive ? 'adaptive' : 'analytic')) {
+    throw new Error('Requested policy differs from qristal-bench. Rebuild with matching features.');
+  }
   const tmpAblPath = join(tmpdir(), `qristal-grand-abl-${tmpId}.json`);
   const tmpFprPath = join(tmpdir(), `qristal-grand-fpr-${tmpId}.json`);
 
@@ -853,8 +777,6 @@ async function main() {
     const qrDn10 = await ensureQrDn10TestShard(
       opts.cacheDir,
       lock.datasets.qr_dn1_0,
-      benchBin,
-      sharp,
       seenSha256,
     );
 
@@ -1050,7 +972,9 @@ async function main() {
           if (r && r.symbols && r.symbols.length > 0) {
             brokenDiscoveries.push({
               id: e.id,
-              symbols: r.symbols,
+              symbols: opts.includeExploratoryPayloads
+                ? r.symbols
+                : r.symbols.map(({ channel, corners }) => ({ channel, corners })),
             });
           }
         }
@@ -1058,6 +982,8 @@ async function main() {
 
       const wallSeconds = Math.round(((performance.now() - tStart) / 1000) * 100) / 100;
       const finalDoc = {
+        benchmarkVersion: BENCH_VERSION,
+        observationPolicy,
         schemaVersion: 1,
         tier: opts.tier,
         deadlineMs: opts.deadlineMs,

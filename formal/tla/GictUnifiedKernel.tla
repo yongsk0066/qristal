@@ -1,5 +1,5 @@
 ------------------------ MODULE GictUnifiedKernel ------------------------
-EXTENDS Integers, FiniteSets
+EXTENDS ObservedWord
 
 (*
  * TLA+ Formal Specification of the Unified GASI + GICT Single-Kernel Protocol
@@ -26,12 +26,12 @@ TotalParityBits == 128
 VARIABLES
   ledgerSpent,          \* Atomic shared frame ledger mass in 0..MaxLedgerBudget
   wPhase,               \* "Init" | "Tier1Topo" | "Tier2Unpinned" | "Done"
-  wTruthQr,             \* Authentic QR vs non-QR / BCH-shell impostor
+  scenes,             \* Authentic QR vs non-QR / BCH-shell impostor
   wPhaseAViable,        \* TRUE iff deterministic Phase-A multi-block scan has <= max_rescues
   wExactAliasZeroT1,    \* TRUE iff exact rank(F N_{K,Tier1}) == 0
   wExactAliasZeroT2,    \* TRUE iff exact rank(F N_{K,Tier2}) == 0 (implies T1 when T1 \subseteq T2)
-  wTopoSound,           \* TRUE iff heuristic T1/T2 satisfies T z* = b
-  wTopoConsistentWrong, \* TRUE iff ~wTopoSound yet Tier-1 quotient happens to be algebraically consistent!
+  wTopoAvailable,           \* A topological candidate was proposed
+  wTopoConsistentWrong, \* An alternative shift changes the proposed bit
   wOptSep,              \* TRUE iff Walsh-Quotient optical distance d_opt > 2 * eta
   wDistLbOk,            \* TRUE iff punctured distance lower bound d_G_lb > 2 * t_extra
   wPreRejected,         \* TRUE iff deterministically rejected in Phase A (0 ledger burn!)
@@ -41,8 +41,8 @@ VARIABLES
   wOutcome              \* "Pending" | "Rejected" | "DecodedUnique" | "Misdecoded"
 
 vars == <<
-  ledgerSpent, wPhase, wTruthQr, wPhaseAViable, wExactAliasZeroT1,
-  wExactAliasZeroT2, wTopoSound, wTopoConsistentWrong, wOptSep, wDistLbOk,
+  ledgerSpent, wPhase, scenes, wPhaseAViable, wExactAliasZeroT1,
+  wExactAliasZeroT2, wTopoAvailable, wTopoConsistentWrong, wOptSep, wDistLbOk,
   wPreRejected, wChargedThisTask, wCertifiedDual, wParityTuple, wOutcome
 >>
 
@@ -52,13 +52,13 @@ TrialCost(tier1, aliasZero) ==
 Init ==
   /\ ledgerSpent = 0
   /\ wPhase = [w \in Workers |-> "Init"]
-  /\ wTruthQr \in [Workers -> BOOLEAN]
+  /\ scenes \in [Workers -> Scenes]
   /\ wPhaseAViable \in [Workers -> BOOLEAN]
   /\ wExactAliasZeroT2 \in [Workers -> BOOLEAN]
   \* Adding linear constraints T shrinks K (K_T1 \subseteq K_T2), so rank(F N_{K,T2})=0 => rank(F N_{K,T1})=0!
   /\ wExactAliasZeroT1 \in [Workers -> BOOLEAN]
   /\ \A w \in Workers : wExactAliasZeroT2[w] => wExactAliasZeroT1[w]
-  /\ wTopoSound \in [Workers -> BOOLEAN]
+  /\ wTopoAvailable \in [Workers -> BOOLEAN]
   /\ wTopoConsistentWrong \in [Workers -> BOOLEAN]
   /\ wOptSep \in [Workers -> BOOLEAN]
   /\ wDistLbOk \in [Workers -> BOOLEAN]
@@ -77,20 +77,22 @@ RunPhaseAPreScreen(w) ==
        /\ wPhase' = [wPhase EXCEPT ![w] = "Done"]
        /\ wPreRejected' = [wPreRejected EXCEPT ![w] = TRUE]
        /\ wOutcome' = [wOutcome EXCEPT ![w] = "Rejected"]
-       /\ UNCHANGED <<ledgerSpent, wTruthQr, wPhaseAViable, wExactAliasZeroT1,
-                      wExactAliasZeroT2, wTopoSound, wTopoConsistentWrong, wOptSep,
+       /\ UNCHANGED <<ledgerSpent, scenes, wPhaseAViable, wExactAliasZeroT1,
+                      wExactAliasZeroT2, wTopoAvailable, wTopoConsistentWrong, wOptSep,
                       wDistLbOk, wChargedThisTask, wCertifiedDual, wParityTuple>>
      ELSE
        /\ wPhase' = [wPhase EXCEPT ![w] = "Tier1Topo"]
-       /\ UNCHANGED <<ledgerSpent, wTruthQr, wPhaseAViable, wExactAliasZeroT1,
-                      wExactAliasZeroT2, wTopoSound, wTopoConsistentWrong, wOptSep,
+       /\ UNCHANGED <<ledgerSpent, scenes, wPhaseAViable, wExactAliasZeroT1,
+                      wExactAliasZeroT2, wTopoAvailable, wTopoConsistentWrong, wOptSep,
                       wDistLbOk, wPreRejected, wChargedThisTask, wCertifiedDual,
                       wParityTuple, wOutcome>>
 
 \* Step 2: Tier-1 Constrained Solve (with heuristic T1 anchor pins + T2 smooth edges).
-\* Even if `~wTopoSound /\ wTopoConsistentWrong` (quotient consistent on a wrong branch!),
+\* Even if `~wTopoAvailable /\ wTopoConsistentWrong` (quotient consistent on a wrong branch!),
 \* downstream full-block GF(256) syndrome + optical anchor (`>= 0.76`) + ISO MDL grammar
 \* rejects the wrong branch and transitions cleanly to `Tier2Unpinned`!
+Proposal(y, flip) == IF flip THEN 1 - y[1] ELSE y[1]
+
 RunTier1TopoSolve(w) ==
   /\ wPhase[w] = "Tier1Topo"
   /\ LET cost == TrialCost(TRUE, wExactAliasZeroT1[w])
@@ -103,25 +105,25 @@ RunTier1TopoSolve(w) ==
        THEN
          /\ wPhase' = [wPhase EXCEPT ![w] = "Done"]
          /\ wOutcome' = [wOutcome EXCEPT ![w] = "Rejected"]
-         /\ UNCHANGED <<ledgerSpent, wTruthQr, wPhaseAViable, wExactAliasZeroT1,
-                        wExactAliasZeroT2, wTopoSound, wTopoConsistentWrong, wOptSep,
+         /\ UNCHANGED <<ledgerSpent, scenes, wPhaseAViable, wExactAliasZeroT1,
+                        wExactAliasZeroT2, wTopoAvailable, wTopoConsistentWrong, wOptSep,
                         wDistLbOk, wPreRejected, wChargedThisTask, wCertifiedDual,
                         wParityTuple>>
        ELSE
          /\ ledgerSpent' = ledgerSpent + cost
          /\ wChargedThisTask' = [wChargedThisTask EXCEPT ![w] = @ + cost]
-         /\ IF wTruthQr[w] /\ wTopoSound[w] /\ canIdentifyCodeword
+         /\ IF wTopoAvailable[w] /\ canIdentifyCodeword /\ Matches(scenes[w].seen, Proposal(scenes[w].seen, wTopoConsistentWrong[w]))
             THEN
               /\ wPhase' = [wPhase EXCEPT ![w] = "Done"]
               /\ wParityTuple' = [wParityTuple EXCEPT ![w] = <<re, rg, rv>>]
               /\ wCertifiedDual' = [wCertifiedDual EXCEPT ![w] = (wDistLbOk[w] \/ wOptSep[w])]
-              /\ wOutcome' = [wOutcome EXCEPT ![w] = "DecodedUnique"]
+              /\ wOutcome' = [wOutcome EXCEPT ![w] = Monitor(scenes[w], Proposal(scenes[w].seen, wTopoConsistentWrong[w]), "DecodedUnique")]
             ELSE
               \* Covers BOTH inconsistent T AND consistent-but-wrong T (`wTopoConsistentWrong`)!
               /\ wPhase' = [wPhase EXCEPT ![w] = "Tier2Unpinned"]
               /\ UNCHANGED <<wCertifiedDual, wParityTuple, wOutcome>>
-         /\ UNCHANGED <<wTruthQr, wPhaseAViable, wExactAliasZeroT1, wExactAliasZeroT2,
-                        wTopoSound, wTopoConsistentWrong, wOptSep, wDistLbOk, wPreRejected>>
+         /\ UNCHANGED <<scenes, wPhaseAViable, wExactAliasZeroT1, wExactAliasZeroT2,
+                        wTopoAvailable, wTopoConsistentWrong, wOptSep, wDistLbOk, wPreRejected>>
 
 \* Step 3: Tier-2 Unpinned & Unconstrained `global_q` Fallback (recovers prior to T1/T2!)
 RunTier2UnpinnedFallback(w) ==
@@ -136,24 +138,24 @@ RunTier2UnpinnedFallback(w) ==
        THEN
          /\ wPhase' = [wPhase EXCEPT ![w] = "Done"]
          /\ wOutcome' = [wOutcome EXCEPT ![w] = "Rejected"]
-         /\ UNCHANGED <<ledgerSpent, wTruthQr, wPhaseAViable, wExactAliasZeroT1,
-                        wExactAliasZeroT2, wTopoSound, wTopoConsistentWrong, wOptSep,
+         /\ UNCHANGED <<ledgerSpent, scenes, wPhaseAViable, wExactAliasZeroT1,
+                        wExactAliasZeroT2, wTopoAvailable, wTopoConsistentWrong, wOptSep,
                         wDistLbOk, wPreRejected, wChargedThisTask, wCertifiedDual,
                         wParityTuple>>
        ELSE
          /\ ledgerSpent' = ledgerSpent + cost
          /\ wChargedThisTask' = [wChargedThisTask EXCEPT ![w] = @ + cost]
          /\ wPhase' = [wPhase EXCEPT ![w] = "Done"]
-         /\ IF wTruthQr[w]
+         /\ IF Matches(scenes[w].seen, Recovery(scenes[w].seen))
             THEN
               /\ wParityTuple' = [wParityTuple EXCEPT ![w] = <<re, rg, rv>>]
               /\ wCertifiedDual' = [wCertifiedDual EXCEPT ![w] = (wDistLbOk[w] \/ wOptSep[w])]
-              /\ wOutcome' = [wOutcome EXCEPT ![w] = "DecodedUnique"]
+              /\ wOutcome' = [wOutcome EXCEPT ![w] = Monitor(scenes[w], Recovery(scenes[w].seen), "DecodedUnique")]
             ELSE
               /\ wOutcome' = [wOutcome EXCEPT ![w] = "Rejected"]
               /\ UNCHANGED <<wCertifiedDual, wParityTuple>>
-         /\ UNCHANGED <<wTruthQr, wPhaseAViable, wExactAliasZeroT1, wExactAliasZeroT2,
-                        wTopoSound, wTopoConsistentWrong, wOptSep, wDistLbOk, wPreRejected>>
+         /\ UNCHANGED <<scenes, wPhaseAViable, wExactAliasZeroT1, wExactAliasZeroT2,
+                        wTopoAvailable, wTopoConsistentWrong, wOptSep, wDistLbOk, wPreRejected>>
 
 AllDoneStutter ==
   /\ \A w \in Workers : wPhase[w] = "Done"
@@ -187,17 +189,17 @@ NoSilentAliasMisdecode ==
   \A w \in Workers :
     /\ wOutcome[w] /= "Misdecoded"
     /\ (wOutcome[w] = "DecodedUnique") =>
-         /\ wTruthQr[w]
-         /\ ((wTopoSound[w] /\ wExactAliasZeroT1[w]) \/ wExactAliasZeroT2[w] \/ wOptSep[w])
+         /\ scenes[w].actual \in {0,1}
+         /\ ((wTopoAvailable[w] /\ wExactAliasZeroT1[w]) \/ wExactAliasZeroT2[w] \/ wOptSep[w])
     /\ wCertifiedDual[w] => (wOutcome[w] = "DecodedUnique" /\ (wDistLbOk[w] \/ wOptSep[w]))
 
-\* Even when `wDistLbOk = FALSE` (slack lower bound!) AND `wTopoSound = FALSE` AND
+\* Even when `wDistLbOk = FALSE` (slack lower bound!) AND `wTopoAvailable = FALSE` AND
 \* `wTopoConsistentWrong = TRUE` (consistent-but-wrong T1/T2!), an authentic QR with
 \* `rank(F N_{K,T2}) = 0` (`wExactAliasZeroT2 = TRUE`) STILL recovers uniquely via Tier-2!
 GaugeInvarianceAndSoftFallbackSafe ==
   \A w \in Workers :
     (wPhase[w] = "Done"
-     /\ wTruthQr[w]
+     /\ scenes[w].actual \in {0,1}
      /\ wPhaseAViable[w]
      /\ wExactAliasZeroT2[w]
      /\ ledgerSpent + 2 <= MaxLedgerBudget) =>

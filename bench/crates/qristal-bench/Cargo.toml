@@ -1,5 +1,6 @@
 [package]
 name = "qristal-bench"
+default-run = "qristal-bench"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,8 +9,13 @@ publish.workspace = true
 description = "Zero-dependency objective grader, in-memory RGBA8 streaming evaluator, and ablation harness for qristal"
 
 [dependencies]
-qristal-trace = { path = "../../../crates/qristal-trace" }
-qristal-hal = { path = "../../../crates/qristal-hal" }
-qristal-codec = { path = "../../../crates/qristal-codec" }
-qristal-vision = { path = "../../../crates/qristal-vision" }
-qristal-sim = { path = "../qristal-sim" }
+qristal-trace = { path = "../../../crates/qristal-trace", version = "0.5.0" }
+qristal-hal = { path = "../../../crates/qristal-hal", version = "0.5.0" }
+qristal-codec = { path = "../../../crates/qristal-codec", version = "0.5.0" }
+qristal-vision = { path = "../../../crates/qristal-vision", version = "0.5.0" }
+qristal-sim = { path = "../qristal-sim", version = "0.5.0" }
+
+[features]
+action-clock = ["qristal-hal/action-clock"]
+adaptive-lattice = ["learned-lattice"]
+learned-lattice = ["qristal-vision/learned-lattice"]

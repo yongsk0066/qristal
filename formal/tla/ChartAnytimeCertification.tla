@@ -1,5 +1,5 @@
 -------------------- MODULE ChartAnytimeCertification --------------------
-EXTENDS Integers, FiniteSets
+EXTENDS ObservedWord
 
 (*
  * TLA+ Formal Specification of the v0.4 Unified `Lattice-CHART-GICT` Anytime Scheduler
@@ -20,7 +20,7 @@ VARIABLES
   triedLatticeChart,    \* Cycle-free monotonic guard ensuring Rung4 runs at most once per pose
   pdeWarmSeeded,        \* TRUE if Rung4 CHART handed a 33x33 control-grid warm start to Rung3 PDE
   dualPersistencyCert,  \* TRUE if Graph-TV KKT dual slack certified persistent lattice vertices
-  truthQr,              \* Authentic QR vs non-QR / impostor frame
+  scene,              \* Authentic QR vs non-QR / impostor frame
   uniqueCodeword,       \* TRUE if codeword survivorship is unique (exact rank(F N_K)=0 or optical separation)
   sharpThreeQuad,       \* TRUE if pose is sharp 3-quad (triggers Rung1 -> Rung4 Smith's Rule escalation)
   canDecodeRung0,       \* TRUE if flat homography suffices
@@ -33,7 +33,7 @@ VARIABLES
 
 vars == <<
   phase, clockUs, ledgerSpent, abortRequested, abortObserved, triedLatticeChart,
-  pdeWarmSeeded, dualPersistencyCert, truthQr, uniqueCodeword, sharpThreeQuad,
+  pdeWarmSeeded, dualPersistencyCert, scene, uniqueCodeword, sharpThreeQuad,
   canDecodeRung0, canDecodeTree, canDecodeChart, canDecodeJoin, canDecodePde,
   stepsExecuted, outcome
 >>
@@ -54,7 +54,7 @@ Init ==
   /\ triedLatticeChart = FALSE
   /\ pdeWarmSeeded = FALSE
   /\ dualPersistencyCert = FALSE
-  /\ truthQr \in BOOLEAN
+  /\ scene \in Scenes
   /\ uniqueCodeword \in BOOLEAN
   /\ sharpThreeQuad \in BOOLEAN
   /\ canDecodeRung0 \in BOOLEAN
@@ -72,7 +72,7 @@ ExternalRequestAbort ==
   /\ abortRequested' = TRUE
   /\ UNCHANGED <<
        phase, clockUs, ledgerSpent, abortObserved, triedLatticeChart,
-       pdeWarmSeeded, dualPersistencyCert, truthQr, uniqueCodeword, sharpThreeQuad,
+       pdeWarmSeeded, dualPersistencyCert, scene, uniqueCodeword, sharpThreeQuad,
        canDecodeRung0, canDecodeTree, canDecodeChart, canDecodeJoin, canDecodePde,
        stepsExecuted, outcome
      >>
@@ -87,7 +87,7 @@ StopOnAbortOrDeadline ==
   /\ stepsExecuted' = stepsExecuted + 1
   /\ UNCHANGED <<
        clockUs, ledgerSpent, abortRequested, triedLatticeChart,
-       pdeWarmSeeded, dualPersistencyCert, truthQr, uniqueCodeword, sharpThreeQuad,
+       pdeWarmSeeded, dualPersistencyCert, scene, uniqueCodeword, sharpThreeQuad,
        canDecodeRung0, canDecodeTree, canDecodeChart, canDecodeJoin, canDecodePde
      >>
 
@@ -97,18 +97,18 @@ StepRung0 ==
   /\ clockUs < MaxDeadlineUs
   /\ clockUs' = clockUs + 1
   /\ stepsExecuted' = stepsExecuted + 1
-  /\ IF truthQr /\ uniqueCodeword /\ canDecodeRung0 /\ ledgerSpent + 1 <= MaxLedgerBudget
+  /\ IF Matches(scene.seen, scene.seen[1]) /\ uniqueCodeword /\ canDecodeRung0 /\ ledgerSpent + 1 <= MaxLedgerBudget
      THEN
        /\ ledgerSpent' = ledgerSpent + 1
        /\ phase' = "Done"
-       /\ outcome' = "DecodedCertified"
+       /\ outcome' = Monitor(scene, scene.seen[1], "DecodedCertified")
      ELSE
        /\ ledgerSpent' = IF ledgerSpent + 1 <= MaxLedgerBudget THEN ledgerSpent + 1 ELSE ledgerSpent
        /\ phase' = "Rung1"
        /\ UNCHANGED outcome
   /\ UNCHANGED <<
        abortRequested, abortObserved, triedLatticeChart, pdeWarmSeeded,
-       dualPersistencyCert, truthQr, uniqueCodeword, sharpThreeQuad,
+       dualPersistencyCert, scene, uniqueCodeword, sharpThreeQuad,
        canDecodeRung0, canDecodeTree, canDecodeChart, canDecodeJoin, canDecodePde
      >>
 
@@ -128,7 +128,7 @@ StepRung1 ==
        /\ UNCHANGED triedLatticeChart
   /\ UNCHANGED <<
        ledgerSpent, abortRequested, abortObserved, pdeWarmSeeded,
-       dualPersistencyCert, truthQr, uniqueCodeword, sharpThreeQuad,
+       dualPersistencyCert, scene, uniqueCodeword, sharpThreeQuad,
        canDecodeRung0, canDecodeTree, canDecodeChart, canDecodeJoin, canDecodePde,
        outcome
      >>
@@ -146,16 +146,16 @@ StepRung4Tree ==
        /\ UNCHANGED ledgerSpent
      ELSE
        /\ ledgerSpent' = ledgerSpent + 1
-       /\ IF truthQr /\ uniqueCodeword /\ canDecodeTree
+       /\ IF Matches(scene.seen, scene.seen[1]) /\ uniqueCodeword /\ canDecodeTree
           THEN
             /\ phase' = "Done"
-            /\ outcome' = "DecodedCertified"
+            /\ outcome' = Monitor(scene, scene.seen[1], "DecodedCertified")
           ELSE
             /\ phase' = "Rung4MinCut"
             /\ UNCHANGED outcome
   /\ UNCHANGED <<
        abortRequested, abortObserved, triedLatticeChart, pdeWarmSeeded,
-       dualPersistencyCert, truthQr, uniqueCodeword, sharpThreeQuad,
+       dualPersistencyCert, scene, uniqueCodeword, sharpThreeQuad,
        canDecodeRung0, canDecodeTree, canDecodeChart, canDecodeJoin, canDecodePde
      >>
 
@@ -169,7 +169,7 @@ StepRung4MinCut ==
   /\ phase' = "Rung4Chart"
   /\ UNCHANGED <<
        ledgerSpent, abortRequested, abortObserved, triedLatticeChart,
-       pdeWarmSeeded, truthQr, uniqueCodeword, sharpThreeQuad,
+       pdeWarmSeeded, scene, uniqueCodeword, sharpThreeQuad,
        canDecodeRung0, canDecodeTree, canDecodeChart, canDecodeJoin, canDecodePde,
        outcome
      >>
@@ -187,10 +187,10 @@ StepRung4Chart ==
        /\ UNCHANGED <<ledgerSpent, pdeWarmSeeded>>
      ELSE
        /\ ledgerSpent' = ledgerSpent + 2
-       /\ IF truthQr /\ uniqueCodeword /\ canDecodeChart
+       /\ IF Matches(scene.seen, scene.seen[1]) /\ uniqueCodeword /\ canDecodeChart
           THEN
             /\ phase' = "Done"
-            /\ outcome' = "DecodedCertified"
+            /\ outcome' = Monitor(scene, scene.seen[1], "DecodedCertified")
             /\ UNCHANGED pdeWarmSeeded
           ELSE
             /\ phase' = "Rung4Join"
@@ -198,7 +198,7 @@ StepRung4Chart ==
             /\ UNCHANGED outcome
   /\ UNCHANGED <<
        abortRequested, abortObserved, triedLatticeChart, dualPersistencyCert,
-       truthQr, uniqueCodeword, sharpThreeQuad,
+       scene, uniqueCodeword, sharpThreeQuad,
        canDecodeRung0, canDecodeTree, canDecodeChart, canDecodeJoin, canDecodePde
      >>
 
@@ -215,16 +215,16 @@ StepRung4Join ==
        /\ UNCHANGED ledgerSpent
      ELSE
        /\ ledgerSpent' = ledgerSpent + 2
-       /\ IF truthQr /\ uniqueCodeword /\ canDecodeJoin
+       /\ IF Matches(scene.seen, scene.seen[1]) /\ uniqueCodeword /\ canDecodeJoin
           THEN
             /\ phase' = "Done"
-            /\ outcome' = "DecodedCertified"
+            /\ outcome' = Monitor(scene, scene.seen[1], "DecodedCertified")
           ELSE
             /\ phase' = IF sharpThreeQuad THEN "Rung2Deblur" ELSE "Rung3Pde"
             /\ UNCHANGED outcome
   /\ UNCHANGED <<
        abortRequested, abortObserved, triedLatticeChart, pdeWarmSeeded,
-       dualPersistencyCert, truthQr, uniqueCodeword, sharpThreeQuad,
+       dualPersistencyCert, scene, uniqueCodeword, sharpThreeQuad,
        canDecodeRung0, canDecodeTree, canDecodeChart, canDecodeJoin, canDecodePde
      >>
 
@@ -243,7 +243,7 @@ StepRung2Deblur ==
        /\ UNCHANGED triedLatticeChart
   /\ UNCHANGED <<
        ledgerSpent, abortRequested, abortObserved, pdeWarmSeeded,
-       dualPersistencyCert, truthQr, uniqueCodeword, sharpThreeQuad,
+       dualPersistencyCert, scene, uniqueCodeword, sharpThreeQuad,
        canDecodeRung0, canDecodeTree, canDecodeChart, canDecodeJoin, canDecodePde,
        outcome
      >>
@@ -262,12 +262,12 @@ StepRung3Pde ==
      ELSE
        /\ ledgerSpent' = ledgerSpent + 2
        /\ phase' = "Done"
-       /\ outcome' = IF truthQr /\ uniqueCodeword /\ canDecodePde
-                     THEN "DecodedCertified"
+       /\ outcome' = IF Matches(scene.seen, scene.seen[1]) /\ uniqueCodeword /\ canDecodePde
+                     THEN Monitor(scene, scene.seen[1], "DecodedCertified")
                      ELSE "Exhausted"
   /\ UNCHANGED <<
        abortRequested, abortObserved, triedLatticeChart, pdeWarmSeeded,
-       dualPersistencyCert, truthQr, uniqueCodeword, sharpThreeQuad,
+       dualPersistencyCert, scene, uniqueCodeword, sharpThreeQuad,
        canDecodeRung0, canDecodeTree, canDecodeChart, canDecodeJoin, canDecodePde
      >>
 
@@ -323,7 +323,7 @@ AbortSafe ==
 CertifiedOutputSound ==
   /\ outcome /= "Misdecoded"
   /\ (outcome = "DecodedCertified") =>
-       (phase = "Done" /\ truthQr /\ uniqueCodeword /\ ledgerSpent <= MaxLedgerBudget)
+       (phase = "Done" /\ scene.actual \in {0,1} /\ uniqueCodeword /\ ledgerSpent <= MaxLedgerBudget)
 
 AlwaysTerminates ==
   <>(phase = "Done" /\ outcome \in {"DecodedCertified", "Aborted", "Exhausted"})

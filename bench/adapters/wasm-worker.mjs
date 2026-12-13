@@ -1,11 +1,16 @@
-import { parentPort } from 'node:worker_threads';
+import { parentPort, workerData } from 'node:worker_threads';
+import { pathToFileURL } from 'node:url';
 import { QristalWebEngine } from '../../packages/web/src/index.ts';
 
 if (!parentPort) {
   throw new Error('wasm-worker.mjs must be spawned via node:worker_threads');
 }
 
-const engine = await QristalWebEngine.create();
+const engine = await QristalWebEngine.create(workerData?.file ? pathToFileURL(workerData.file) : undefined);
+const policy = engine.observationPolicy;
+if ((policy && workerData?.expected && policy !== workerData.expected) || (!policy && workerData?.expected === 'adaptive')) {
+  throw new Error('Arena Wasm and native policies differ. Check --wasm-file and --adaptive-lattice.');
+}
 
 // Warm up V8 + Wasm SIMD128 Liftoff/TurboFan tiers once per worker
 {
@@ -15,7 +20,7 @@ const engine = await QristalWebEngine.create();
   engine.decodeRgba(warm, 128, 128, { deadlineMs: 0, maxSymbols: 1 });
 }
 
-parentPort.postMessage({ type: 'ready' });
+parentPort.postMessage({ type: 'ready', policy });
 
 parentPort.on('message', (msg) => {
   if (msg.type === 'shutdown') {

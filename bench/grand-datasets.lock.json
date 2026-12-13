@@ -49,13 +49,20 @@
       "provider": "huggingface",
       "repo": "devmandan/qr-dn1.0",
       "revisionPrefix": "3abb33a808e7",
+      "revision": "3abb33a808e7cdbeb8cb5a27f7aa5afb20456123",
+      "targetManifestSha256": "e4da37f9ad995e5f2559c299bbb8b469f162bf88e303bd7bb138df2f1f49ec57",
+      "parquetSha256": {
+        "source_test.parquet": "1968902448bb61a66a39cff646c9a633404d05558b2ae56476fe7bb9604f31d0",
+        "aligned_0.parquet": "dcb9feefc4e8bbad15d6bbad9781da5f8dfb770413dc2fba4ea174edb041d581",
+        "aligned_1.parquet": "6478f5c71550b14e29b5c87ef91af4f9a43c03ef5785a5d840f331464289d6c8"
+      },
       "upstreamDoi": "10.17632/t2bdr663ms.2",
       "license": "CC-BY-4.0",
       "testAlignedRows": 750,
       "testBaseQrClusters": 25,
       "trainAlignedRows": 1500,
       "trainBaseQrClusters": 50,
-      "evaluatedViews": ["extracted_one", "extracted_quad"]
+      "evaluatedViews": ["extracted_one", "extracted_voted", "extracted_quad"]
     },
     "qrshield_v2": {
       "suiteId": "qrshield-v2",

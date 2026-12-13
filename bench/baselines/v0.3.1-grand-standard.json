@@ -1157,8 +1157,6 @@
         "id": "broken104:13",
         "symbols": [
           {
-            "text": "https://fwsy.popmart.com/a?f=4896942234380716&t=6",
-            "rawBytesHex": "68747470733a2f2f667773792e706f706d6172742e636f6d2f613f663d3438393639343232333433383037313626743d36",
             "channel": "coarse-octaves-l3l2l1",
             "corners": [
               [
@@ -1185,8 +1183,6 @@
         "id": "broken104:19",
         "symbols": [
           {
-            "text": "https://fwsy.popmart.com/a?f=4896594578002327&t=6",
-            "rawBytesHex": "68747470733a2f2f667773792e706f706d6172742e636f6d2f613f663d3438393635393435373830303233323726743d36",
             "channel": "tier1b-dual-tone-hdr",
             "corners": [
               [
@@ -1213,8 +1209,6 @@
         "id": "broken104:22",
         "symbols": [
           {
-            "text": "www.puma.com?G4XJQ4PR02242",
-            "rawBytesHex": "7777772e70756d612e636f6d3f4734584a513450523032323432",
             "channel": "coarse-octaves-l3l2l1",
             "corners": [
               [
@@ -1241,8 +1235,6 @@
         "id": "broken104:23",
         "symbols": [
           {
-            "text": "CODEBY{1337_QR_c0d3_fl4g}",
-            "rawBytesHex": "434f444542597b313333375f51525f633064335f666c34677d",
             "channel": "tier1b-dual-tone-hdr",
             "corners": [
               [
@@ -1269,8 +1261,6 @@
         "id": "broken104:35",
         "symbols": [
           {
-            "text": "https://www.dynamsoft.com/",
-            "rawBytesHex": "68747470733a2f2f7777772e64796e616d736f66742e636f6d2f",
             "channel": "tier1b-dual-tone-hdr",
             "corners": [
               [
@@ -1297,8 +1287,6 @@
         "id": "broken104:39",
         "symbols": [
           {
-            "text": "damaged QR code",
-            "rawBytesHex": "64616d6167656420515220636f6465",
             "channel": "primary-two-finder",
             "corners": [
               [
@@ -1325,8 +1313,6 @@
         "id": "broken104:42",
         "symbols": [
           {
-            "text": "W TRR C6 T2",
-            "rawBytesHex": "5720545252204336205432",
             "channel": "tier1b-dual-tone-hdr",
             "corners": [
               [
@@ -1353,8 +1339,6 @@
         "id": "broken104:45",
         "symbols": [
           {
-            "text": "http://DataGenetics.com",
-            "rawBytesHex": "687474703a2f2f4461746147656e65746963732e636f6d",
             "channel": "primary-two-finder",
             "corners": [
               [
@@ -1381,8 +1365,6 @@
         "id": "broken104:47",
         "symbols": [
           {
-            "text": "http://DataGenetics.com",
-            "rawBytesHex": "687474703a2f2f4461746147656e65746963732e636f6d",
             "channel": "tier3-nyquist-2x",
             "corners": [
               [
@@ -1409,8 +1391,6 @@
         "id": "broken104:50",
         "symbols": [
           {
-            "text": "http://www.drukenbestel.nl",
-            "rawBytesHex": "687474703a2f2f7777772e6472756b656e62657374656c2e6e6c",
             "channel": "tier1b-dual-tone-hdr",
             "corners": [
               [
@@ -1437,8 +1417,6 @@
         "id": "broken104:58",
         "symbols": [
           {
-            "text": "https://flw.mx/ny8YfPx6N",
-            "rawBytesHex": "68747470733a2f2f666c772e6d782f6e793859665078364e",
             "channel": "tier1b-dual-tone-hdr",
             "corners": [
               [
@@ -1465,8 +1443,6 @@
         "id": "broken104:65",
         "symbols": [
           {
-            "text": "WIFI:S:CenturyLink2533;T:WPA;P:9236b2e8d89f27;H:false;",
-            "rawBytesHex": "574946493a533a43656e747572794c696e6b323533333b543a5750413b503a39323336623265386438396632373b483a66616c73653b",
             "channel": "coarse-two-finder",
             "corners": [
               [
@@ -1493,8 +1469,6 @@
         "id": "broken104:78",
         "symbols": [
           {
-            "text": "http://qrcode-tiger.com",
-            "rawBytesHex": "687474703a2f2f7172636f64652d74696765722e636f6d",
             "channel": "primary-two-finder",
             "corners": [
               [
@@ -1521,8 +1495,6 @@
         "id": "broken104:84",
         "symbols": [
           {
-            "text": "https://qra.ai/4CGaYv",
-            "rawBytesHex": "68747470733a2f2f7172612e61692f344347615976",
             "channel": "coarse-octaves-l3l2l1",
             "corners": [
               [
@@ -1549,8 +1521,6 @@
         "id": "broken104:85",
         "symbols": [
           {
-            "text": "https://u.wechat.com/MCkrf9fgvnoV1V1BS6dWQgw?s=2",
-            "rawBytesHex": "68747470733a2f2f752e7765636861742e636f6d2f4d436b7266396667766e6f5631563142533664575167773f733d32",
             "channel": "coarse-octaves-l3l2l1",
             "corners": [
               [
@@ -1577,8 +1547,6 @@
         "id": "broken104:101",
         "symbols": [
           {
-            "text": "https://qra.ai/PhRi1C",
-            "rawBytesHex": "68747470733a2f2f7172612e61692f506852693143",
             "channel": "coarse-octaves-l3l2l1",
             "corners": [
               [

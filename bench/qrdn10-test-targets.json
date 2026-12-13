@@ -1,0 +1,134 @@
+{
+  "revision": "3abb33a808e7cdbeb8cb5a27f7aa5afb20456123",
+  "verifiedWith": [
+    "ZXing-C++ 3.2.1",
+    "OpenCV 4.14.0"
+  ],
+  "targets": [
+    {
+      "stem": "ht1",
+      "targetSha256": "77e7b42bdb39b0ad45845b05fbac8c9aa686b0edfd59790968f143a1ec31a4db",
+      "payload": "The location of the Los Altos home meant that Jobs would be able to attend nearby Homestead High School, which had strong ties to Silicon V"
+    },
+    {
+      "stem": "ht2",
+      "targetSha256": "2b7c8d516489ee6e802b06103336f4751749ff495c17f0c2bee1647a00cf3494",
+      "payload": "In 1971 after Wozniak began attending University of California, Berkeley, Jobs would visit him there a few times a week. This experience led him to s"
+    },
+    {
+      "stem": "ht3",
+      "targetSha256": "fb8755a082c5c40f0a46efafef6b2216af6c125d30db3964310c064ba09fa74b",
+      "payload": "After just one semester, Jobs dropped out of Reed College without telling his parents.[43] Jobs later explained that he decided to dro"
+    },
+    {
+      "stem": "ht4",
+      "targetSha256": "391a801b5c4912027efd00f5af3420a81ed6f105360d22404673664897262157",
+      "payload": "After seven months, Jobs left India[53] and returned to the US ahead of Daniel Kottke.[48] Jobs had changed his appearance; his"
+    },
+    {
+      "stem": "ht5",
+      "targetSha256": "984a7007a4c42c45043739fcab1c7b005bdbe0cc9269a1040420a7b229ca2547",
+      "payload": "ping revive Apple, which had been on the verge of bankruptcy. He worked closely with designer Jony Ive to develop a line of products that had larger cultural ramifications,"
+    },
+    {
+      "stem": "l1",
+      "targetSha256": "a8cb6361031fa778ce40eee9db62c7ee82f52278d7db516726ada262ed2df3ff",
+      "payload": "https://maps.google.com/local?q=29.9887,52.8746"
+    },
+    {
+      "stem": "l2",
+      "targetSha256": "da06d24483fdf6f83249ad65561d2a22c95d4de90e05b73a5ee9f5779d12c352",
+      "payload": "https://maps.google.com/local?q=29.6258,52.5585"
+    },
+    {
+      "stem": "l3",
+      "targetSha256": "582a75b1df11a3a1cc1fd5ba185202549c82f0f17e17478b6945cd3d59066d34",
+      "payload": "https://maps.google.com/local?q=35.7103,51.3924"
+    },
+    {
+      "stem": "l4",
+      "targetSha256": "76af5eb7223f634a26aa993180c676add8dfc0546f275da147ec0652b339e162",
+      "payload": "https://maps.google.com/local?q=35.7364,51.4106"
+    },
+    {
+      "stem": "l5",
+      "targetSha256": "f0567635c87732e39d59cc82c32aa8e40628a2d7838a216f033465278a641131",
+      "payload": "https://maps.google.com/local?q=35.729,51.2123"
+    },
+    {
+      "stem": "lt1",
+      "targetSha256": "863c03640c22844afc19d17c268910109c9f09ffa11a8e3ba1553ff0f0121eb3",
+      "payload": "A"
+    },
+    {
+      "stem": "lt2",
+      "targetSha256": "b26bd591e68e46d0c7dc201610c084f0f761847199873f2c14054dea98e2964c",
+      "payload": "B"
+    },
+    {
+      "stem": "lt3",
+      "targetSha256": "90c351df7d9415a88e11ff7cbd88569f9368293fa7d7a4503a4a27cd062af602",
+      "payload": "C"
+    },
+    {
+      "stem": "lt4",
+      "targetSha256": "16d75a312dadd6cd320a8ddbcabdd7dc21f601917a031d31e0ca1b68babaa1eb",
+      "payload": "9"
+    },
+    {
+      "stem": "lt5",
+      "targetSha256": "86c65b2c6cbd8433385ccec189a18472b0653a492296bb52e582fb51f220a2be",
+      "payload": "8"
+    },
+    {
+      "stem": "t1",
+      "targetSha256": "9d10e49a37ff96471b5af1daf02855b12c379efd44811015bf8ecd366000d486",
+      "payload": "Hello World!!"
+    },
+    {
+      "stem": "t2",
+      "targetSha256": "ca918fe09fc39a41666f920251ca62163f0219069795170b12a04172b50e952c",
+      "payload": "TEST QR CODE"
+    },
+    {
+      "stem": "t3",
+      "targetSha256": "046562058064578fd84c929ce53347787482a930ff1289433dc0225f8e3f2884",
+      "payload": "a qr code for watermarking research"
+    },
+    {
+      "stem": "t4",
+      "targetSha256": "2973645f61e36152fd22f07480f29b7ef6bc1067590bbf34489944b2390ff6ef",
+      "payload": "my name is QR"
+    },
+    {
+      "stem": "t5",
+      "targetSha256": "66bcb128b30e7aa2e9a2f69ecb29ae64e5bf65df8058bc68c30167e2cd0783a5",
+      "payload": "text QR code"
+    },
+    {
+      "stem": "u1",
+      "targetSha256": "9f1e18d49ac2fd14b5ac5bdf6fb5d44f628ad12ef1a9cbf9b2fc71114c414050",
+      "payload": "http://gen.lib.rus.ec/"
+    },
+    {
+      "stem": "u2",
+      "targetSha256": "7d19196810d91feeb4212439031c35e70ced2e1f58505a78f9c7dca641976cb6",
+      "payload": "https://www.qrcode-monkey.com"
+    },
+    {
+      "stem": "u3",
+      "targetSha256": "448594cfdbf8d67942f8fdbd937693adae028a25514c47958f89ab8bfa3b62a5",
+      "payload": "https://www.aparat.com/"
+    },
+    {
+      "stem": "u4",
+      "targetSha256": "e21aa4210e22fc94ae3ee01e891785d4cf1c65bb1e45a5de058f076b670205d4",
+      "payload": "https://www.amazon.com/"
+    },
+    {
+      "stem": "u5",
+      "targetSha256": "9be7be2949fed829946f0f460e13603300f2562444b33e95204acf1661c6a944",
+      "payload": "https://www.apple.com/"
+    }
+  ]
+}

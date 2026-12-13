@@ -1184,6 +1184,50 @@ theorem chart_rank1_hinge_and_cycle_closure {Facet : Type}
   · intro i j
     omega
 
+/-- A single reference fixes an address if every separating cut has
+    capacity above the allowed excess. The preceding KKT theorem supplies
+    the weighted variation bound independently for each integer axis. -/
+theorem single_reference_cut {V E : Type} (edges : List E)
+    (src dst : E → V) (c : E → Int) (h : V → Int) (a v : V) (delta : Int)
+    (hc : ∀ e ∈ edges, 0 ≤ c e)
+    (hvar : intListSum edges (fun e => c e * intAbs (h (dst e) - h (src e))) ≤ delta)
+    (hcut : ∀ side : V → Bool, side a ≠ side v →
+      delta < intListSum edges (fun e => if side (src e) = side (dst e) then 0 else c e)) :
+    h v = h a := by
+  by_cases eq : h v = h a
+  · exact eq
+  let side := fun w => decide (h w = h a)
+  have sep : side a ≠ side v := by simp [side, eq]
+  have le := intListSum_le edges
+    (fun e => if side (src e) = side (dst e) then 0 else c e)
+    (fun e => c e * intAbs (h (dst e) - h (src e))) (by
+      intro e he
+      have pos := hc e he
+      split
+      · apply Int.mul_nonneg pos
+        unfold intAbs
+        split <;> omega
+      · rename_i crossing
+        have ne : h (dst e) ≠ h (src e) := by
+          intro same
+          apply crossing
+          simp [side, same]
+        have step : 1 ≤ intAbs (h (dst e) - h (src e)) := by
+          unfold intAbs
+          split <;> omega
+        have b := Int.mul_le_mul_of_nonneg_left step pos
+        simpa using b)
+  have lt := hcut side sep
+  omega
+
+/-- A vertex is persistent relative to all references only after the
+    additional references themselves were proved fixed relative to root. -/
+theorem verified_references {V : Type} (h : V → Int) (root v : V) (refs : List V)
+    (hrefs : ∀ a ∈ refs, h a = h root) (hv : h v = h root) :
+    ∀ a ∈ refs, h v = h a := by
+  intro a ha
+  exact hv.trans (hrefs a ha).symm
+
 end Qristal.GICT
 
 -- Axiom hygiene audit: verify every theorem uses zero `sorryAx` and only standard Lean 4 logic!
@@ -1207,3 +1251,6 @@ end Qristal.GICT
 #print axioms Qristal.GICT.fault_tolerant_topological_separation
 #print axioms Qristal.GICT.dual_channel_seam_erasure_pareto
 #print axioms Qristal.GICT.chart_rank1_hinge_and_cycle_closure
+
+#print axioms Qristal.GICT.single_reference_cut
+#print axioms Qristal.GICT.verified_references

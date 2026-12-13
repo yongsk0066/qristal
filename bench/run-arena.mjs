@@ -24,6 +24,7 @@ import { fileURLToPath } from 'node:url';
 import { Worker } from 'node:worker_threads';
 
 const BENCH_DIR = resolve(dirname(fileURLToPath(import.meta.url)));
+const BENCH_VERSION = JSON.parse(readFileSync(join(BENCH_DIR, 'package.json'), 'utf8')).version;
 const REPO_ROOT = resolve(BENCH_DIR, '..');
 const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp']);
 
@@ -36,8 +37,10 @@ function parseArgs(argv) {
     process.exit(0);
   }
   const opts = {
+    adaptive: false,
+    wasmFile: null,
     cacheDir: process.env.QRISTAL_BENCH_CACHE || null,
-    outPath: join(BENCH_DIR, 'baselines', 'v0.3.0-benchmark.json'),
+    outPath: join(BENCH_DIR, '.cache', 'reports', `v${BENCH_VERSION}-benchmark.json`),
     workers: Math.max(2, Math.min(cpus().length, 8)),
     isolatedStride: 32,
     ratchetMinMatched: null,
@@ -48,6 +51,8 @@ function parseArgs(argv) {
     if (a === '--tier') {
       i += 1; // handled above ('regression' continues here)
     } else if (a === '--cache-dir') opts.cacheDir = resolve(argv[++i]);
+    else if (a === '--adaptive-lattice') opts.adaptive = true;
+    else if (a === '--wasm-file') opts.wasmFile = resolve(argv[++i]);
     else if (a === '--out') opts.outPath = resolve(argv[++i]);
     else if (a === '--workers') opts.workers = Math.max(1, Number(argv[++i]));
     else if (a === '--isolated-stride') opts.isolatedStride = Math.max(0, Number(argv[++i]));
@@ -465,7 +470,8 @@ function transformExifPolygons(polygons, exifOrientation, origW, origH) {
 }
 
 class WasmWorkerPool {
-  constructor(workerCount) {
+  constructor(workerCount, workerData) {
+    this.workerData = workerData;
     this.workers = [];
     this.idle = [];
     this.queue = [];
@@ -478,12 +484,13 @@ class WasmWorkerPool {
     const workerScript = new URL('./adapters/wasm-worker.mjs', import.meta.url);
     const readyWaiters = [];
     for (let i = 0; i < n; i++) {
-      const w = new Worker(workerScript);
+      const w = new Worker(workerScript, { workerData: this.workerData });
       this.workers.push(w);
       readyWaiters.push(
         new Promise((res, rej) => {
           const onMsg = (msg) => {
             if (msg.type === 'ready') {
+              this.policy = msg.policy ?? 'unreported';
               w.off('message', onMsg);
               this.idle.push(w);
               res();
@@ -658,10 +665,14 @@ async function main() {
     'release',
     process.platform === 'win32' ? 'qristal-bench.exe' : 'qristal-bench',
   );
-  execFileSync('cargo', ['build', '--manifest-path', join(BENCH_DIR, 'Cargo.toml'), '--release'], {
+  execFileSync('cargo', ['build', '--locked', '--manifest-path', join(BENCH_DIR, 'Cargo.toml'), '--release', ...(opts.adaptive ? ['--features', 'qristal-bench/adaptive-lattice'] : [])], {
     stdio: 'inherit',
   });
 
+  const observationPolicy = execFileSync(benchBin, ['observation-policy'], { encoding: 'utf8' }).trim().toLowerCase();
+  if (observationPolicy !== (opts.adaptive ? 'adaptive' : 'analytic')) {
+    throw new Error('Requested policy differs from qristal-bench. Rebuild with matching features.');
+  }
   const lock = JSON.parse(readFileSync(join(BENCH_DIR, 'datasets.lock.json'), 'utf8'));
   const extCacheDir = join(opts.cacheDir, 'external-qr-datasets');
   console.error(`[qristal/bench] Verifying cryptographic dataset pins in ${extCacheDir}...`);
@@ -697,7 +708,7 @@ async function main() {
   );
 
   // Start `N`-worker `@qristal/web` Wasm SIMD128 pool & `N`-worker sharded `qristal-bench stream-rgba` daemon pools
-  const wasmPool = new WasmWorkerPool(opts.workers);
+  const wasmPool = new WasmWorkerPool(opts.workers, { file: opts.wasmFile, expected: observationPolicy });
   await wasmPool.readyPromise;
   const nativeOff = new NativeStreamDaemonPool(benchBin, 0, opts.workers);
   const native42 = new NativeStreamDaemonPool(benchBin, 42, opts.workers);
@@ -857,8 +868,9 @@ async function main() {
     const wallSeconds = Math.round(((performance.now() - t0) / 1000) * 100) / 100;
 
     const finalReport = {
+      observationPolicy, wasmObservationPolicy: wasmPool.policy,
       schemaVersion: 1,
-      benchmarkVersion: '0.3.0',
+      benchmarkVersion: BENCH_VERSION,
       pixelContract: 'RGBA8-EXIF-Canonical-SharedArrayBuffer',
       datasetLockSha256: lock.externalMerkleSha256,
       totalCorpusImages: items.length,

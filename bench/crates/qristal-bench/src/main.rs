@@ -24,6 +24,15 @@ use qristal_sim::{
 use qristal_trace::NullTraceSink;
 use qristal_vision::{with_thread_pde_config, DecodeConfig, PdeRegularizerConfig, VisionEngine};
 
+#[cfg(feature = "adaptive-lattice")]
+const OBSERVATION: qristal_vision::LatticePolicy = qristal_vision::LatticePolicy::Adaptive;
+#[cfg(not(feature = "adaptive-lattice"))]
+const OBSERVATION: qristal_vision::LatticePolicy = qristal_vision::LatticePolicy::Analytic;
+
+fn benchmark_engine() -> VisionEngine {
+    VisionEngine::with_lattice_policy(OBSERVATION)
+}
+
 fn read_u8(r: &mut impl Read) -> io::Result<u8> {
     let mut b = [0u8; 1];
     r.read_exact(&mut b)?;
@@ -79,8 +88,8 @@ fn run_stream_rgba(args: &[String]) -> Result<(), String> {
     };
     let seq_pool = SequentialPool;
     let clock = StdClock::new();
-    let mut engine = VisionEngine::new();
-    let mut iso_engine = VisionEngine::new();
+    let mut engine = benchmark_engine();
+    let mut iso_engine = benchmark_engine();
 
     let stdin = io::stdin();
     let stdout = io::stdout();
@@ -247,7 +256,7 @@ fn run_ablation(args: &[String]) -> Result<(), String> {
     let scenes = build_theoretical_ablation_suite();
     let pool = NativeWorkStealingPool::default();
     let clock = StdClock::new();
-    let mut engine = VisionEngine::new();
+    let mut engine = benchmark_engine();
 
     let profiles: &[(&str, u64)] = &[("offline", 0), ("realtime_42ms", 42), ("realtime_16ms", 16)];
     let mut profile_reports = BTreeMap::new();
@@ -938,7 +947,7 @@ fn run_stress_fpr(args: &[String]) -> Result<(), String> {
         let mut handles = Vec::with_capacity(workers);
         for _ in 0..workers {
             handles.push(s.spawn(|| {
-                let mut engine = VisionEngine::new();
+                let mut engine = benchmark_engine();
                 let clock = StdClock::new();
                 let seq = SequentialPool;
                 let mut local = Vec::new();
@@ -1142,13 +1151,17 @@ fn run_gict_analyze(args: &[String]) -> Result<(), String> {
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let res = match args.first().map(String::as_str) {
+        Some("observation-policy") => {
+            println!("{OBSERVATION:?}");
+            Ok(())
+        }
         Some("stream-rgba" | "stream-qrb3") => run_stream_rgba(&args[1..]),
         Some("ablation") => run_ablation(&args[1..]),
         Some("grade") => run_grade(&args[1..]),
         Some("stress-fpr") => run_stress_fpr(&args[1..]),
         Some("gict-analyze") => run_gict_analyze(&args[1..]),
         _ => Err(
-            "usage: qristal-bench <stream-rgba | stream-qrb3 | ablation | grade | stress-fpr | gict-analyze> [options]"
+            "usage: qristal-bench <observation-policy | stream-rgba | stream-qrb3 | ablation | grade | stress-fpr | gict-analyze> [options]"
                 .to_owned(),
         ),
     };
@@ -1167,7 +1180,7 @@ mod tests {
     fn axis28_rigid_so3_origami_decodes_via_unified_engine() {
         let scenes = build_v04_rigid_so3_origami_suite();
         let clock = StdClock::new();
-        let mut engine = VisionEngine::new();
+        let mut engine = benchmark_engine();
         let cfg = build_decode_config(0, 1);
         let mut solved = 0usize;
         for scene in &scenes {
