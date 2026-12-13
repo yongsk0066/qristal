@@ -1,10 +1,12 @@
+pub(crate) mod conditional;
+mod phase;
 use alloc::vec;
 use alloc::vec::Vec;
 use qristal_codec::tables::{fixed_function_bit, Version};
 use qristal_codec::{
-    decode_soft_grid_with_context, extract_soft_version_info, probe_format_plausibility,
-    try_disjoint_phase_slip_recovery_with_context, DecodedQrPayload, ModuleOpticalContext,
-    SoftGrid, TopologicalConstraintSet,
+    decode_soft_grid_with_budget, extract_soft_version_info, probe_format_plausibility,
+    try_disjoint_phase_slip_with_budget, DecodedQrPayload, ModuleOpticalContext, SoftGrid,
+    TopologicalConstraintSet,
 };
 use qristal_hal::BudgetTracker;
 
@@ -17,6 +19,7 @@ pub struct RectifiedGeom {
 }
 
 pub struct RectifiedOutcome {
+    pub aperture: Option<alloc::boxed::Box<qristal_trace::ApertureEvidence>>,
     pub payload: Option<DecodedQrPayload>,
     pub soft: SoftGrid,
     pub struct_matches: usize,
@@ -70,6 +73,44 @@ pub fn sample_rectified_llr(
     }
 
     calibrate_raw_modules_to_llr(&raw_mod, qr_size, dealias_mode)
+}
+
+// Evaluate the same eight PSF hypotheses in a single traversal of the
+// fixed modules. Each sum retains the row-major order and clamp of the
+// original fit, including the preference for the smallest alpha on ties.
+fn fit_five_tap(norm: &[f32], ver: Version) -> (f32, f32, f32) {
+    let n = ver.matrix_size();
+    let mut base = 0.0_f32;
+    let mut count = 0;
+    let alpha: [f32; 8] = core::array::from_fn(|i| (i + 1) as f32 * 0.02);
+    let inv = alpha.map(|a| 1.0 / (1.0 - 4.0 * a + 0.06).max(0.32));
+    let mut loss = [0.0_f32; 8];
+    for r in 1..n - 1 {
+        for c in 1..n - 1 {
+            let Some(b) = fixed_function_bit(ver, r, c) else {
+                continue;
+            };
+            let gt = if b == 1 { -1.0_f32 } else { 1.0_f32 };
+            let i = r * n + c;
+            let e = norm[i].clamp(-1.25, 1.25) - gt;
+            base += e * e;
+            count += 1;
+            let near = norm[i - n] + norm[i + n] + norm[i - 1] + norm[i + 1];
+            for j in 0..8 {
+                let d = ((norm[i] - alpha[j] * near) * inv[j]).clamp(-1.25, 1.25) - gt;
+                loss[j] += d * d;
+            }
+        }
+    }
+    let mut best = (base, 0.0);
+    if count >= 32 && base > 1e-4 {
+        for (mse, a) in loss.into_iter().zip(alpha) {
+            if mse < best.0 {
+                best = (mse, a);
+            }
+        }
+    }
+    (base, best.0, best.1)
 }
 
 pub(crate) fn calibrate_raw_modules_to_llr(
@@ -222,47 +263,7 @@ pub(crate) fn calibrate_raw_modules_to_llr(
         }
 
         if let Some(ver) = Version::from_matrix_size(qr_size) {
-            let mut base_mse = 0.0_f32;
-            let mut n_func = 0usize;
-            for r in 1..(qr_size - 1) {
-                for c in 1..(qr_size - 1) {
-                    if let Some(gt_b) = fixed_function_bit(ver, r, c) {
-                        let gt = if gt_b == 1 { -1.0_f32 } else { 1.0_f32 };
-                        let d = norm[r * qr_size + c].clamp(-1.25, 1.25) - gt;
-                        base_mse += d * d;
-                        n_func += 1;
-                    }
-                }
-            }
-
-            let mut best_alpha = 0.0_f32;
-            let mut best_mse = base_mse;
-            if n_func >= 32 && base_mse > 1e-4 {
-                for step_a in 1..=8 {
-                    let a = (step_a as f32) * 0.02;
-                    let inv_c = 1.0 / (1.0 - 4.0 * a + 0.06).max(0.32);
-                    let mut mse = 0.0_f32;
-                    for r in 1..(qr_size - 1) {
-                        for c in 1..(qr_size - 1) {
-                            if let Some(gt_b) = fixed_function_bit(ver, r, c) {
-                                let gt = if gt_b == 1 { -1.0_f32 } else { 1.0_f32 };
-                                let idx = r * qr_size + c;
-                                let neigh = norm[idx - qr_size]
-                                    + norm[idx + qr_size]
-                                    + norm[idx - 1]
-                                    + norm[idx + 1];
-                                let deconv = ((norm[idx] - a * neigh) * inv_c).clamp(-1.25, 1.25);
-                                let d = deconv - gt;
-                                mse += d * d;
-                            }
-                        }
-                    }
-                    if mse < best_mse {
-                        best_mse = mse;
-                        best_alpha = a;
-                    }
-                }
-            }
+            let (base_mse, best_mse, best_alpha) = fit_five_tap(&norm, ver);
 
             // Activate 5-tap optical unmixing ONLY when it strictly reduces function-pattern MSE by >= 5%!
             if best_alpha >= 0.02 && best_mse <= base_mse * 0.95 {
@@ -794,7 +795,7 @@ fn estimate_pose_psf_5x5_and_reflectance(
     estimate_module_psf_5x5_and_reflectance(&raw_mod, qr_size, module_pitch <= 2.35)
 }
 
-/// Complete Stage IV pure-Rust rectified evaluator with sub-millisecond `BudgetTracker` gating.
+/// Complete Stage IV pure-Rust rectified evaluator with cooperative `BudgetTracker` checks.
 #[inline]
 pub fn evaluate_rectified_samplers(
     rectified: &[u8],
@@ -854,6 +855,9 @@ pub fn evaluate_rectified_samplers_with_basins_and_code(
     explicit_basins: &[Vec<u8>],
     topo_code: TopologicalConstraintSet,
 ) -> Option<RectifiedOutcome> {
+    if !budget.can_afford_us(crate::scheduler::sampling_cost_us(geom).max(200)) {
+        return None;
+    }
     let min_struct = if missing_finders { 0.34 } else { 0.60 };
     let ledger = budget.verification_ledger();
     let try_grid = |g: &SoftGrid, use_osd: bool| -> Option<DecodedQrPayload> {
@@ -865,7 +869,7 @@ pub fn evaluate_rectified_samplers_with_basins_and_code(
             return None;
         }
         let ctx = ModuleOpticalContext::with_ledger(g, Some(ledger));
-        decode_soft_grid_with_context(&ctx, use_osd)
+        decode_soft_grid_with_budget(&ctx, use_osd, Some(budget))
     };
 
     let mut soft = sample_rectified_llr(rectified, geom, 1)?;
@@ -874,11 +878,19 @@ pub fn evaluate_rectified_samplers_with_basins_and_code(
 
     if let Some(dec) = try_grid(&soft, false) {
         return Some(RectifiedOutcome {
+            aperture: None,
             payload: Some(dec),
             soft,
             struct_matches: st_m,
             struct_max: st_tot,
         });
+    }
+
+    if st_tot > 0 && st_m * 100 >= st_tot * 98 {
+        let sample = |[x, y]: [f64; 2]| Some(sample_bilinear(rectified, geom.output_size, x, y));
+        if let Some(hit) = conditional::observe(sample, geom, &soft, budget) {
+            return Some(hit);
+        }
     }
 
     let mut best_osd_cand: Option<(usize, SoftGrid, bool)> = if !fast_only {
@@ -896,6 +908,7 @@ pub fn evaluate_rectified_samplers_with_basins_and_code(
         if let Some(raw_g) = sample_rectified_llr(rectified, geom, 0) {
             if let Some(dec) = try_grid(&raw_g, false) {
                 return Some(RectifiedOutcome {
+                    aperture: None,
                     payload: Some(dec),
                     soft: raw_g,
                     struct_matches: st_m,
@@ -1037,6 +1050,7 @@ pub fn evaluate_rectified_samplers_with_basins_and_code(
             st_m = st_m.max(dm);
             if let Some(dec) = try_grid(&deconv_g, false) {
                 return Some(RectifiedOutcome {
+                    aperture: None,
                     payload: Some(dec),
                     soft: deconv_g,
                     struct_matches: st_m,
@@ -1049,10 +1063,14 @@ pub fn evaluate_rectified_samplers_with_basins_and_code(
     }
 
     if fast_only {
-        if st_tot > 0 && (st_m as f64) >= (st_tot as f64) * min_struct && budget.has_time_budget() {
+        if st_tot > 0
+            && (st_m as f64) >= (st_tot as f64) * min_struct
+            && budget.can_afford_us(crate::scheduler::sampling_cost_us(geom))
+        {
             if let Some(dyn_g) = sample_dynamic_timing_grid_llr(rectified, geom) {
                 if let Some(dec) = try_grid(&dyn_g, false) {
                     return Some(RectifiedOutcome {
+                        aperture: None,
                         payload: Some(dec),
                         soft: dyn_g,
                         struct_matches: st_m,
@@ -1070,18 +1088,20 @@ pub fn evaluate_rectified_samplers_with_basins_and_code(
         {
             let slip_ctx = ModuleOpticalContext::with_ledger(&soft, Some(ledger))
                 .with_topological_code(topo_code);
-            if let Some(dec) =
-                try_disjoint_phase_slip_recovery_with_context(&slip_ctx, explicit_basins)
+            if let Some((dec, observed)) =
+                try_disjoint_phase_slip_with_budget(&slip_ctx, explicit_basins, Some(budget))
             {
                 return Some(RectifiedOutcome {
+                    aperture: None,
                     payload: Some(dec),
-                    soft,
+                    soft: observed,
                     struct_matches: st_m,
                     struct_max: st_tot,
                 });
             }
         }
         return Some(RectifiedOutcome {
+            aperture: None,
             payload: None,
             soft,
             struct_matches: st_m,
@@ -1094,6 +1114,7 @@ pub fn evaluate_rectified_samplers_with_basins_and_code(
         if let Some((gv, g_err, g_sc)) = extract_soft_version_info(&soft) {
             if gv.matrix_size() != geom.qr_size && g_err <= 1 && g_sc >= 36.0 {
                 return Some(RectifiedOutcome {
+                    aperture: None,
                     payload: None,
                     soft,
                     struct_matches: st_m,
@@ -1110,6 +1131,7 @@ pub fn evaluate_rectified_samplers_with_basins_and_code(
             st_m = st_m.max(em);
             if let Some(dec) = try_grid(&enh_g, false) {
                 return Some(RectifiedOutcome {
+                    aperture: None,
                     payload: Some(dec),
                     soft: enh_g,
                     struct_matches: st_m,
@@ -1125,6 +1147,7 @@ pub fn evaluate_rectified_samplers_with_basins_and_code(
             let (dym, _) = dyn_g.structure_match_ratio(0.2);
             if let Some(dec) = try_grid(&dyn_g, false) {
                 return Some(RectifiedOutcome {
+                    aperture: None,
                     payload: Some(dec),
                     soft: dyn_g,
                     struct_matches: st_m,
@@ -1140,6 +1163,7 @@ pub fn evaluate_rectified_samplers_with_basins_and_code(
             let (sym, _) = syn_g.structure_match_ratio(0.2);
             if let Some(dec) = try_grid(&syn_g, false) {
                 return Some(RectifiedOutcome {
+                    aperture: None,
                     payload: Some(dec),
                     soft: syn_g,
                     struct_matches: st_m,
@@ -1158,6 +1182,7 @@ pub fn evaluate_rectified_samplers_with_basins_and_code(
             if let Some(pg) = sample_phase_shifted_llr(rectified, geom, du, dv, None) {
                 if let Some(dec) = try_grid(&pg, false) {
                     return Some(RectifiedOutcome {
+                        aperture: None,
                         payload: Some(dec),
                         soft: pg,
                         struct_matches: st_m,
@@ -1178,6 +1203,7 @@ pub fn evaluate_rectified_samplers_with_basins_and_code(
                         let (tm, _) = tg.structure_match_ratio(0.2);
                         if let Some(dec) = try_grid(&tg, false) {
                             return Some(RectifiedOutcome {
+                                aperture: None,
                                 payload: Some(dec),
                                 soft: tg,
                                 struct_matches: st_m,
@@ -1219,6 +1245,7 @@ pub fn evaluate_rectified_samplers_with_basins_and_code(
             }
             if let Some(dec) = try_grid(&bh_grid, false) {
                 return Some(RectifiedOutcome {
+                    aperture: None,
                     payload: Some(dec),
                     soft: bh_grid,
                     struct_matches: st_m,
@@ -1262,8 +1289,9 @@ pub fn evaluate_rectified_samplers_with_basins_and_code(
             } else {
                 ModuleOpticalContext::with_ledger(&best_g, Some(ledger))
             };
-            if let Some(dec) = decode_soft_grid_with_context(&ctx, true) {
+            if let Some(dec) = decode_soft_grid_with_budget(&ctx, true, Some(budget)) {
                 return Some(RectifiedOutcome {
+                    aperture: None,
                     payload: Some(dec),
                     soft: best_g,
                     struct_matches: st_m.max(best_m),
@@ -1281,8 +1309,11 @@ pub fn evaluate_rectified_samplers_with_basins_and_code(
                             Some(psf),
                             Some(ledger),
                         );
-                        if let Some(dec) = decode_soft_grid_with_context(&base_ctx, true) {
+                        if let Some(dec) =
+                            decode_soft_grid_with_budget(&base_ctx, true, Some(budget))
+                        {
                             return Some(RectifiedOutcome {
+                                aperture: None,
                                 payload: Some(dec),
                                 soft: base_unshifted_soft,
                                 struct_matches: st_m.max(best_m),
@@ -1300,12 +1331,13 @@ pub fn evaluate_rectified_samplers_with_basins_and_code(
         {
             let slip_ctx = ModuleOpticalContext::with_ledger(&best_g, Some(ledger))
                 .with_topological_code(topo_code);
-            if let Some(dec) =
-                try_disjoint_phase_slip_recovery_with_context(&slip_ctx, explicit_basins)
+            if let Some((dec, observed)) =
+                try_disjoint_phase_slip_with_budget(&slip_ctx, explicit_basins, Some(budget))
             {
                 return Some(RectifiedOutcome {
+                    aperture: None,
                     payload: Some(dec),
-                    soft: best_g,
+                    soft: observed,
                     struct_matches: st_m.max(best_m),
                     struct_max: st_tot,
                 });
@@ -1314,6 +1346,7 @@ pub fn evaluate_rectified_samplers_with_basins_and_code(
     }
 
     Some(RectifiedOutcome {
+        aperture: None,
         payload: None,
         soft,
         struct_matches: st_m,
@@ -1324,6 +1357,45 @@ pub fn evaluate_rectified_samplers_with_basins_and_code(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fused_fit_has_same_rounding_and_choice_as_separate_residuals() {
+        for v in [1, 4, 7, 16, 40] {
+            let ver = Version::new(v).unwrap();
+            let n = ver.matrix_size();
+            let field: Vec<_> = (0..n * n)
+                .map(|i| ((i * 37 % 101) as f32 - 50.) / 25.)
+                .collect();
+            let cost = |a: f32| {
+                let mut e = 0_f32;
+                for r in 1..n - 1 {
+                    for c in 1..n - 1 {
+                        let Some(b) = fixed_function_bit(ver, r, c) else {
+                            continue;
+                        };
+                        let i = r * n + c;
+                        let mut x = field[i];
+                        if a > 0. {
+                            let y = field[i - n] + field[i + n] + field[i - 1] + field[i + 1];
+                            x = (x - a * y) * (1. / (1. - 4. * a + 0.06).max(0.32));
+                        }
+                        let r = x.clamp(-1.25, 1.25) - if b == 1 { -1. } else { 1. };
+                        e += r * r;
+                    }
+                }
+                e
+            };
+            let mut expected = (cost(0.), cost(0.), 0.);
+            for a in (1..=8).map(|i| i as f32 * 0.02) {
+                let e = cost(a);
+                if e < expected.1 {
+                    expected.1 = e;
+                    expected.2 = a;
+                }
+            }
+            assert_eq!(fit_five_tap(&field, ver), expected);
+        }
+    }
 
     #[test]
     fn tobit_glare_llr_preserves_clean_255_white_and_censors_specular_glints() {

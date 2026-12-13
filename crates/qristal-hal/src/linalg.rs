@@ -5,11 +5,16 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-/// Exact 53-bit IEEE-754 square root in pure `#![no_std]` via Newton-Raphson (`0` libm dependency).
+/// Newton approximation of a positive finite square root without libm.
+/// Invalid inputs and non-positive values return zero.
 #[inline]
 pub fn sqrt_f64_nostd(x: f64) -> f64 {
     if x <= 0.0 || !x.is_finite() {
         return 0.0;
+    }
+    if x < f64::MIN_POSITIVE {
+        // Lift a subnormal by an even power before the exponent seed.
+        return sqrt_f64_nostd(x * ((1u64 << 54) as f64)) / ((1u64 << 27) as f64);
     }
     let bits = x.to_bits();
     let init_bits = (bits >> 1) + (0x3FF0_0000_0000_0000_u64 >> 1);
@@ -20,9 +25,9 @@ pub fn sqrt_f64_nostd(x: f64) -> f64 {
     g
 }
 
-/// Column-pivoted Householder QR decomposition of an `m x n` row-major matrix `A` (`m >= n` or `m < n`),
-/// returning `(numerical_rank, least_squares_solution)` solving `min_x ||A x - b||_2` in the
-/// minimum-norm subspace spanned by the `numerical_rank` pivot columns.
+/// Column-pivoted Householder QR of a row-major matrix, returning its
+/// numerical rank and a basic least-squares solution. For dependent
+/// columns the non-pivot coefficients are zero. No minimum-norm claim.
 pub fn householder_qr_rank_and_solve(
     a: &[f64],
     m: usize,
@@ -30,133 +35,132 @@ pub fn householder_qr_rank_and_solve(
     b: &[f64],
     rel_tol: f64,
 ) -> (usize, Vec<f64>) {
-    if m == 0 || n == 0 || a.len() < m * n || b.len() < m {
-        return (0, vec![0.0; n]);
+    if m == 0 || n == 0 || m.checked_mul(n).is_none_or(|size| a.len() < size) || b.len() < m {
+        return (0, vec![0.; n]);
     }
-
-    let mut r = a[..(m * n)].to_vec();
+    let mut r = a[..m * n].to_vec();
+    if !b[..m].iter().all(|x| x.is_finite()) {
+        return (0, vec![0.; n]);
+    }
     let mut qtb = b[..m].to_vec();
     let mut perm: Vec<usize> = (0..n).collect();
-    let mut col_norms_sq = vec![0.0_f64; n];
-    for j in 0..n {
-        let mut s = 0.0_f64;
-        for i in 0..m {
-            let v = r[i * n + j];
-            s += v * v;
-        }
-        col_norms_sq[j] = s;
-    }
-
-    let k_max = m.min(n);
-    let mut v_buf = vec![0.0_f64; m];
-    let mut max_diag = 0.0_f64;
-    let mut rank = 0usize;
-
-    for k in 0..k_max {
-        // Select column with largest remaining 2-norm for rank-revealing pivoting
-        let mut best_col = k;
-        let mut best_norm_sq = col_norms_sq[k];
-        for j in (k + 1)..n {
-            if col_norms_sq[j] > best_norm_sq {
-                best_norm_sq = col_norms_sq[j];
-                best_col = j;
-            }
-        }
-        if best_col != k {
-            perm.swap(k, best_col);
-            col_norms_sq.swap(k, best_col);
-            for i in 0..m {
-                r.swap(i * n + k, i * n + best_col);
-            }
-        }
-
-        // Compute Householder vector for column `k` rows `k..m`
-        let mut norm_sq = 0.0_f64;
-        for i in k..m {
-            let val = r[i * n + k];
-            v_buf[i] = val;
-            norm_sq += val * val;
-        }
-        let norm = sqrt_f64_nostd(norm_sq);
-        if k == 0 {
-            max_diag = norm;
-        }
-        if norm <= rel_tol * max_diag.max(1.0) || norm <= 1e-15 {
-            break;
-        }
-        rank = k + 1;
-
-        let alpha = if v_buf[k] >= 0.0 { -norm } else { norm };
-        v_buf[k] -= alpha;
-        let mut v_norm_sq = 0.0_f64;
-        for val in &v_buf[k..m] {
-            v_norm_sq += val * val;
-        }
-        if v_norm_sq <= 1e-30 {
-            continue;
-        }
-        let beta = 2.0 / v_norm_sq;
-
-        // Apply reflector `I - beta v v^T` to trailing columns `k..n`
-        r[k * n + k] = alpha;
-        for i in (k + 1)..m {
-            r[i * n + k] = 0.0;
-        }
-        for j in (k + 1)..n {
-            let mut dot = 0.0_f64;
-            for i in k..m {
-                dot += v_buf[i] * r[i * n + j];
-            }
-            let scale = beta * dot;
-            for i in k..m {
-                r[i * n + j] -= scale * v_buf[i];
-            }
-            // Refresh trailing column norm accurately to avoid catastrophic cancellation
-            let mut ns = 0.0_f64;
-            for i in (k + 1)..m {
-                let rv = r[i * n + j];
-                ns += rv * rv;
-            }
-            col_norms_sq[j] = ns;
-        }
-
-        // Apply reflector to RHS `qtb`
-        let mut dot_b = 0.0_f64;
-        for i in k..m {
-            dot_b += v_buf[i] * qtb[i];
-        }
-        let scale_b = beta * dot_b;
-        for i in k..m {
-            qtb[i] -= scale_b * v_buf[i];
-        }
-    }
-
-    // Back-substitute on upper-triangular `rank x rank` system
-    let mut y = vec![0.0_f64; n];
+    let rank = reduce(&mut r, m, n, rel_tol, Some((&mut qtb, &mut perm)));
+    let mut x = vec![0.; n];
     for i in (0..rank).rev() {
         let mut sum = qtb[i];
-        for j in (i + 1)..rank {
-            sum -= r[i * n + j] * y[j];
+        for j in i + 1..rank {
+            sum -= r[i * n + j] * x[perm[j]];
         }
-        let diag = r[i * n + i];
-        y[i] = if diag.abs() > 1e-15 { sum / diag } else { 0.0 };
-    }
-
-    let mut x = vec![0.0_f64; n];
-    for j in 0..n {
-        x[perm[j]] = y[j];
+        let d = r[i * n + i];
+        x[perm[i]] = if d.abs() > 1e-15 { sum / d } else { 0. };
     }
     (rank, x)
 }
 
-/// Computes numerical rank of an `m x n` row-major matrix via column-pivoted Householder QR.
-#[inline]
-pub fn matrix_rank_qr(a: &[f64], m: usize, n: usize, rel_tol: f64) -> usize {
-    if m == 0 || n == 0 || a.len() < m * n {
+/// Rank-only path for a disposable design. Stores Householder vectors
+/// below the diagonal and leaves any storage after the matrix untouched.
+/// The same pivots, ordered products and relative tolerance are used for
+/// a solve. Auxiliary storage scales with the number of columns.
+pub fn matrix_rank_qr_in_place(a: &mut [f64], m: usize, n: usize, rel_tol: f64) -> usize {
+    if m == 0 || n == 0 || m.checked_mul(n).is_none_or(|size| a.len() < size) {
         return 0;
     }
-    let zeros = vec![0.0_f64; m];
-    householder_qr_rank_and_solve(a, m, n, &zeros, rel_tol).0
+    reduce(&mut a[..m * n], m, n, rel_tol, None)
+}
+
+pub fn matrix_rank_qr(a: &[f64], m: usize, n: usize, rel_tol: f64) -> usize {
+    if m == 0 || n == 0 || m.checked_mul(n).is_none_or(|size| a.len() < size) {
+        return 0;
+    }
+    matrix_rank_qr_in_place(&mut a[..m * n].to_vec(), m, n, rel_tol)
+}
+
+fn reduce(
+    r: &mut [f64],
+    m: usize,
+    n: usize,
+    rel_tol: f64,
+    mut solve: Option<(&mut [f64], &mut [usize])>,
+) -> usize {
+    let mut norms = vec![0.; n];
+    let mut coeffs = vec![0.; n];
+    for row in r.chunks_exact(n) {
+        for (s, &v) in norms.iter_mut().zip(row) {
+            *s += v * v;
+        }
+    }
+    if !rel_tol.is_finite() || rel_tol < 0. || !norms.iter().all(|v: &f64| v.is_finite()) {
+        return 0;
+    }
+    let mut largest = 0.;
+    for k in 0..m.min(n) {
+        let mut pivot = k;
+        for j in k + 1..n {
+            if norms[j] > norms[pivot] {
+                pivot = j;
+            }
+        }
+        let norm = sqrt_f64_nostd(norms[pivot]);
+        if k == 0 {
+            largest = norm;
+        }
+        if norm <= rel_tol * largest.max(1.) || norm <= 1e-15 {
+            return k;
+        }
+        if k != pivot {
+            if let Some((_, p)) = &mut solve {
+                p.swap(k, pivot);
+            }
+            for row in r.chunks_exact_mut(n) {
+                row.swap(k, pivot);
+            }
+        }
+        let panel = &mut r[k * n..];
+        let alpha = if panel[k] >= 0. { -norm } else { norm };
+        panel[k] -= alpha;
+        let mut v2 = 0.;
+        let mut rhs = 0.;
+        coeffs[k + 1..].fill(0.);
+        // Accumulate down each column in the original order. The
+        // independent trailing columns are adjacent, even on tall charts.
+        for (i, row) in panel.chunks_exact(n).enumerate() {
+            let v = row[k];
+            v2 += v * v;
+            for (d, &a) in coeffs[k + 1..].iter_mut().zip(&row[k + 1..]) {
+                *d += v * a;
+            }
+            if let Some((b, _)) = &solve {
+                rhs += v * b[k + i];
+            }
+        }
+        let beta = 2. / v2;
+        for x in &mut coeffs[k + 1..] {
+            *x *= beta;
+        }
+        rhs *= beta;
+        norms[k + 1..].fill(0.);
+        // Refresh norms from the actual trailing data, avoiding a
+        // subtraction of nearly equal squared norms at a dependent pivot.
+        for (i, row) in panel.chunks_exact_mut(n).enumerate() {
+            let v = row[k];
+            if let Some((b, _)) = &mut solve {
+                b[k + i] -= rhs * v;
+            }
+            let entries = row[k + 1..].iter_mut().zip(&coeffs[k + 1..]);
+            if i == 0 {
+                for (a, &c) in entries {
+                    *a -= c * v;
+                }
+            } else {
+                for ((a, &c), h) in entries.zip(&mut norms[k + 1..]) {
+                    *a -= c * v;
+                    *h += *a * *a;
+                }
+            }
+        }
+        panel[k] = alpha;
+    }
+    m.min(n)
 }
 
 /// Solves damped symmetric positive-definite normal equations `(A^T A + lambda I) x = A^T b`
@@ -167,11 +171,36 @@ pub fn solve_damped_linear_system(
     n: usize,
     damping: f64,
 ) -> Option<Vec<f64>> {
-    if n == 0 || mat.len() < n * n || rhs.len() < n {
+    let count = n.checked_mul(n)?;
+    let mut b = rhs.get(..n)?.to_vec();
+    let mut a = mat.get(..count)?.to_vec();
+    solve_damped_columns(&mut a, [&mut b], n, damping)?;
+    Some(b)
+}
+
+/// Fit two coordinates with the same damped matrix and pivot sequence.
+/// No heap allocation. On success both right-hand sides have been solved.
+#[inline]
+pub fn solve_damped_pair_3(
+    mut matrix: [f64; 9],
+    mut x: [f64; 3],
+    mut y: [f64; 3],
+    damping: f64,
+) -> Option<([f64; 3], [f64; 3])> {
+    solve_damped_columns(&mut matrix, [&mut x, &mut y], 3, damping)?;
+    Some((x, y))
+}
+
+#[inline]
+fn solve_damped_columns<const COLS: usize>(
+    a: &mut [f64],
+    mut columns: [&mut [f64]; COLS],
+    n: usize,
+    damping: f64,
+) -> Option<()> {
+    if n == 0 {
         return None;
     }
-    let mut a = mat[..(n * n)].to_vec();
-    let mut b = rhs[..n].to_vec();
     for i in 0..n {
         a[i * n + i] += damping;
     }
@@ -193,7 +222,9 @@ pub fn solve_damped_linear_system(
             for j in k..n {
                 a.swap(k * n + j, piv * n + j);
             }
-            b.swap(k, piv);
+            for b in &mut columns {
+                b.swap(k, piv);
+            }
         }
         let diag = a[k * n + k];
         for i in (k + 1)..n {
@@ -205,22 +236,25 @@ pub fn solve_damped_linear_system(
             for j in (k + 1)..n {
                 a[i * n + j] -= f * a[k * n + j];
             }
-            b[i] -= f * b[k];
+            for b in &mut columns {
+                b[i] -= f * b[k];
+            }
         }
     }
 
-    let mut x = vec![0.0_f64; n];
-    for i in (0..n).rev() {
-        let mut sum = b[i];
-        for j in (i + 1)..n {
-            sum -= a[i * n + j] * x[j];
-        }
-        x[i] = sum / a[i * n + i];
-        if !x[i].is_finite() {
-            return None;
+    for b in columns {
+        for i in (0..n).rev() {
+            let mut sum = b[i];
+            for j in i + 1..n {
+                sum -= a[i * n + j] * b[j];
+            }
+            b[i] = sum / a[i * n + i];
+            if !b[i].is_finite() {
+                return None;
+            }
         }
     }
-    Some(x)
+    Some(())
 }
 
 /// Cyclic Jacobi eigensolver for a real symmetric `n x n` matrix `a` (`n <= 32`).
@@ -310,6 +344,72 @@ pub fn jacobi_symmetric_eigen(a_in: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rank_and_solve_use_the_same_pivots_and_respect_the_storage_boundary() {
+        let cases = [
+            (2, 4, 2, vec![0., 1., 0., 0., 0., 0., -5., 0.]),
+            (3, 3, 1, vec![1., -2., 3., 2., -4., 6., 3., -6., 9.]),
+            (
+                4,
+                3,
+                2,
+                vec![1., 2., 5., 1., 4., 9., 4., 2., 8., 1., 2., 5.],
+            ),
+            (2, 2, 0, vec![0.; 4]),
+        ];
+        for (m, n, expected, a) in cases {
+            let b: Vec<_> = a
+                .chunks_exact(n)
+                .map(|row| row.iter().sum::<f64>())
+                .collect();
+            let (rank, x) = householder_qr_rank_and_solve(&a, m, n, &b, 1e-8);
+            assert_eq!(rank, expected);
+            assert_eq!(matrix_rank_qr(&a, m, n, 1e-8), expected);
+            for (row, target) in a.chunks_exact(n).zip(&b) {
+                let y = row.iter().zip(&x).map(|(u, v)| u * v).sum::<f64>();
+                assert!((y - target).abs() < 1e-10);
+            }
+            let mut r = a.clone();
+            r.push(99.);
+            assert_eq!(matrix_rank_qr_in_place(&mut r, m, n, 1e-8), expected);
+            assert_eq!(r[m * n], 99.);
+        }
+        assert_eq!(matrix_rank_qr(&[1., 0., 0., 1e-10], 2, 2, 1e-8), 1);
+        assert_eq!(matrix_rank_qr(&[1., 0., 0., 1e-10], 2, 2, 1e-11), 2);
+        assert_eq!(matrix_rank_qr(&[1., 0., 0., f64::NAN], 2, 2, 1e-8), 0);
+        assert_eq!(matrix_rank_qr(&[], usize::MAX, 3, 1e-8), 0);
+        assert_eq!(matrix_rank_qr(&[1.], 1, 1, f64::NAN), 0);
+        assert_eq!(
+            sqrt_f64_nostd(f64::from_bits(1)),
+            f64::from_bits((1023 - 537) << 52)
+        );
+    }
+
+    #[test]
+    fn shared_pivots_match_both_individual_solves() {
+        let x = [5., -4., 11.];
+        let y = [0., 2., 4.];
+        for mat in [
+            [1., 2., 0., 2., 8., 1., 0., 1., 3.],
+            [0., 4., 5., 5., 6., 1., 1., 0., 0.],
+            [1.; 9],
+            [0.; 9],
+            [f64::NAN; 9],
+        ] {
+            for damping in [0., 1e-6] {
+                let solve = |b: &[f64]| {
+                    solve_damped_linear_system(&mat, b, 3, damping)
+                        .map(|v| <[f64; 3]>::try_from(v).unwrap())
+                };
+                assert_eq!(
+                    solve_damped_pair_3(mat, x, y, damping),
+                    solve(&x).zip(solve(&y))
+                );
+            }
+        }
+        assert_eq!(solve_damped_linear_system(&[], &[], usize::MAX, 1.), None);
+    }
 
     #[test]
     fn qr_reveals_exact_rank_and_solves_overdetermined_system() {

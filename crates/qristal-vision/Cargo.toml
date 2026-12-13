@@ -8,16 +8,18 @@ repository.workspace = true
 documentation.workspace = true
 keywords.workspace = true
 categories.workspace = true
-description = "Zero-dependency pure-Rust Unified Anytime QR vision engine: 4-octave sensor pyramid, landmark mesh, C0 hinge homology, and phase-locked surface PDE"
+readme.workspace = true
+description = "Rust QR vision engine with five-stage scheduling, lattice and surface recovery, and optical sample traces"
 
 [features]
+learned-lattice = []
 default = ["std"]
 std = ["qristal-hal/std", "qristal-codec/std", "qristal-trace/std"]
 
 [dependencies]
-qristal-trace = { path = "../qristal-trace", default-features = false }
-qristal-hal = { path = "../qristal-hal", default-features = false }
-qristal-codec = { path = "../qristal-codec", default-features = false, features = ["decode", "encode"] }
+qristal-trace = { path = "../qristal-trace", version = "0.5.0", default-features = false }
+qristal-hal = { path = "../qristal-hal", version = "0.5.0", default-features = false }
+qristal-codec = { path = "../qristal-codec", version = "0.5.0", default-features = false, features = ["decode", "encode"] }
 
 [lints]
 workspace = true

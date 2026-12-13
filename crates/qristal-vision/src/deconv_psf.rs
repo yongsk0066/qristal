@@ -1,11 +1,6 @@
-/// Stage IV Two-Pass Non-Blind Function-Template PSF Estimator & 2D FFT Wiener-ADMM Deconvolver.
-///
-/// Pass 1: Fits an exact `5x5` (`25`-tap) module-space PSF `K^(1)` strictly on `100%`-known
-///         `5x5` stencils inside `TL/TR/BL` finders + quiet-zone + `V2+` alignment patterns
-///         (zero unknown-data crosstalk!), then runs Wiener phase-inversion + ADMM.
-/// Pass 2: Re-estimates a wide `7x7` (`49`-tap, `~32 px` span!) PSF `K^(2)` across the entire
-///         `N x N` grid (`841+` i.i.d.-like equations, condition number ~1.0!) and runs
-///         Wiener + binary-corner-promoted ADMM to invert `sinc` phase reversals to ~0 bit errors!
+pub(crate) mod spread;
+// Raster-domain re-estimation and the nine-phase transfer both use
+// the same structural pilot. No confidence claim about the fitted PSF.
 use super::spectral_cepstrum::fft2d_in_place;
 
 /// Returns `Some(-1.0)` for known dark module, `Some(+1.0)` for known white module (including
@@ -16,68 +11,18 @@ pub(crate) fn known_qr_template_pm1(r: isize, c: isize, qr_size: usize) -> Optio
     if r < 0 || c < 0 || r >= n || c >= n {
         return Some(1.0);
     }
-    let ru = r as usize;
-    let cu = c as usize;
-
-    let in_tl = ru < 8 && cu < 8;
-    let in_tr = ru < 8 && cu + 8 >= qr_size;
-    let in_bl = ru + 8 >= qr_size && cu < 8;
-    if in_tl || in_tr || in_bl {
-        if (in_tl && (ru == 7 || cu == 7))
-            || (in_tr && (ru == 7 || cu + 8 == qr_size))
-            || (in_bl && (ru + 8 == qr_size || cu == 7))
-        {
-            return Some(1.0);
-        }
-        let lr = if in_bl { ru - (qr_size - 7) } else { ru };
-        let lc = if in_tr { cu - (qr_size - 7) } else { cu };
-        let dark = lr == 0
-            || lr == 6
-            || lc == 0
-            || lc == 6
-            || ((2..=4).contains(&lr) && (2..=4).contains(&lc));
-        return Some(if dark { -1.0 } else { 1.0 });
+    let version = qristal_codec::Version::from_matrix_size(qr_size)?;
+    let (row, col) = (r as usize, c as usize);
+    // Version bits belong to the observation, not a version-dependent
+    // PSF fit. Keep them held out, as in the original raster estimator.
+    let version_band = qr_size - 11..qr_size - 8;
+    if version.0 >= 7
+        && ((row < 6 && version_band.contains(&col)) || (col < 6 && version_band.contains(&row)))
+    {
+        return None;
     }
-
-    if ru == 6 && (8..(qr_size - 8)).contains(&cu) {
-        return Some(if cu % 2 == 0 { -1.0 } else { 1.0 });
-    }
-    if cu == 6 && (8..(qr_size - 8)).contains(&ru) {
-        return Some(if ru % 2 == 0 { -1.0 } else { 1.0 });
-    }
-    if ru == qr_size - 8 && cu == 8 {
-        return Some(-1.0);
-    }
-
-    let ver = (qr_size - 17) / 4;
-    if (2..=40).contains(&ver) {
-        let centers = &super::surface_field::ALIGNMENT_CENTERS[ver - 1];
-        for &cy_u8 in centers {
-            if cy_u8 == 0 {
-                break;
-            }
-            let cy = isize::from(cy_u8);
-            for &cx_u8 in centers {
-                if cx_u8 == 0 {
-                    break;
-                }
-                let cx = isize::from(cx_u8);
-                let overlaps_finder = (cy <= 8 && cx <= 8)
-                    || (cy <= 8 && (cx as usize) + 9 >= qr_size)
-                    || ((cy as usize) + 9 >= qr_size && cx <= 8);
-                if overlaps_finder {
-                    continue;
-                }
-                let dy = (r - cy).abs();
-                let dx = (c - cx).abs();
-                if dx <= 2 && dy <= 2 {
-                    return Some(if dx.max(dy) == 1 { 1.0 } else { -1.0 });
-                }
-            }
-        }
-    }
-
-    None
+    qristal_codec::tables::fixed_function_bit(version, row, col)
+        .map(|b| if b == 0 { 1. } else { -1. })
 }
 
 fn solve_spd(m: &[f64], rhs: &[f64], n: usize) -> Option<Vec<f32>> {

@@ -73,16 +73,16 @@ class QristalCameraXAnalyzer(
                 0
             }
 
-            val raw = engine.decodeDirectPlane(
+            val raw = try { engine.decodeDirectPlane(
                 plane = yPlane.buffer,
                 width = srcWidth,
                 height = srcHeight,
                 rowStride = rowStride,
                 pixelStride = pixelStride,
                 format = PixelFormat.GRAY8,
-                planeOffsetBytes = offsetBytes,
+                planeOffsetBytes = yPlane.buffer.position() + offsetBytes,
                 options = options,
-            )
+            ) } catch (_: EngineClosedException) { return }
 
             val rot = imageProxy.imageInfo.rotationDegrees
             val uprightW = if (rot == 90 || rot == 270) srcHeight else srcWidth

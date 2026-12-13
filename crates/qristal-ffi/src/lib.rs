@@ -8,18 +8,61 @@ use qristal_hal::{
     StdClock,
 };
 use qristal_trace::wire::{
-    serialize_decode_wire, serialize_encode_wire, WireEncodeView, WireSymbolView,
+    serialize_decode_wire_with_status, serialize_encode_wire, WireEncodeView, WireSymbolView,
 };
 use qristal_trace::{NullTraceSink, RecordingTraceSink};
 use qristal_vision::{DecodeConfig, VisionEngine};
 
 pub struct QristalEngine {
+    state: EngineState,
+    cancel: Cancellation,
+}
+
+struct Cancellation {
+    abort: AtomicBool,
+    shutdown: AtomicBool,
+    prepared: AtomicBool,
+    failed: AtomicBool,
+}
+
+impl Cancellation {
+    fn begin_decode(&self) {
+        if !self.prepared.swap(false, Ordering::SeqCst) {
+            self.reset();
+        }
+    }
+
+    fn reset(&self) {
+        self.abort.store(false, Ordering::SeqCst);
+        if self.shutdown.load(Ordering::SeqCst) {
+            self.abort.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn shutdown(&self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        self.abort.store(true, Ordering::SeqCst);
+    }
+}
+
+struct EngineState {
     inner: VisionEngine,
     clock: StdClock,
     pool: NativeWorkStealingPool,
-    abort: AtomicBool,
     wire_buf: Vec<u8>,
     planar_scratch: Vec<u8>,
+}
+
+// A panic can leave scratch arenas partly updated. Retire the handle while keeping
+// it safe to query, cancel and destroy. Invalid arguments are ordinary return values.
+fn guarded_call<T: Copy>(failed: &AtomicBool, fallback: T, f: impl FnOnce() -> T) -> T {
+    if failed.load(Ordering::Acquire) {
+        return fallback;
+    }
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| {
+        failed.store(true, Ordering::Release);
+        fallback
+    })
 }
 
 #[repr(C)]
@@ -81,14 +124,42 @@ fn ec_index(ec: EcLevel) -> u8 {
 
 #[no_mangle]
 pub extern "C" fn qristal_engine_create() -> *mut QristalEngine {
-    Box::into_raw(Box::new(QristalEngine {
-        inner: VisionEngine::new(),
-        clock: StdClock::new(),
-        pool: NativeWorkStealingPool::default(),
-        abort: AtomicBool::new(false),
-        wire_buf: Vec::with_capacity(64 * 1024),
-        planar_scratch: Vec::new(),
-    }))
+    qristal_engine_create_with_policy(0)
+}
+
+/// Freeze the observation policy over the engine's full lifetime. Unsupported
+/// policies return null so experiments cannot silently run the wrong model.
+#[no_mangle]
+pub extern "C" fn qristal_engine_create_with_policy(policy: u8) -> *mut QristalEngine {
+    use qristal_vision::LatticePolicy;
+    let policy = match policy {
+        #[cfg(feature = "learned-lattice")]
+        0 | 3 => LatticePolicy::Learned,
+        #[cfg(not(feature = "learned-lattice"))]
+        0 => LatticePolicy::Analytic,
+        2 => LatticePolicy::Analytic,
+        #[cfg(feature = "learned-lattice")]
+        4 => LatticePolicy::Adaptive,
+        _ => return std::ptr::null_mut(),
+    };
+    std::panic::catch_unwind(|| {
+        Box::into_raw(Box::new(QristalEngine {
+            state: EngineState {
+                inner: VisionEngine::with_lattice_policy(policy),
+                clock: StdClock::new(),
+                pool: NativeWorkStealingPool::default(),
+                wire_buf: Vec::with_capacity(64 * 1024),
+                planar_scratch: Vec::new(),
+            },
+            cancel: Cancellation {
+                abort: AtomicBool::new(false),
+                shutdown: AtomicBool::new(false),
+                prepared: AtomicBool::new(false),
+                failed: AtomicBool::new(false),
+            },
+        }))
+    })
+    .unwrap_or(std::ptr::null_mut())
 }
 
 /// Thread-safe cooperative cancellation signal for an in-flight `qristal_decode_image` call.
@@ -98,7 +169,38 @@ pub extern "C" fn qristal_engine_create() -> *mut QristalEngine {
 #[no_mangle]
 pub unsafe extern "C" fn qristal_engine_request_abort(engine: *mut QristalEngine) {
     if !engine.is_null() {
-        unsafe { (*engine).abort.store(true, Ordering::Relaxed) };
+        unsafe { (*engine).cancel.abort.store(true, Ordering::SeqCst) };
+    }
+}
+
+/// Arm an upcoming decode before publishing its admission to concurrent cancellation.
+///
+/// # Safety
+/// The caller must serialize this with decode admission and keep the handle live.
+#[no_mangle]
+pub unsafe extern "C" fn qristal_engine_prepare_decode(engine: *mut QristalEngine) {
+    if !engine.is_null() {
+        let cancel = unsafe { &(*engine).cancel };
+        cancel.reset();
+        cancel.prepared.store(true, Ordering::SeqCst);
+    }
+}
+
+/// # Safety
+/// The engine must remain live for the duration of this call.
+#[no_mangle]
+pub unsafe extern "C" fn qristal_engine_failed(engine: *const QristalEngine) -> bool {
+    !engine.is_null() && unsafe { (*engine).cancel.failed.load(Ordering::Acquire) }
+}
+
+/// Permanently cancel active and subsequently admitted decodes before joining SDK users.
+///
+/// # Safety
+/// The handle must remain live until this call and all admitted operations have returned.
+#[no_mangle]
+pub unsafe extern "C" fn qristal_engine_shutdown(engine: *mut QristalEngine) {
+    if !engine.is_null() {
+        unsafe { (*engine).cancel.shutdown() };
     }
 }
 
@@ -127,103 +229,114 @@ pub unsafe extern "C" fn qristal_decode_image(
     if engine.is_null() || pixels.is_null() || width == 0 || height == 0 {
         return std::ptr::null_mut();
     }
-    let eng = unsafe { &mut *engine };
-    let fmt = match format {
-        0 => PixelFormat::Gray8,
-        2 => PixelFormat::Bgra8,
-        _ => PixelFormat::Rgba8,
-    };
-    let min_row = match width.checked_mul(fmt.bytes_per_pixel()) {
-        Some(v) => v,
-        None => return std::ptr::null_mut(),
-    };
-    let stride = if row_stride == 0 { min_row } else { row_stride };
-    let Some(total_bytes) = stride
-        .checked_mul(height.saturating_sub(1))
-        .and_then(|v| v.checked_add(min_row))
-    else {
-        return std::ptr::null_mut();
-    };
-    let slice = unsafe { std::slice::from_raw_parts(pixels, total_bytes) };
-    let Some(view) = ImageView::with_stride(slice, width, height, stride, fmt) else {
-        return std::ptr::null_mut();
-    };
+    guarded_call(
+        unsafe { &(*engine).cancel.failed },
+        std::ptr::null_mut(),
+        || {
+            let cancel = unsafe { &(*engine).cancel };
+            cancel.begin_decode();
+            let eng = unsafe { &mut (*engine).state };
+            let fmt = match format {
+                0 => PixelFormat::Gray8,
+                2 => PixelFormat::Bgra8,
+                _ => PixelFormat::Rgba8,
+            };
+            let min_row = match width.checked_mul(fmt.bytes_per_pixel()) {
+                Some(v) => v,
+                None => return std::ptr::null_mut(),
+            };
+            let stride = if row_stride == 0 { min_row } else { row_stride };
+            let Some(total_bytes) = stride
+                .checked_mul(height.saturating_sub(1))
+                .and_then(|v| v.checked_add(min_row))
+            else {
+                return std::ptr::null_mut();
+            };
+            if total_bytes > isize::MAX as usize {
+                return std::ptr::null_mut();
+            }
+            let slice = unsafe { std::slice::from_raw_parts(pixels, total_bytes) };
+            let Some(view) = ImageView::with_stride(slice, width, height, stride, fmt) else {
+                return std::ptr::null_mut();
+            };
 
-    let max_syms = (max_symbols as usize).clamp(1, 256);
-    let budget = BudgetPolicy::from_deadline_ms(u64::from(deadline_ms), max_syms);
-    let cfg = DecodeConfig {
-        budget,
-        max_symbols: max_syms,
-        allow_landmark_fast_path: true,
-    };
-    eng.abort.store(false, Ordering::Relaxed);
-    let mut sink = NullTraceSink;
-    let res = eng.inner.decode_with_pool_trace_and_abort(
-        view,
-        &cfg,
-        &eng.clock,
-        &eng.pool,
-        &mut sink,
-        Some(&eng.abort),
-    );
+            let max_syms = (max_symbols as usize).clamp(1, 256);
+            let budget = BudgetPolicy::from_deadline_ms(u64::from(deadline_ms), max_syms);
+            let pool = eng.pool;
+            let cfg = DecodeConfig {
+                budget,
+                max_symbols: max_syms,
+                allow_landmark_fast_path: true,
+            };
+            let mut sink = NullTraceSink;
+            let res = eng.inner.decode_with_pool_trace_and_abort(
+                view,
+                &cfg,
+                &eng.clock,
+                &pool,
+                &mut sink,
+                Some(&cancel.abort),
+            );
 
-    let mut sym_vec = Vec::with_capacity(res.symbols.len());
-    let mut owned = Vec::with_capacity(res.symbols.len());
-    for s in res.symbols {
-        let c_text = CString::new(s.payload.text.replace('\0', "")).unwrap_or_default();
-        let c_chan = CString::new(s.channel).unwrap_or_default();
-        let raw_box = s.payload.raw_bytes.into_boxed_slice();
-        sym_vec.push(QristalSymbol {
-            text_utf8: c_text.as_ptr(),
-            raw_bytes: raw_box.as_ptr(),
-            raw_bytes_len: raw_box.len(),
-            version: s.payload.version.0,
-            ec_level: ec_index(s.payload.ec_level),
-            mask: s.payload.mask,
-            format_errors: s.payload.format_errors,
-            rs_errors_corrected: s.payload.total_rs_errors_corrected as u32,
-            corners: [
-                QristalPoint2f {
-                    x: s.corners[0].x,
-                    y: s.corners[0].y,
-                },
-                QristalPoint2f {
-                    x: s.corners[1].x,
-                    y: s.corners[1].y,
-                },
-                QristalPoint2f {
-                    x: s.corners[2].x,
-                    y: s.corners[2].y,
-                },
-                QristalPoint2f {
-                    x: s.corners[3].x,
-                    y: s.corners[3].y,
-                },
-            ],
-            channel: c_chan.as_ptr(),
-        });
-        owned.push(OwnedFfiSymbol {
-            _text: c_text,
-            _channel: c_chan,
-            _raw_bytes: raw_box,
-        });
-    }
+            let mut sym_vec = Vec::with_capacity(res.symbols.len());
+            let mut owned = Vec::with_capacity(res.symbols.len());
+            for s in res.symbols {
+                let c_text = CString::new(s.payload.text.replace('\0', "")).unwrap_or_default();
+                let c_chan = CString::new(s.channel).unwrap_or_default();
+                let raw_box = s.payload.raw_bytes.into_boxed_slice();
+                sym_vec.push(QristalSymbol {
+                    text_utf8: c_text.as_ptr(),
+                    raw_bytes: raw_box.as_ptr(),
+                    raw_bytes_len: raw_box.len(),
+                    version: s.payload.version.0,
+                    ec_level: ec_index(s.payload.ec_level),
+                    mask: s.payload.mask,
+                    format_errors: s.payload.format_errors,
+                    rs_errors_corrected: s.payload.total_rs_errors_corrected as u32,
+                    corners: [
+                        QristalPoint2f {
+                            x: s.corners[0].x,
+                            y: s.corners[0].y,
+                        },
+                        QristalPoint2f {
+                            x: s.corners[1].x,
+                            y: s.corners[1].y,
+                        },
+                        QristalPoint2f {
+                            x: s.corners[2].x,
+                            y: s.corners[2].y,
+                        },
+                        QristalPoint2f {
+                            x: s.corners[3].x,
+                            y: s.corners[3].y,
+                        },
+                    ],
+                    channel: c_chan.as_ptr(),
+                });
+                owned.push(OwnedFfiSymbol {
+                    _text: c_text,
+                    _channel: c_chan,
+                    _raw_bytes: raw_box,
+                });
+            }
 
-    let count = sym_vec.len();
-    let ptr = if count > 0 {
-        sym_vec.as_ptr()
-    } else {
-        std::ptr::null()
-    };
+            let count = sym_vec.len();
+            let ptr = if count > 0 {
+                sym_vec.as_ptr()
+            } else {
+                std::ptr::null()
+            };
 
-    Box::into_raw(Box::new(QristalDecodeResult {
-        symbols: ptr,
-        symbol_count: count,
-        total_us: res.timings.total_us,
-        hypothesis_evaluations: res.hypothesis_evaluations,
-        _sym_vec: sym_vec,
-        _owned: owned,
-    }))
+            Box::into_raw(Box::new(QristalDecodeResult {
+                symbols: ptr,
+                symbol_count: count,
+                total_us: res.timings.total_us,
+                hypothesis_evaluations: res.hypothesis_evaluations,
+                _sym_vec: sym_vec,
+                _owned: owned,
+            }))
+        },
+    )
 }
 
 /// # Safety
@@ -259,152 +372,209 @@ pub unsafe extern "C" fn qristal_decode_planar_wire(
     if engine.is_null() || plane_ptr.is_null() || width == 0 || height == 0 {
         return 0;
     }
-    let eng = unsafe { &mut *engine };
-    eng.wire_buf.clear();
+    guarded_call(unsafe { &(*engine).cancel.failed }, 0, || {
+        let cancel = unsafe { &(*engine).cancel };
+        cancel.begin_decode();
+        let eng = unsafe { &mut (*engine).state };
+        eng.wire_buf.clear();
 
-    let fmt = match format {
-        0 => PixelFormat::Gray8,
-        2 => PixelFormat::Bgra8,
-        _ => PixelFormat::Rgba8,
-    };
-    let p_stride = if pixel_stride == 0 {
-        fmt.bytes_per_pixel()
-    } else {
-        pixel_stride
-    };
-
-    let view = if fmt == PixelFormat::Gray8 && p_stride > 1 {
-        let Some(min_row_span) = (width - 1)
-            .checked_mul(p_stride)
-            .and_then(|v| v.checked_add(1))
-        else {
-            return 0;
+        let fmt = match format {
+            0 => PixelFormat::Gray8,
+            2 => PixelFormat::Bgra8,
+            _ => PixelFormat::Rgba8,
         };
-        let r_stride = if row_stride == 0 {
-            min_row_span
+        let p_stride = if pixel_stride == 0 {
+            fmt.bytes_per_pixel()
         } else {
-            row_stride
+            pixel_stride
         };
-        let Some(total_bytes) = r_stride
-            .checked_mul(height - 1)
-            .and_then(|v| v.checked_add(min_row_span))
-        else {
-            return 0;
-        };
-        let src_slice = unsafe { std::slice::from_raw_parts(plane_ptr, total_bytes) };
-        let Some(pixels) = width.checked_mul(height) else {
-            return 0;
-        };
-        eng.planar_scratch.resize(pixels, 0);
-        let mut hist = [0u32; 256];
-        if !extract_luma_planar_strided(
-            src_slice,
-            width,
-            height,
-            r_stride,
-            p_stride,
-            &mut eng.planar_scratch,
-            &mut hist,
-        ) {
-            return 0;
-        }
-        let Some(v) = ImageView::gray8(&eng.planar_scratch, width, height) else {
-            return 0;
-        };
-        v
-    } else {
-        let Some(min_row) = width.checked_mul(fmt.bytes_per_pixel()) else {
-            return 0;
-        };
-        let r_stride = if row_stride == 0 { min_row } else { row_stride };
-        let Some(total_bytes) = r_stride
-            .checked_mul(height - 1)
-            .and_then(|v| v.checked_add(min_row))
-        else {
-            return 0;
-        };
-        let slice = unsafe { std::slice::from_raw_parts(plane_ptr, total_bytes) };
-        let Some(v) = ImageView::with_stride(slice, width, height, r_stride, fmt) else {
-            return 0;
-        };
-        v
-    };
 
-    let max_syms = (max_symbols as usize).clamp(1, 256);
-    let budget = BudgetPolicy::from_deadline_ms(u64::from(deadline_ms), max_syms);
-    let cfg = DecodeConfig {
-        budget,
-        max_symbols: max_syms,
-        allow_landmark_fast_path: true,
-    };
-    eng.abort.store(false, Ordering::Relaxed);
-
-    let (res, snap_opt) = if with_trace != 0 {
-        let mut sink = RecordingTraceSink::new();
-        let r = eng.inner.decode_with_pool_trace_and_abort(
-            view,
-            &cfg,
-            &eng.clock,
-            &eng.pool,
-            &mut sink,
-            Some(&eng.abort),
-        );
-        (r, Some(sink.into_snapshot()))
-    } else {
-        let mut sink = NullTraceSink;
-        let r = eng.inner.decode_with_pool_trace_and_abort(
-            view,
-            &cfg,
-            &eng.clock,
-            &eng.pool,
-            &mut sink,
-            Some(&eng.abort),
-        );
-        (r, None)
-    };
-
-    let views: Vec<WireSymbolView<'_>> = res
-        .symbols
-        .iter()
-        .map(|sym| {
-            let p = &sym.payload;
-            WireSymbolView {
-                version: p.version.0,
-                ec_level_code: ec_index(p.ec_level),
-                mask: p.mask,
-                format_errors: p.format_errors,
-                rs_errors_corrected: p.total_rs_errors_corrected as u32,
-                fnc1_first_position: p.fnc1_first_position,
-                structured_append: p
-                    .structured_append
-                    .map(|sa| (sa.symbol_index, sa.total_symbols, sa.parity)),
-                corners: sym.corners,
-                channel: sym.channel,
-                text: &p.text,
-                raw_bytes: &p.raw_bytes,
-                data_codewords: &p.data_codewords,
-                fnc1_second_indicator: p.fnc1_second_indicator.as_deref().unwrap_or(""),
-                rs_blocks: &p.rs_blocks,
-                segments: &p.segments,
+        let view = if fmt == PixelFormat::Gray8 && p_stride > 1 {
+            let Some(min_row_span) = (width - 1)
+                .checked_mul(p_stride)
+                .and_then(|v| v.checked_add(1))
+            else {
+                return 0;
+            };
+            let r_stride = if row_stride == 0 {
+                min_row_span
+            } else {
+                row_stride
+            };
+            let Some(total_bytes) = r_stride
+                .checked_mul(height - 1)
+                .and_then(|v| v.checked_add(min_row_span))
+            else {
+                return 0;
+            };
+            if total_bytes > isize::MAX as usize || r_stride < min_row_span {
+                return 0;
             }
-        })
-        .collect();
+            let src_slice = unsafe { std::slice::from_raw_parts(plane_ptr, total_bytes) };
+            let Some(pixels) = width.checked_mul(height) else {
+                return 0;
+            };
+            eng.planar_scratch.resize(pixels, 0);
+            let mut hist = [0u32; 256];
+            if !extract_luma_planar_strided(
+                src_slice,
+                width,
+                height,
+                r_stride,
+                p_stride,
+                &mut eng.planar_scratch,
+                &mut hist,
+            ) {
+                return 0;
+            }
+            let Some(v) = ImageView::gray8(&eng.planar_scratch, width, height) else {
+                return 0;
+            };
+            v
+        } else {
+            let Some(min_row) = width.checked_mul(fmt.bytes_per_pixel()) else {
+                return 0;
+            };
+            let r_stride = if row_stride == 0 { min_row } else { row_stride };
+            let Some(total_bytes) = r_stride
+                .checked_mul(height - 1)
+                .and_then(|v| v.checked_add(min_row))
+            else {
+                return 0;
+            };
+            if total_bytes > isize::MAX as usize {
+                return 0;
+            }
+            let slice = unsafe { std::slice::from_raw_parts(plane_ptr, total_bytes) };
+            let Some(v) = ImageView::with_stride(slice, width, height, r_stride, fmt) else {
+                return 0;
+            };
+            v
+        };
 
-    serialize_decode_wire(
-        &mut eng.wire_buf,
-        &views,
-        res.hypothesis_evaluations,
-        &res.timings,
-        snap_opt.as_ref(),
-    );
+        let max_syms = (max_symbols as usize).clamp(1, 256);
+        let budget = BudgetPolicy::from_deadline_ms(u64::from(deadline_ms), max_syms);
+        let pool = eng.pool;
+        let cfg = DecodeConfig {
+            budget,
+            max_symbols: max_syms,
+            allow_landmark_fast_path: true,
+        };
 
-    let len = eng.wire_buf.len();
-    if !out_wire_buf.is_null() && out_wire_cap >= len {
-        unsafe {
-            std::ptr::copy_nonoverlapping(eng.wire_buf.as_ptr(), out_wire_buf, len);
+        let (res, snap_opt) = if with_trace == 2 {
+            let mut sink = qristal_trace::GeometryTraceSink::default();
+            let r = eng.inner.decode_with_pool_trace_and_abort(
+                view,
+                &cfg,
+                &eng.clock,
+                &pool,
+                &mut sink,
+                Some(&cancel.abort),
+            );
+            let snap = sink.0.zip(r.symbols.first()).map(|(mesh, sym)| {
+                qristal_trace::DecodeTraceSnapshot {
+                    qr_size: mesh.qr_size,
+                    winning_channel: sym.channel,
+                    manifold: Some(mesh),
+                    ..Default::default()
+                }
+            });
+            (r, snap)
+        } else if matches!(with_trace, 3 | 4) {
+            let mut sink = if with_trace == 4 {
+                qristal_trace::WinningTraceSink::with_recovery()
+            } else {
+                qristal_trace::WinningTraceSink::default()
+            };
+            let r = eng.inner.decode_with_pool_trace_and_abort(
+                view,
+                &cfg,
+                &eng.clock,
+                &pool,
+                &mut sink,
+                Some(&cancel.abort),
+            );
+            let hit = r.symbols.first().filter(|_| sink.0.manifold.is_some());
+            if let Some(sym) = hit {
+                sink.0.winning_channel = sym.channel;
+                sink.0.unmasked_bits.clone_from(&sym.payload.unmasked_bits);
+            }
+            let snap = (with_trace == 4 || hit.is_some()).then_some(sink.0);
+            (r, snap)
+        } else if with_trace != 0 {
+            let mut sink = RecordingTraceSink::new();
+            sink.snapshot.include_failed_reads = with_trace == 5;
+            let r = eng.inner.decode_with_pool_trace_and_abort(
+                view,
+                &cfg,
+                &eng.clock,
+                &pool,
+                &mut sink,
+                Some(&cancel.abort),
+            );
+            (r, Some(sink.into_snapshot()))
+        } else {
+            let mut sink = NullTraceSink;
+            let r = eng.inner.decode_with_pool_trace_and_abort(
+                view,
+                &cfg,
+                &eng.clock,
+                &pool,
+                &mut sink,
+                Some(&cancel.abort),
+            );
+            (r, None)
+        };
+
+        let views: Vec<WireSymbolView<'_>> = res
+            .symbols
+            .iter()
+            .map(|sym| {
+                let p = &sym.payload;
+                WireSymbolView {
+                    version: p.version.0,
+                    ec_level_code: ec_index(p.ec_level),
+                    mask: p.mask,
+                    format_errors: p.format_errors,
+                    rs_errors_corrected: p.total_rs_errors_corrected as u32,
+                    fnc1_first_position: p.fnc1_first_position,
+                    structured_append: p
+                        .structured_append
+                        .map(|sa| (sa.symbol_index, sa.total_symbols, sa.parity)),
+                    corners: sym.corners,
+                    channel: sym.channel,
+                    text: &p.text,
+                    raw_bytes: &p.raw_bytes,
+                    data_codewords: &p.data_codewords,
+                    fnc1_second_indicator: p.fnc1_second_indicator.as_deref().unwrap_or(""),
+                    rs_blocks: &p.rs_blocks,
+                    segments: &p.segments,
+                }
+            })
+            .collect();
+
+        let serialize = if matches!(with_trace, 4 | 5) {
+            qristal_trace::wire::serialize_recovery_wire
+        } else {
+            serialize_decode_wire_with_status
+        };
+        serialize(
+            &mut eng.wire_buf,
+            &views,
+            res.hypothesis_evaluations,
+            &res.timings,
+            snap_opt.as_ref(),
+            res.status,
+        );
+
+        let len = eng.wire_buf.len();
+        if !out_wire_buf.is_null() && out_wire_cap >= len {
+            unsafe {
+                std::ptr::copy_nonoverlapping(eng.wire_buf.as_ptr(), out_wire_buf, len);
+            }
         }
-    }
-    len
+        len
+    })
 }
 
 /// Encodes UTF-8 text or raw bytes into canonical `QRE1` binary wire bytes.
@@ -424,69 +594,72 @@ pub unsafe extern "C" fn qristal_encode_wire(
     out_wire_buf: *mut u8,
     out_wire_cap: usize,
 ) -> usize {
-    if engine.is_null() || (input_len > 0 && input_ptr.is_null()) {
+    if engine.is_null() || input_len > isize::MAX as usize || (input_len > 0 && input_ptr.is_null())
+    {
         return 0;
     }
-    let eng = unsafe { &mut *engine };
-    eng.wire_buf.clear();
-    let payload = if input_len == 0 {
-        &[][..]
-    } else {
-        unsafe { std::slice::from_raw_parts(input_ptr, input_len) }
-    };
-    let ec = match ec_level {
-        0 => EcLevel::L,
-        2 => EcLevel::Q,
-        3 => EcLevel::H,
-        _ => EcLevel::M,
-    };
-    let opts = EncodeOptions {
-        ec_level: ec,
-        version: Version::new(version_or_zero),
-        mask: if (0..=7).contains(&mask_or_neg1) {
-            Some(mask_or_neg1 as u8)
+    guarded_call(unsafe { &(*engine).cancel.failed }, 0, || {
+        let eng = unsafe { &mut (*engine).state };
+        eng.wire_buf.clear();
+        let payload = if input_len == 0 {
+            &[][..]
         } else {
-            None
-        },
-        emit_utf8_eci: emit_utf8_eci != 0,
-    };
-    let enc_res = if is_raw_bytes != 0 {
-        encode_bytes(payload, opts)
-    } else {
-        match std::str::from_utf8(payload) {
-            Ok(s) => encode_str(s, opts),
-            Err(_) => encode_bytes(payload, opts),
+            unsafe { std::slice::from_raw_parts(input_ptr, input_len) }
+        };
+        let ec = match ec_level {
+            0 => EcLevel::L,
+            2 => EcLevel::Q,
+            3 => EcLevel::H,
+            _ => EcLevel::M,
+        };
+        let opts = EncodeOptions {
+            ec_level: ec,
+            version: Version::new(version_or_zero),
+            mask: if (0..=7).contains(&mask_or_neg1) {
+                Some(mask_or_neg1 as u8)
+            } else {
+                None
+            },
+            emit_utf8_eci: emit_utf8_eci != 0,
+        };
+        let enc_res = if is_raw_bytes != 0 {
+            encode_bytes(payload, opts)
+        } else {
+            match std::str::from_utf8(payload) {
+                Ok(s) => encode_str(s, opts),
+                Err(_) => encode_bytes(payload, opts),
+            }
+        };
+        let Ok(enc) = enc_res else {
+            return 0;
+        };
+        let view = WireEncodeView {
+            version: enc.version.0,
+            ec_level_code: ec_index(enc.ec_level),
+            mask: enc.mask,
+            size: enc.size,
+            modules: &enc.modules,
+            penalty_score: enc.penalty_score,
+        };
+        serialize_encode_wire(&mut eng.wire_buf, &view);
+        let len = eng.wire_buf.len();
+        if !out_wire_buf.is_null() && out_wire_cap >= len {
+            unsafe {
+                std::ptr::copy_nonoverlapping(eng.wire_buf.as_ptr(), out_wire_buf, len);
+            }
         }
-    };
-    let Ok(enc) = enc_res else {
-        return 0;
-    };
-    let view = WireEncodeView {
-        version: enc.version.0,
-        ec_level_code: ec_index(enc.ec_level),
-        mask: enc.mask,
-        size: enc.size,
-        modules: &enc.modules,
-        penalty_score: enc.penalty_score,
-    };
-    serialize_encode_wire(&mut eng.wire_buf, &view);
-    let len = eng.wire_buf.len();
-    if !out_wire_buf.is_null() && out_wire_cap >= len {
-        unsafe {
-            std::ptr::copy_nonoverlapping(eng.wire_buf.as_ptr(), out_wire_buf, len);
-        }
-    }
-    len
+        len
+    })
 }
 
 /// # Safety
 /// `engine` must be a valid `QristalEngine*` or null.
 #[no_mangle]
 pub unsafe extern "C" fn qristal_engine_wire_ptr(engine: *const QristalEngine) -> *const u8 {
-    if engine.is_null() {
+    if engine.is_null() || unsafe { qristal_engine_failed(engine) } {
         std::ptr::null()
     } else {
-        unsafe { (*engine).wire_buf.as_ptr() }
+        unsafe { (*engine).state.wire_buf.as_ptr() }
     }
 }
 
@@ -494,10 +667,10 @@ pub unsafe extern "C" fn qristal_engine_wire_ptr(engine: *const QristalEngine) -
 /// `engine` must be a valid `QristalEngine*` or null.
 #[no_mangle]
 pub unsafe extern "C" fn qristal_engine_wire_len(engine: *const QristalEngine) -> usize {
-    if engine.is_null() {
+    if engine.is_null() || unsafe { qristal_engine_failed(engine) } {
         0
     } else {
-        unsafe { (*engine).wire_buf.len() }
+        unsafe { (*engine).state.wire_buf.len() }
     }
 }
 
@@ -510,41 +683,44 @@ pub unsafe extern "C" fn qristal_encode_utf8(
     version_or_zero: u8,
     mask_or_neg1: i8,
 ) -> *mut QristalEncodeResult {
-    if text_utf8.is_null() {
-        return std::ptr::null_mut();
-    }
-    let Ok(s) = unsafe { CStr::from_ptr(text_utf8) }.to_str() else {
-        return std::ptr::null_mut();
-    };
-    let ec = match ec_level {
-        0 => EcLevel::L,
-        2 => EcLevel::Q,
-        3 => EcLevel::H,
-        _ => EcLevel::M,
-    };
-    let opts = EncodeOptions {
-        ec_level: ec,
-        version: Version::new(version_or_zero),
-        mask: if (0..=7).contains(&mask_or_neg1) {
-            Some(mask_or_neg1 as u8)
-        } else {
-            None
-        },
-        emit_utf8_eci: false,
-    };
-    let Ok(enc) = encode_str(s, opts) else {
-        return std::ptr::null_mut();
-    };
-    let boxed = enc.modules.into_boxed_slice();
-    let ptr = boxed.as_ptr();
-    Box::into_raw(Box::new(QristalEncodeResult {
-        modules: ptr,
-        size: enc.size,
-        version: enc.version.0,
-        ec_level: ec_index(enc.ec_level),
-        mask: enc.mask,
-        _owned_modules: boxed,
-    }))
+    std::panic::catch_unwind(|| {
+        if text_utf8.is_null() {
+            return std::ptr::null_mut();
+        }
+        let Ok(s) = unsafe { CStr::from_ptr(text_utf8) }.to_str() else {
+            return std::ptr::null_mut();
+        };
+        let ec = match ec_level {
+            0 => EcLevel::L,
+            2 => EcLevel::Q,
+            3 => EcLevel::H,
+            _ => EcLevel::M,
+        };
+        let opts = EncodeOptions {
+            ec_level: ec,
+            version: Version::new(version_or_zero),
+            mask: if (0..=7).contains(&mask_or_neg1) {
+                Some(mask_or_neg1 as u8)
+            } else {
+                None
+            },
+            emit_utf8_eci: false,
+        };
+        let Ok(enc) = encode_str(s, opts) else {
+            return std::ptr::null_mut();
+        };
+        let boxed = enc.modules.into_boxed_slice();
+        let ptr = boxed.as_ptr();
+        Box::into_raw(Box::new(QristalEncodeResult {
+            modules: ptr,
+            size: enc.size,
+            version: enc.version.0,
+            ec_level: ec_index(enc.ec_level),
+            mask: enc.mask,
+            _owned_modules: boxed,
+        }))
+    })
+    .unwrap_or(std::ptr::null_mut())
 }
 
 /// # Safety
@@ -559,6 +735,51 @@ pub unsafe extern "C" fn qristal_encode_result_free(result: *mut QristalEncodeRe
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn admitted_cancel_and_shutdown_have_distinct_lifetimes() {
+        let engine = qristal_engine_create();
+        let pixels = [255u8; 32 * 32];
+        let mut wire = [0u8; 256];
+        unsafe {
+            qristal_engine_prepare_decode(engine);
+            qristal_engine_request_abort(engine);
+            let mut status = || {
+                assert!(
+                    qristal_decode_planar_wire(
+                        engine,
+                        pixels.as_ptr(),
+                        32,
+                        32,
+                        32,
+                        1,
+                        0,
+                        42,
+                        1,
+                        0,
+                        wire.as_mut_ptr(),
+                        wire.len()
+                    ) >= 72
+                );
+                wire[69]
+            };
+            assert_eq!(status(), qristal_trace::SearchStatus::Cancelled as u8);
+            assert_eq!(status(), qristal_trace::SearchStatus::Complete as u8);
+            qristal_engine_shutdown(engine);
+            qristal_engine_prepare_decode(engine);
+            assert_eq!(status(), qristal_trace::SearchStatus::Cancelled as u8);
+            assert_eq!(status(), qristal_trace::SearchStatus::Cancelled as u8);
+            qristal_engine_destroy(engine);
+        }
+    }
+
+    #[test]
+    fn internal_failure_retires_the_handle() {
+        let failed = AtomicBool::new(false);
+        assert_eq!(guarded_call(&failed, 0, || panic!("test failure")), 0);
+        assert!(failed.load(Ordering::Acquire));
+        assert_eq!(guarded_call(&failed, 0, || 1), 0);
+    }
 
     #[test]
     fn c_abi_encode_and_decode_round_trip() {

@@ -98,6 +98,12 @@ export interface QristalTimingsUs {
 }
 
 export interface QristalTraceSnapshot {
+  wireRevision: number;
+  sampling: string;
+  transposed: boolean;
+  moduleCenters: Float32Array;
+  chart: { cycleRank: number; geometryDof: number; observationRank: number; keyBits: number;
+    retainedJoins: number; verifiedJoins: number; coupledFit: boolean; shifts: [number, number][] } | null;
   conditioned: QristalFrameConditionTrace | null;
   winningChannel: string;
   finders: QristalFinderTrace[];
@@ -117,6 +123,7 @@ export interface QristalTraceSnapshot {
 }
 
 export interface QristalDecodeWireOutput {
+  searchStatus: 'complete' | 'budgetLimited' | 'deadlineReached' | 'cancelled';
   symbols: QristalDecodedSymbol[];
   hypothesisEvaluations: number;
   timings: QristalTimingsUs;
@@ -145,6 +152,8 @@ class WireReader {
     this.u8buf = new Uint8Array(buffer, byteOffset, byteLength);
   }
 
+  remaining(): number { return this.view.byteLength - this.pos; }
+
   u8(): number {
     const v = this.view.getUint8(this.pos);
     this.pos += 1;
@@ -171,6 +180,7 @@ class WireReader {
 
   bytesCopy(): Uint8Array {
     const len = this.u32();
+    if (len > this.remaining()) throw new Error("Truncated QRS1 field");
     const out = this.u8buf.slice(this.pos, this.pos + len);
     this.pos += len;
     return out;
@@ -178,6 +188,7 @@ class WireReader {
 
   str(): string {
     const len = this.u32();
+    if (len > this.remaining()) throw new Error("Truncated QRS1 field");
     const s = UTF8_DECODER.decode(this.u8buf.subarray(this.pos, this.pos + len));
     this.pos += len;
     return s;
@@ -185,6 +196,7 @@ class WireReader {
 
   f32Array(): Float32Array {
     const count = this.u32();
+    if (count > this.remaining() / 4) throw new Error("Truncated QRS1 float array");
     const out = new Float32Array(count);
     for (let i = 0; i < count; i++) {
       out[i] = this.f32();
@@ -251,9 +263,11 @@ export function parseDecodeWire(
   byteOffset: number,
   byteLength: number
 ): QristalDecodeWireOutput {
-  if (byteLength < 64) {
+  if (byteLength > 0 && byteLength < 64) throw new Error("Truncated QRS1 decode result");
+  if (byteLength === 0) {
     return {
       symbols: [],
+      searchStatus: 'complete',
       hypothesisEvaluations: 0,
       timings: {
         conditionUs: 0,
@@ -289,9 +303,14 @@ export function parseDecodeWire(
     totalUs: r.f64(),
   };
   const hasTrace = r.u8() !== 0;
-  r.u8();
-  r.u8();
-  r.u8();
+  const searchStatus = (['complete', 'budgetLimited', 'deadlineReached', 'cancelled'] as const)[r.u8()];
+  if (!searchStatus) throw new Error('Invalid QRS1 search status');
+  const wireRevision = r.u8();
+  const flags = r.u8();
+  const sampling = ['unknown', 'direct', 'adaptive', 'rectified', 'exposure', 'global',
+    'adaptive-seam', 'global-seam', 'weighted', 'joined', 'temporal'][flags & 127];
+  if (wireRevision > 1 || (!wireRevision && flags) || !sampling) throw new Error('Unsupported QRS1 sampling header');
+  const transposed = (flags & 128) !== 0;
 
   const symbols: QristalDecodedSymbol[] = [];
   for (let i = 0; i < symbolCount; i++) {
@@ -438,7 +457,27 @@ export function parseDecodeWire(
     const rsBlocks = r.rsBlocks();
     const segments = r.segments();
 
+    let moduleCenters: Float32Array = new Float32Array(0);
+    let chart: QristalTraceSnapshot['chart'] = null;
+    if (r.remaining() >= 4 && r.u32() === 0x314d5351) {
+      moduleCenters = r.f32Array();
+      if (qrSize > 177 || moduleCenters.length !== qrSize * qrSize * 2) throw new Error('Invalid module-center count');
+      if (r.u8()) {
+        const cycleRank = r.u32(), geometryDof = r.u32(), observationRank = r.u32(), keyBits = r.u32();
+        const retainedJoins = r.u32(), verifiedJoins = r.u32(), coupledFit = r.u8() !== 0;
+        const count = r.u32();
+        if (count * 2 > r.remaining()) throw new Error('Invalid chart shift count');
+        const shifts: [number, number][] = [];
+        for (let i = 0; i < count; i++) shifts.push([(r.u8() << 24) >> 24, (r.u8() << 24) >> 24]);
+        chart = { cycleRank, geometryDof, observationRank, keyBits, retainedJoins, verifiedJoins, coupledFit, shifts };
+      }
+    }
+    if (rectifiedSize * rectifiedSize !== rectifiedGray.length ||
+        (wireRevision === 1 && rectifiedSize > 0 && sampling !== 'rectified') ||
+        (softLlr.length && softLlr.length !== qrSize * qrSize) ||
+        triState.length !== softLlr.length) throw new Error('Inconsistent QRS1 trace dimensions');
     trace = {
+      moduleCenters, chart, wireRevision, sampling, transposed,
       conditioned,
       winningChannel,
       finders,
@@ -461,6 +500,7 @@ export function parseDecodeWire(
   return {
     symbols,
     hypothesisEvaluations,
+    searchStatus,
     timings,
     trace,
   };

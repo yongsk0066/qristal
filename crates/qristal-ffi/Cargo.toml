@@ -8,16 +8,20 @@ repository.workspace = true
 documentation.workspace = true
 keywords.workspace = true
 categories.workspace = true
+readme.workspace = true
 description = "Stable C99 ABI (cdylib / staticlib) for qristal across Linux, Windows, and macOS"
 
 [lib]
 crate-type = ["cdylib", "staticlib", "rlib"]
 
+[features]
+learned-lattice = ["qristal-vision/learned-lattice"]
+
 [dependencies]
-qristal-trace = { path = "../qristal-trace", features = ["std"] }
-qristal-hal = { path = "../qristal-hal", features = ["std"] }
-qristal-codec = { path = "../qristal-codec", features = ["std", "decode", "encode"] }
-qristal-vision = { path = "../qristal-vision", features = ["std"] }
+qristal-trace = { path = "../qristal-trace", version = "0.5.0", features = ["std"] }
+qristal-hal = { path = "../qristal-hal", version = "0.5.0", features = ["std"] }
+qristal-codec = { path = "../qristal-codec", version = "0.5.0", features = ["std", "decode", "encode"] }
+qristal-vision = { path = "../qristal-vision", version = "0.5.0", features = ["std"] }
 
 [lints]
 workspace = true

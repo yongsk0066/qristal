@@ -105,7 +105,7 @@ public final class JniSmokeTest {
                 0, // GRAY8
                 100,
                 1,
-                true, // withTrace=true exercises full trace serialization too!
+                1, // withTrace=true exercises full trace serialization too!
                 tinyWire
             );
             if (neededLen <= 64) {
@@ -173,7 +173,7 @@ public final class JniSmokeTest {
                 0,
                 100,
                 1,
-                false,
+                0,
                 heapWire
             );
             if (heapLen <= 64) {

@@ -10,8 +10,8 @@ export { QristalWebGpuPreprocessor } from './webgpu.ts';
 
 export interface QristalDecodeOptions {
   /**
-   * Soft deadline in milliseconds (`0` = exhaustive offline, `42` = realtime 24fps camera mode).
-   * Default: `0` (exhaustive offline).
+   * Cooperative deadline in milliseconds. The call can run past this target.
+   * A missing or zero value selects bounded offline search.
    */
   deadlineMs?: number;
   /**
@@ -20,8 +20,8 @@ export interface QristalDecodeOptions {
    */
   maxSymbols?: number;
   /**
-   * Capture full Stage I..V visual telemetry (`DecodeTraceSnapshot`) for `qr-visualizer`.
-   * Default: `false` (`NullTraceSink`, `0.00ms` overhead).
+   * Capture diagnostic samples and available stages for inspection.
+   * Defaults to `false`.
    */
   withTrace?: boolean;
 }
@@ -37,6 +37,7 @@ export interface QristalEncodeOptions {
 
 interface QristalWasmExports {
   memory: WebAssembly.Memory;
+  qristal_observation_policy?: () => number;
   qristal_prepare_rgba(width: number, height: number): number;
   qristal_prepare_gray(width: number, height: number): number;
   qristal_decode(deadlineMs: number, maxSymbols: number, withTrace: number): number;
@@ -102,6 +103,15 @@ export class QristalWebEngine {
 
   private constructor(exports: QristalWasmExports) {
     this.exports = exports;
+  }
+
+  /** The policy of the loaded module. Earlier binaries do not report this. */
+  get observationPolicy(): 'analytic' | 'adaptive' | undefined {
+    const id = this.exports.qristal_observation_policy?.();
+    if (id === undefined) return undefined;
+    if (id === 0) return 'analytic';
+    if (id === 1) return 'adaptive';
+    throw new Error('Unrecognized qristal observation policy');
   }
 
   static async create(wasmSource?: URL | string | BufferSource): Promise<QristalWebEngine> {
@@ -173,7 +183,8 @@ export class QristalWebEngine {
   }
 
   /**
-   * Signals cooperative preemption to abort an in-flight decode at the next sub-millisecond rung check.
+   * Signals cooperative cancellation. Each new synchronous decode resets the flag.
+   * A callback queued on the same JS thread cannot preempt a running decode.
    */
   requestAbort(): void {
     this.exports.qristal_request_abort?.();

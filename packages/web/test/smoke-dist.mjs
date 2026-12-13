@@ -7,7 +7,7 @@ function assert(condition, message) {
 }
 
 const engine = await QristalWebEngine.create();
-const payload = 'https://github.com/yongsk0066/qristal — v0.3.0 dist ESM';
+const payload = 'https://github.com/yongsk0066/qristal — v0.5.0 dist ESM';
 
 const enc = engine.encode(payload, { ecLevel: 'M' });
 const pitch = 5;

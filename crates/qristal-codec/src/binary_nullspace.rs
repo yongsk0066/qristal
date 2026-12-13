@@ -22,11 +22,12 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use qristal_hal::{fwht_f32_inplace, fwht_f32x4_inplace, VerificationLedger};
+use crate::syndrome::Distance;
+use qristal_hal::{fwht_f32_inplace, fwht_f32x4_inplace, BudgetTracker, VerificationLedger};
 use qristal_trace::RsBlockTrace;
 
 use crate::decode::{
-    decode_soft_grid_with_context, extract_soft_version_info, parse_iso18004_bitstream,
+    decode_soft_grid_with_budget, extract_soft_version_info, parse_iso18004_bitstream,
     rank_soft_format_candidates, DecodedQrPayload, SoftGrid,
 };
 use crate::gf_rs::{compute_syndromes, gf_exp, gf_mul};
@@ -77,7 +78,11 @@ pub struct RecoveryCertificate {
     pub topological_rank_gain: u8,
     /// Multi-block punctured Geometric Syndrome Distance lower bound `d_G` in RS symbols (Lean 4 Theorem 5).
     pub geometric_distance_lb: u16,
-    /// Conservative base-2 log upper bound on cumulative frame-level RS false-positive probability (`<= -24`).
+    /// A zero compatibility field may also indicate unknown or sampled-only.
+    pub geometric_distance: Distance,
+    pub topological_distance: Distance,
+    /// Model-dependent accounting under the configured parity null and
+    /// selection penalty. This does not measure a real image FPR.
     pub union_bound_log2_fpr: i32,
     /// Fraction of confident observed modules (`|LLR| >= 2.0`) matching the re-synthesized codeword bits.
     pub optical_anchor_agreement: f32,
@@ -85,11 +90,11 @@ pub struct RecoveryCertificate {
     pub parity_budget: ParityBudgetDecomposition,
     /// Squared Quotient-Optical separation `E_Q(z_(2)) - E_Q(z_(1))` (`0.0` when `nullity == 0` or 1D LLR).
     pub dual_observability_margin_sq: f32,
-    /// Exact L2 Quotient-Optical perturbation stability radius `\rho_{cert} = min_{z != z*} (E_Q(z) - E_Q(z*)) / (2 d_Q(z, z*))`.
+    /// Zero when no optical radius was computed. Conditional L2 radius `\rho_{cert} = min_{z != z*} (E_Q(z) - E_Q(z*)) / (2 d_Q(z, z*))`.
     pub optical_stability_radius: f32,
     /// Effective codeword-level topological rank gain `g = rank(T|_K) - rank(T|_G)`.
     pub topological_codeword_gain: u8,
-    /// Fault-tolerant topological separation distance `d = min_{h in K, Fh != 0} wt(T h)` (`2e + s < d`).
+    /// Guaranteed component, zero when unknown. See topological_distance for `d = min_{h in K, Fh != 0} wt(T h)` (`2e + s < d`).
     pub topological_separation_distance: u8,
 }
 
@@ -1518,6 +1523,15 @@ pub fn decode_coupled_disjoint_basins_certified(
     ctx: &ModuleOpticalContext<'_>,
     basins: &[DisjointBasinCandidate<'_>],
 ) -> Option<(DecodedQrPayload, RecoveryCertificate)> {
+    coupled_basin_observations(ctx, basins, None)
+        .map(|(payload, certificate, _)| (payload, certificate))
+}
+
+fn coupled_basin_observations(
+    ctx: &ModuleOpticalContext<'_>,
+    basins: &[DisjointBasinCandidate<'_>],
+    budget: Option<&BudgetTracker<'_>>,
+) -> Option<(DecodedQrPayload, RecoveryCertificate, SoftGrid)> {
     let base_grid = ctx.base_grid;
     let r_count = basins.len();
     if r_count == 0 || r_count > 32 {
@@ -1525,9 +1539,17 @@ pub fn decode_coupled_disjoint_basins_certified(
     }
     let version = Version::from_matrix_size(base_grid.size)?;
     let size = base_grid.size;
-    if basins
-        .iter()
-        .any(|b| b.mask.len() < size * size || b.shifted_grid.size != size)
+    let more = || budget.is_none_or(BudgetTracker::has_time_budget);
+    if !more()
+        || ctx.topo_constraints.len as usize > ctx.topo_constraints.equations.len()
+        || base_grid.llr.len() != size * size
+        || base_grid.llr.iter().any(|x| !x.is_finite())
+        || basins.iter().any(|b| {
+            b.mask.len() < size * size
+                || b.shifted_grid.size != size
+                || b.shifted_grid.llr.len() != size * size
+                || b.shifted_grid.llr.iter().any(|x| !x.is_finite())
+        })
     {
         return None;
     }
@@ -1554,6 +1576,9 @@ pub fn decode_coupled_disjoint_basins_certified(
     // Verify strict spatial disjointness so `GF(2)` basin superposition is 100% exact
     let mut cell_to_basin = vec![u8::MAX; size * size];
     for (bi, basin) in basins.iter().enumerate() {
+        if !more() {
+            return None;
+        }
         for idx in 0..(size * size) {
             if basin.mask[idx] != 0 && !is_function_module(version, idx / size, idx % size) {
                 if cell_to_basin[idx] != u8::MAX {
@@ -1565,6 +1590,9 @@ pub fn decode_coupled_disjoint_basins_certified(
     }
 
     for fmt in format_cands.into_iter().take(2) {
+        if !more() {
+            return None;
+        }
         if fmt.hamming_errors > 3 {
             continue;
         }
@@ -1584,6 +1612,9 @@ pub fn decode_coupled_disjoint_basins_certified(
         let mut sp = 0usize;
         for col in 0..max_data_len {
             for bi in 0..num_blocks {
+                if !more() {
+                    return None;
+                }
                 let (d_cnt, _) = layout.block_spec(bi);
                 if col < d_cnt {
                     stream_to_block[sp] = (bi, col);
@@ -1593,6 +1624,9 @@ pub fn decode_coupled_disjoint_basins_certified(
         }
         for col in 0..ec_len {
             for bi in 0..num_blocks {
+                if !more() {
+                    return None;
+                }
                 let (d_cnt, _) = layout.block_spec(bi);
                 stream_to_block[sp] = (bi, d_cnt + col);
                 sp += 1;
@@ -1610,6 +1644,9 @@ pub fn decode_coupled_disjoint_basins_certified(
         let mut per_block_seams: Vec<Vec<(f32, usize, f32)>> = vec![Vec::new(); num_blocks];
 
         for bit_stream_idx in 0..total_bits {
+            if bit_stream_idx % 256 == 0 && !more() {
+                return None;
+            }
             let sym_idx = bit_stream_idx >> 3;
             let bit_in_byte = bit_stream_idx & 7;
             let bit_mask = 1u8 << (7 - bit_in_byte);
@@ -1666,7 +1703,19 @@ pub fn decode_coupled_disjoint_basins_certified(
             }
         }
 
-        let active_basins: Vec<usize> = (0..r_count).filter(|&ri| basin_any_flip[ri]).collect();
+        if !basin_any_flip.iter().any(|v| *v) {
+            continue;
+        }
+        // A referenced zero-flip basin remains a nuisance variable.
+        // Removing its column would implicitly pin it to zero.
+        let topo = ctx.topo_constraints;
+        let mentioned = topo.equations[..topo.len as usize]
+            .iter()
+            .fold(topo.anchor_pinned_mask, |m, &e| m | e as u32);
+        let topo_usable = (mentioned as u64) >> r_count == 0;
+        let active_basins: Vec<usize> = (0..r_count)
+            .filter(|&ri| basin_any_flip[ri] || (topo_usable && mentioned & (1 << ri) != 0))
+            .collect();
         let r_act = active_basins.len();
         if r_act == 0 || r_act > 32 {
             continue;
@@ -1681,6 +1730,9 @@ pub fn decode_coupled_disjoint_basins_certified(
             .min(72);
 
         for e_tier in [0usize, max_eb_per_blk / 2, max_eb_per_blk] {
+            if !more() {
+                return None;
+            }
             if e_tier > 0 && per_block_seams.iter().all(Vec::is_empty) {
                 continue;
             }
@@ -1696,11 +1748,15 @@ pub fn decode_coupled_disjoint_basins_certified(
             // GICT In-Flight `[u64; 4]` (`<= 256` bytes/block) MDS Spatial Witness & Punctured Distance trackers:
             let mut blk_erased_syms = vec![[0u64; 4]; num_blocks];
             let mut blk_col_nonerased_syms = vec![vec![[0u64; 4]; r_act]; num_blocks];
+            let mut representatives = vec![None; r_act];
             let mut witness_cnt_t1 = 0u8;
             let mut witness_cnt_t2 = 0u8;
             let pinned_raw_mask = ctx.topo_constraints.anchor_pinned_mask;
 
             for bi in 0..num_blocks {
+                if !more() {
+                    return None;
+                }
                 let (_, tot_len) = layout.block_spec(bi);
                 let has_g = active_basins
                     .iter()
@@ -1738,6 +1794,8 @@ pub fn decode_coupled_disjoint_basins_certified(
                         }
                         if erased_bit_marks.binary_search(&bit_stream_idx).is_err() {
                             blk_col_nonerased_syms[bi][g_col][w] |= b;
+                            representatives[g_col] =
+                                Some((bi, bcol, 1u8 << (7 - (bit_stream_idx & 7))));
                         }
                     }
                 }
@@ -1927,7 +1985,7 @@ pub fn decode_coupled_disjoint_basins_certified(
             //   Tier 2 (`RS` Unpinned `global_q`): Always evaluated when Tier 1 fails OR when Tier 1
             //   lacks fault-tolerant separation (`d < 3` or optical anchor `< 0.94`) to prevent a
             //   corrupted topological pin (`2e + s >= d`) from short-circuiting a competing valid ISO payload!
-            let has_topo = !ctx.topo_constraints.is_empty();
+            let has_topo = topo_usable && !ctx.topo_constraints.is_empty();
 
             // Pack active topological parity rows `T` over active basin indices `0..r_act` for
             // fault-tolerant topological codeword gain `g = rank(T|_K) - rank(T|_G)` and separation
@@ -1956,211 +2014,45 @@ pub fn decode_coupled_disjoint_basins_certified(
                 }
             }
 
-            // Compute exact `g` and `d` on unpinned RS spatial kernel `K = ker(\pi G_joint)` when `has_topo`.
+            // For disjoint basins, one known flipped bit per column
+            // realizes F on spatial coordinates modulo local erasures.
             let (topo_cw_gain_t1, topo_sep_dist_t1) = if has_topo && !active_topo_rows.is_empty() {
-                let (rs_piv_g, rs_free_g, _) = global_q.decomposition();
-                let mut rs_fnk: Vec<(usize, Vec<u64>)> = Vec::new();
-                for lb in local_blocks.iter().flatten() {
-                    for &f_e in &lb.frees_e {
-                        let mut cw_diff = vec![0u64; num_cw_words];
-                        let b0 = lb.erasure_stream_bits[f_e].0;
-                        cw_diff[b0 >> 6] ^= 1u64 << (b0 & 63);
-                        let fw = f_e >> 6;
-                        let fb = 1u64 << (f_e & 63);
-                        for (r, &p_e) in lb.pivots_e.iter().enumerate() {
-                            if (lb.rows[r][fw] & fb) != 0 {
-                                let bp = lb.erasure_stream_bits[p_e].0;
-                                cw_diff[bp >> 6] ^= 1u64 << (bp & 63);
-                            }
-                        }
-                        let _ = insert_fnk_basis(&mut rs_fnk, cw_diff);
-                    }
-                }
-                let mut k_vecs: Vec<(u32, bool)> = Vec::with_capacity(rs_free_g.len());
-                for &fcol in &rs_free_g {
-                    let mut h_mask = 1u32 << fcol;
-                    for &pcol in &rs_piv_g {
-                        if ((global_q.basis[pcol] >> fcol) & 1) != 0 {
-                            h_mask |= 1u32 << pcol;
-                        }
-                    }
-                    let mut cw_diff = vec![0u64; num_cw_words];
-                    for bi in 0..num_blocks {
-                        for (g_col, &b_idx) in active_basins.iter().enumerate() {
-                            if ((h_mask >> g_col) & 1) != 0 {
-                                for &bit_stream_idx in &block_basin_flips[bi][b_idx] {
-                                    cw_diff[bit_stream_idx >> 6] ^= 1u64 << (bit_stream_idx & 63);
-                                }
-                            }
-                        }
-                        if let Some(lb) = &local_blocks[bi] {
-                            for (r, &p_e) in lb.pivots_e.iter().enumerate() {
-                                let mut dx = 0u8;
-                                for g_col in 0..r_act {
-                                    if ((h_mask >> g_col) & 1) != 0 {
-                                        let col = lb.n_eb + g_col;
-                                        if (lb.rows[r][col >> 6] & (1u64 << (col & 63))) != 0 {
-                                            dx ^= 1;
-                                        }
-                                    }
-                                }
-                                if dx != 0 {
-                                    let bp = lb.erasure_stream_bits[p_e].0;
-                                    cw_diff[bp >> 6] ^= 1u64 << (bp & 63);
-                                }
-                            }
-                        }
-                    }
-                    let is_alias = insert_fnk_basis(&mut rs_fnk, cw_diff);
-                    k_vecs.push((h_mask, is_alias));
-                }
-
-                // Rank of `T` restricted to `G` (gauge vectors) and to `K` (all kernel vectors)
-                let gf2_rank_u64 = |cols: &[u64]| -> usize {
-                    let mut basis: Vec<u64> = Vec::new();
-                    for &v_in in cols {
-                        let mut v = v_in;
-                        for &b in &basis {
-                            let msb = 63 - b.leading_zeros();
-                            if ((v >> msb) & 1) != 0 {
-                                v ^= b;
-                            }
-                        }
-                        if v != 0 {
-                            basis.push(v);
-                        }
-                    }
-                    basis.len()
-                };
-                let eval_t_vec = |h_mask: u32| -> u64 {
-                    let mut out = 0u64;
-                    for (ri, &trow) in active_topo_rows.iter().take(64).enumerate() {
-                        if ((trow & h_mask).count_ones() & 1) != 0 {
-                            out |= 1u64 << ri;
-                        }
-                    }
-                    out
-                };
-                let t_g_cols: Vec<u64> = k_vecs
+                let (piv, free, _) = global_q.decomposition();
+                let kernel: Vec<_> = free
                     .iter()
-                    .filter(|&&(_, is_alias)| !is_alias)
-                    .map(|&(hm, _)| eval_t_vec(hm))
+                    .map(|&f| {
+                        piv.iter().fold(1u32 << f, |h, &p| {
+                            h | ((((global_q.basis[p] >> f) & 1) as u32) << p)
+                        })
+                    })
                     .collect();
-                let t_k_cols: Vec<u64> = k_vecs.iter().map(|&(hm, _)| eval_t_vec(hm)).collect();
-                let rank_t_g = gf2_rank_u64(&t_g_cols);
-                let rank_t_k = gf2_rank_u64(&t_k_cols);
-                let g_gain = rank_t_k.saturating_sub(rank_t_g) as u8;
-
-                // Minimum separation weight `d = min_{h in K, Fh != 0} wt(T h)`
-                let alias_idx_mask: u32 = k_vecs
+                let visible = representatives
                     .iter()
                     .enumerate()
-                    .filter(|&(_, &(_, is_a))| is_a)
-                    .fold(0u32, |acc, (idx, _)| acc | (1u32 << idx));
-                let sep_d: u8 = if alias_idx_mask == 0 {
-                    255u8 // No non-gauge spatial aliasing exists in `K`: unconditionally separated
-                } else if k_vecs.len() <= 10 {
-                    let mut min_wt = 255u32;
-                    for comb in 1u32..(1u32 << k_vecs.len()) {
-                        if (comb & alias_idx_mask) == 0 {
-                            continue;
-                        }
-                        let mut h_mask = 0u32;
-                        for (idx, &(hm, _)) in k_vecs.iter().enumerate() {
-                            if ((comb >> idx) & 1) != 0 {
-                                h_mask ^= hm;
-                            }
-                        }
-                        let wt = eval_t_vec(h_mask).count_ones();
-                        if wt < min_wt {
-                            min_wt = wt;
-                        }
-                    }
-                    min_wt.min(255) as u8
-                } else {
-                    let mut min_wt = 255u32;
-                    for &(hm, is_a) in &k_vecs {
-                        if is_a {
-                            min_wt = min_wt.min(eval_t_vec(hm).count_ones());
-                        }
-                    }
-                    min_wt.min(255) as u8
-                };
-                (g_gain, sep_d)
+                    .fold(0, |m, (i, x)| m | (u32::from(x.is_some()) << i));
+                let local_frees = local_blocks
+                    .iter()
+                    .flatten()
+                    .map(|lb| lb.frees_e.len())
+                    .sum();
+                let (info, dist) = crate::observability::separation(
+                    &kernel,
+                    visible,
+                    local_frees,
+                    &active_topo_rows,
+                    more,
+                )?;
+                (info.code_gain() as u8, dist)
             } else {
-                (0u8, 0u8)
+                (0, Distance::Unknown)
             };
-
-            // Precompute exact Theorem 5 punctured multi-block geometric distance lower bound `d_G`
-            // minimized over ALL non-gauge competing spatial transitions `h != 0` (never zeroing on `z_sol == 0`!).
-            let d_prime_blk: Vec<usize> = (0..num_blocks)
-                .map(|bi| {
-                    let u_b = (blk_erased_syms[bi][0].count_ones()
-                        + blk_erased_syms[bi][1].count_ones()
-                        + blk_erased_syms[bi][2].count_ones()
-                        + blk_erased_syms[bi][3].count_ones())
-                        as usize;
-                    (ec_len + 1).saturating_sub(u_b)
-                })
-                .collect();
-            let eval_geom_lb_for_h = |h_mask: u32| -> Option<u16> {
-                let mut sum_lb = 0usize;
-                let mut any_nonerased_sym = false;
-                for bi in 0..num_blocks {
-                    let mut active_sym_u = [0u64; 4];
-                    for g_col in 0..r_act {
-                        if ((h_mask >> g_col) & 1) != 0 {
-                            for w in 0..4 {
-                                active_sym_u[w] |= blk_col_nonerased_syms[bi][g_col][w];
-                            }
-                        }
-                    }
-                    let w_b = (active_sym_u[0].count_ones()
-                        + active_sym_u[1].count_ones()
-                        + active_sym_u[2].count_ones()
-                        + active_sym_u[3].count_ones()) as usize;
-                    if w_b > 0 {
-                        any_nonerased_sym = true;
-                    }
-                    sum_lb += w_b.min(d_prime_blk[bi].saturating_sub(w_b));
-                }
-                any_nonerased_sym.then_some(sum_lb.min(u16::MAX as usize) as u16)
-            };
-            let min_geom_distance_lb: u16 = if r_act <= 10 {
-                let mut best_lb = u16::MAX;
-                for h_mask in 1u32..(1u32 << r_act) {
-                    if let Some(lb) = eval_geom_lb_for_h(h_mask) {
-                        if lb < best_lb {
-                            best_lb = lb;
-                        }
-                    }
-                }
-                if best_lb == u16::MAX {
-                    0
-                } else {
-                    best_lb
-                }
-            } else {
-                let mut best_lb = u16::MAX;
-                for g1 in 0..r_act {
-                    if let Some(lb) = eval_geom_lb_for_h(1u32 << g1) {
-                        best_lb = best_lb.min(lb);
-                    }
-                    for g2 in (g1 + 1)..r_act {
-                        if let Some(lb) = eval_geom_lb_for_h((1u32 << g1) | (1u32 << g2)) {
-                            best_lb = best_lb.min(lb);
-                        }
-                    }
-                }
-                if best_lb == u16::MAX {
-                    0
-                } else {
-                    best_lb
-                }
-            };
-
-            let mut tier_candidates: Vec<(GlobalSpatialQuotientBasis, u8, u8, u8, u8, bool)> =
-                Vec::with_capacity(2);
+            let geom_distance = crate::observability::geometric_distance(
+                &blk_col_nonerased_syms,
+                &blk_erased_syms,
+                ec_len,
+                more,
+            )?;
+            let mut tier_candidates = Vec::with_capacity(2);
             if has_topo {
                 let mut tier1_q = global_q;
                 tier1_q.fold_topological_code(&ctx.topo_constraints, &active_basins);
@@ -2174,9 +2066,9 @@ pub fn decode_coupled_disjoint_basins_certified(
                     true,
                 ));
             }
-            tier_candidates.push((global_q, witness_cnt_t2, 0u8, 0u8, 0u8, false));
+            tier_candidates.push((global_q, witness_cnt_t2, 0u8, 0u8, Distance::Unknown, false));
 
-            let mut tier1_best: Option<(DecodedQrPayload, RecoveryCertificate)> = None;
+            let mut tier1_best: Option<(DecodedQrPayload, RecoveryCertificate, SoftGrid)> = None;
 
             for (cand_q, witness_cnt, topo_rank_gain, topo_cw_gain, topo_sep_dist, is_tier1) in
                 tier_candidates
@@ -2225,6 +2117,9 @@ pub fn decode_coupled_disjoint_basins_certified(
                 // 2. Type-II homogeneous generators: spatial quotient kernel `(h^{(f)}, \delta x^{(f)})`
                 let mut true_alias_col_mask = 0u32;
                 for &fcol in &free_g {
+                    if !more() {
+                        return None;
+                    }
                     let mut h = vec![0u8; r_act];
                     h[fcol] = 1;
                     for &pcol in &piv_g {
@@ -2234,6 +2129,9 @@ pub fn decode_coupled_disjoint_basins_certified(
                     }
                     let mut cw_diff = vec![0u64; num_cw_words];
                     for bi in 0..num_blocks {
+                        if !more() {
+                            return None;
+                        }
                         for (g_col, &b_idx) in active_basins.iter().enumerate() {
                             if h[g_col] != 0 {
                                 for &bit_stream_idx in &block_basin_flips[bi][b_idx] {
@@ -2308,9 +2206,15 @@ pub fn decode_coupled_disjoint_basins_certified(
                 // then enumerate ALL `1 << aliasing_nullity` distinct RS codewords `c_0 ^ span(fnk_basis)`!
                 let mut base_particular: Option<(Vec<u8>, Vec<Vec<u8>>)> = None;
                 for z_sol in &z_reps {
+                    if !more() {
+                        return None;
+                    }
                     let mut corrected_blocks = working_bufs.clone();
                     let mut backsub_ok = true;
                     for bi in 0..num_blocks {
+                        if !more() {
+                            return None;
+                        }
                         for (g_col, &b_idx) in active_basins.iter().enumerate() {
                             if z_sol[g_col] != 0 {
                                 for &bit_stream_idx in &block_basin_flips[bi][b_idx] {
@@ -2368,6 +2272,9 @@ pub fn decode_coupled_disjoint_basins_certified(
                     }
                     let mut all_syn_ok = true;
                     for bi in 0..num_blocks {
+                        if !more() {
+                            return None;
+                        }
                         let mut verify_syn = [0u8; 68];
                         if !compute_syndromes(&corrected_blocks[bi], ec_len, &mut verify_syn) {
                             all_syn_ok = false;
@@ -2379,15 +2286,19 @@ pub fn decode_coupled_disjoint_basins_certified(
                         break;
                     }
                 }
-                let Some((ref z_anchor, ref particular_blocks)) = base_particular else {
+                let Some((_, ref particular_blocks)) = base_particular else {
                     continue;
                 };
 
-                let mut unique_accepted: Option<(DecodedQrPayload, RecoveryCertificate)> = None;
+                let mut unique_accepted: Option<(DecodedQrPayload, RecoveryCertificate, SoftGrid)> =
+                    None;
                 let mut ambiguous_payloads = false;
                 let coset_count = 1usize << aliasing_nullity;
 
                 for coset_mask in 0..coset_count {
+                    if !more() {
+                        return None;
+                    }
                     let mut corrected_blocks = particular_blocks.clone();
                     if coset_mask != 0 {
                         let mut delta_words = vec![0u64; num_cw_words];
@@ -2419,6 +2330,9 @@ pub fn decode_coupled_disjoint_basins_certified(
                     let mut total_fixed = 0usize;
 
                     for bi in 0..num_blocks {
+                        if !more() {
+                            return None;
+                        }
                         let (d_cnt, tot_cnt) = layout.block_spec(bi);
                         let mut verify_syn = [0u8; 68];
                         if !compute_syndromes(&corrected_blocks[bi], ec_len, &mut verify_syn) {
@@ -2448,10 +2362,28 @@ pub fn decode_coupled_disjoint_basins_certified(
 
                     // Optical Anchor Agreement Gate: evaluate best anchor fit over `z_reps` compatible with coset
                     let mut best_anchor_agreement = 0.0_f32;
+                    let mut best_z = None;
                     for z_eval in &z_reps {
+                        if !more() {
+                            return None;
+                        }
+                        // An RS coset may only borrow anchors from its own
+                        // spatial representative. Check known bits before
+                        // soft scores (two different valid words can be close).
+                        if representatives.iter().zip(z_eval).any(|(r, &z)| {
+                            r.is_some_and(|(bi, j, bit)| {
+                                ((corrected_blocks[bi][j] ^ block_bufs[bi][j]) & bit != 0)
+                                    != (z != 0)
+                            })
+                        }) {
+                            continue;
+                        }
                         let mut anchor_checked = 0usize;
                         let mut anchor_matched = 0usize;
                         for bit_stream_idx in 0..total_bits {
+                            if bit_stream_idx % 256 == 0 && !more() {
+                                return None;
+                            }
                             let (r_u8, c_u8) = coords[bit_stream_idx];
                             let r = usize::from(r_u8);
                             let c = usize::from(c_u8);
@@ -2480,16 +2412,18 @@ pub fn decode_coupled_disjoint_basins_certified(
                                 }
                             }
                         }
-                        let agree = if anchor_checked > 0 {
-                            anchor_matched as f32 / anchor_checked as f32
-                        } else {
-                            1.0
-                        };
-                        if agree > best_anchor_agreement {
+                        if anchor_checked == 0 {
+                            continue;
+                        }
+                        let agree = anchor_matched as f32 / anchor_checked as f32;
+                        if best_z.is_none() || agree > best_anchor_agreement {
+                            best_z = Some(z_eval);
                             best_anchor_agreement = agree;
                         }
                     }
-                    let _ = z_anchor;
+                    let Some(z) = best_z else {
+                        continue;
+                    };
 
                     let parity_budget = ParityBudgetDecomposition {
                         total_parity_bits: total_m,
@@ -2505,14 +2439,17 @@ pub fn decode_coupled_disjoint_basins_certified(
                         aliasing_nullity,
                         witness_block_count: witness_cnt,
                         topological_rank_gain: topo_rank_gain,
-                        geometric_distance_lb: min_geom_distance_lb,
+                        geometric_distance_lb: geom_distance.guaranteed().unwrap_or(0),
+                        geometric_distance: geom_distance,
+                        topological_distance: topo_sep_dist,
                         union_bound_log2_fpr: union_log2_branch,
                         optical_anchor_agreement: best_anchor_agreement,
                         parity_budget,
                         dual_observability_margin_sq: 0.0,
                         optical_stability_radius: 0.0,
                         topological_codeword_gain: topo_cw_gain,
-                        topological_separation_distance: topo_sep_dist,
+                        topological_separation_distance: topo_sep_dist.guaranteed().unwrap_or(0)
+                            as u8,
                     };
                     let min_anchor_gate = if aliasing_nullity > 0 { 0.86 } else { 0.76 };
                     if cert.union_bound_log2_fpr > -20
@@ -2533,7 +2470,7 @@ pub fn decode_coupled_disjoint_basins_certified(
                         continue;
                     };
 
-                    if let Some((prev_pay, _)) = &unique_accepted {
+                    if let Some((prev_pay, _, _)) = &unique_accepted {
                         if prev_pay.data_codewords != data_codewords {
                             ambiguous_payloads = true;
                             break;
@@ -2541,10 +2478,29 @@ pub fn decode_coupled_disjoint_basins_certified(
                         continue;
                     }
 
+                    // Store the optical representative actually used by the acceptance score.
+                    // Erasure variables have no measured sign in the replayed observation.
+                    let mut observations = base_grid.clone();
+                    for (i, &basin) in active_basins.iter().enumerate() {
+                        if z[i] == 0 {
+                            continue;
+                        }
+                        for (cell, &tag) in cell_to_basin.iter().enumerate() {
+                            if usize::from(tag) == basin {
+                                observations.llr[cell] = basins[basin].shifted_grid.llr[cell];
+                            }
+                        }
+                    }
+                    for seams in &per_block_seams {
+                        for &(_, bit, _) in seams.iter().take(e_tier) {
+                            let (r, c) = coords[bit];
+                            observations.llr[usize::from(r) * size + usize::from(c)] = 0.;
+                        }
+                    }
                     let mut unmasked_bits = vec![0u8; size * size];
                     for r in 0..size {
                         for c in 0..size {
-                            let raw_bit = u8::from(base_grid.llr[r * size + c] < 0.0);
+                            let raw_bit = u8::from(observations.llr[r * size + c] < 0.0);
                             unmasked_bits[r * size + c] = if is_function_module(version, r, c) {
                                 raw_bit
                             } else {
@@ -2555,6 +2511,7 @@ pub fn decode_coupled_disjoint_basins_certified(
 
                     unique_accepted = Some((
                         DecodedQrPayload {
+                            transposed: false,
                             text,
                             raw_bytes,
                             data_codewords,
@@ -2571,6 +2528,7 @@ pub fn decode_coupled_disjoint_basins_certified(
                             unmasked_bits,
                         },
                         cert,
+                        observations,
                     ));
                 }
 
@@ -2580,15 +2538,19 @@ pub fn decode_coupled_disjoint_basins_certified(
                             // If Tier 1 has strong fault-tolerant separation (`d >= 3`) AND strong
                             // optical anchor agreement (`>= 0.94`), return immediately; otherwise
                             // cross-check Tier 2 unpinned to guard against a corrupted pin!
-                            if res.1.topological_separation_distance >= 3
+                            if res
+                                .1
+                                .topological_distance
+                                .guaranteed()
+                                .is_some_and(|d| d >= 3)
                                 && res.1.optical_anchor_agreement >= 0.94
                             {
                                 return Some(res);
                             }
                             tier1_best = Some(res);
-                        } else if let Some((p1, c1)) = tier1_best.take() {
+                        } else if let Some((p1, c1, g1)) = tier1_best.take() {
                             if p1.data_codewords == res.0.data_codewords {
-                                return Some((p1, c1));
+                                return Some((p1, c1, g1));
                             } else if res.1.optical_anchor_agreement
                                 >= c1.optical_anchor_agreement + 0.04
                             {
@@ -2596,7 +2558,7 @@ pub fn decode_coupled_disjoint_basins_certified(
                             } else if c1.optical_anchor_agreement
                                 >= res.1.optical_anchor_agreement + 0.04
                             {
-                                return Some((p1, c1));
+                                return Some((p1, c1, g1));
                             }
                             // Competing Tier-1 vs Tier-2 distinct valid ISO payloads with tied anchor score -> reject!
                             return None;
@@ -2630,9 +2592,32 @@ pub fn try_disjoint_phase_slip_recovery_with_context(
     ctx: &ModuleOpticalContext<'_>,
     explicit_basin_masks: &[Vec<u8>],
 ) -> Option<DecodedQrPayload> {
+    try_disjoint_phase_slip_with_grid(ctx, explicit_basin_masks).map(|(payload, _)| payload)
+}
+
+/// Returns the optical grid of the accepted splice or basin representative, with seam erasures.
+pub fn try_disjoint_phase_slip_with_grid(
+    ctx: &ModuleOpticalContext<'_>,
+    explicit_basin_masks: &[Vec<u8>],
+) -> Option<(DecodedQrPayload, SoftGrid)> {
+    try_disjoint_phase_slip_with_budget(ctx, explicit_basin_masks, None)
+}
+
+/// A splice, projected block or coset in progress is never a read.
+/// The frame ledger stays charged if the caller runs out of time.
+pub fn try_disjoint_phase_slip_with_budget(
+    ctx: &ModuleOpticalContext<'_>,
+    explicit_basin_masks: &[Vec<u8>],
+    budget: Option<&BudgetTracker<'_>>,
+) -> Option<(DecodedQrPayload, SoftGrid)> {
+    let more = || budget.is_none_or(BudgetTracker::has_time_budget);
     let base_grid = ctx.base_grid;
     let size = base_grid.size;
     let ver = Version::from_matrix_size(size)?;
+    if !more() || base_grid.llr.len() != size * size || base_grid.llr.iter().any(|x| !x.is_finite())
+    {
+        return None;
+    }
     let finder_guard = 8usize;
     let nf = size as f32;
 
@@ -2648,6 +2633,9 @@ pub fn try_disjoint_phase_slip_recovery_with_context(
         SoftGrid { size, llr: out }
     };
 
+    if !more() {
+        return None;
+    }
     let shifts = [
         build_shifted(0, -1),
         build_shifted(0, 1),
@@ -2656,9 +2644,36 @@ pub fn try_disjoint_phase_slip_recovery_with_context(
     ];
 
     // 1. Fast (< 0.14 ms) Oblique & Half-Plane Function-Verified Seam-Collar Splice (`<= 6` top candidates)
+    // Every seam compares the same timing/alignment cells. Enumerate those
+    // once so each candidate pays only for its half-plane test.
+    let mut function_samples = Vec::new();
+    for r in 0..size {
+        for c in 0..size {
+            if (r < finder_guard && (c < finder_guard || c + finder_guard >= size))
+                || (r + finder_guard >= size && c < finder_guard)
+            {
+                continue;
+            }
+            if let Some(truth) = fixed_function_bit(ver, r, c) {
+                let cell = r * size + c;
+                let u = (c as f32 + 0.5) / nf - 0.5;
+                let v = (r as f32 + 0.5) / nf - 0.5;
+                function_samples.push((
+                    u,
+                    v,
+                    cell,
+                    truth,
+                    u8::from(base_grid.llr[cell] < 0.0) == truth,
+                ));
+            }
+        }
+    }
     let collar = 1.90 / nf;
     let mut ranked_seams: Vec<(i32, usize, usize, f32, f32, f32)> = Vec::with_capacity(64);
     for (s_idx, shifted) in shifts.iter().enumerate() {
+        if !more() {
+            return None;
+        }
         let dc_nonzero = s_idx < 2;
         let normals: &[(f32, f32)] = if dc_nonzero {
             &[(1.0, 0.0), (0.82, 0.57), (0.82, -0.57)]
@@ -2671,25 +2686,11 @@ pub fn try_disjoint_phase_slip_recovery_with_context(
                 let seam = hinge - 0.5;
                 let mut gain = 0i32;
                 let mut tested_func = 0i32;
-                for r in 0..size {
-                    let v = (r as f32 + 0.5) / nf - 0.5;
-                    for c in 0..size {
-                        let in_finder = (r < finder_guard && c < finder_guard)
-                            || (r < finder_guard && c + finder_guard >= size)
-                            || (r + finder_guard >= size && c < finder_guard);
-                        if in_finder {
-                            continue;
-                        }
-                        let Some(gt) = fixed_function_bit(ver, r, c) else {
-                            continue;
-                        };
-                        let u = (c as f32 + 0.5) / nf - 0.5;
-                        if u * nx + v * ny - seam > collar {
-                            tested_func += 1;
-                            let b_ok = u8::from(base_grid.llr[r * size + c] < 0.0) == gt;
-                            let s_ok = u8::from(shifted.llr[r * size + c] < 0.0) == gt;
-                            gain += i32::from(s_ok) - i32::from(b_ok);
-                        }
+                for &(u, v, cell, truth, base_match) in &function_samples {
+                    if u * nx + v * ny - seam > collar {
+                        tested_func += 1;
+                        let shifted_match = u8::from(shifted.llr[cell] < 0.0) == truth;
+                        gain += i32::from(shifted_match) - i32::from(base_match);
                     }
                 }
                 if gain >= 1 || (tested_func == 0 && n_idx == 0) {
@@ -2704,6 +2705,9 @@ pub fn try_disjoint_phase_slip_recovery_with_context(
     let mut per_dir_norm = [[0u8; 3]; 4];
     let mut tried = 0usize;
     for &(_score, s_idx, n_idx, nx, ny, hinge) in &ranked_seams {
+        if !more() {
+            return None;
+        }
         if tried >= 6 {
             break;
         }
@@ -2735,8 +2739,8 @@ pub fn try_disjoint_phase_slip_recovery_with_context(
         }
         let trial = SoftGrid { size, llr: spliced };
         let trial_ctx = ModuleOpticalContext::with_ledger(&trial, ctx.ledger);
-        if let Some(dec) = decode_soft_grid_with_context(&trial_ctx, false) {
-            return Some(dec);
+        if let Some(dec) = decode_soft_grid_with_budget(&trial_ctx, false, budget) {
+            return Some((dec, trial));
         }
     }
 
@@ -2745,6 +2749,9 @@ pub fn try_disjoint_phase_slip_recovery_with_context(
         let n_strips = if size >= 77 { 8usize } else { 4usize };
         let mut dir_scores = [(0i32, 0usize, [0i32; 8]); 4];
         for (s_idx, shifted) in shifts.iter().enumerate() {
+            if !more() {
+                return None;
+            }
             let dc_nonzero = s_idx < 2;
             let mut strip_gains = [0i32; 8];
             for r in 0..size {
@@ -2791,8 +2798,8 @@ pub fn try_disjoint_phase_slip_recovery_with_context(
                         shifted_grid: &shifts[s_idx],
                     })
                     .collect();
-                if let Some(dec) = decode_coupled_disjoint_basins_with_context(ctx, &cands) {
-                    return Some(dec);
+                if let Some((dec, _, grid)) = coupled_basin_observations(ctx, &cands, budget) {
+                    return Some((dec, grid));
                 }
             }
         }
@@ -2804,6 +2811,9 @@ pub fn try_disjoint_phase_slip_recovery_with_context(
                 let shifted = &shifts[s_idx];
                 let dc_nonzero = s_idx < 2;
                 let mut masks = vec![vec![0u8; size * size]; n_strips];
+                if !more() {
+                    return None;
+                }
                 for r in 0..size {
                     for c in 0..size {
                         let in_finder = (r < finder_guard && c < finder_guard)
@@ -2833,8 +2843,9 @@ pub fn try_disjoint_phase_slip_recovery_with_context(
                         shifted_grid: shifted,
                     })
                     .collect();
-                if let Some(dec) = decode_coupled_disjoint_basins_with_context(&strip_ctx, &cands) {
-                    return Some(dec);
+                if let Some((dec, _, grid)) = coupled_basin_observations(&strip_ctx, &cands, budget)
+                {
+                    return Some((dec, grid));
                 }
             }
         }

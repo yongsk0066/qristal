@@ -3,6 +3,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <stdbool.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -57,8 +58,17 @@ typedef struct QristalEncodeResult {
 } QristalEncodeResult;
 
 QristalEngine* qristal_engine_create(void);
+/* 0 = build default, 2 = analytic, 3 = learned, 4 = adaptive.
+ * The latter two require the learned-lattice feature. Unsupported -> NULL. */
+QristalEngine* qristal_engine_create_with_policy(uint8_t policy);
 void qristal_engine_destroy(QristalEngine* engine);
 void qristal_engine_request_abort(QristalEngine* engine);
+/* Sticky cancellation. Join all outstanding callers before destroying the handle. */
+void qristal_engine_shutdown(QristalEngine* engine);
+/* Optional admission boundary for hosts serializing decode and cancellation. */
+void qristal_engine_prepare_decode(QristalEngine* engine);
+/* A contained Rust panic retires the handle. Destroy it and create a new engine. */
+bool qristal_engine_failed(const QristalEngine* engine);
 
 QristalDecodeResult* qristal_decode_image(
     QristalEngine* engine,
@@ -87,7 +97,7 @@ size_t qristal_decode_planar_wire(
     QristalPixelFormat format,
     uint32_t deadline_ms,
     uint32_t max_symbols,
-    uint8_t with_trace,
+    uint8_t with_trace, /* 0 off, 1 full, 2 geometry, 3 samples, 4 samples + QRT2, 5 full + QRT2. Modes 2 and 3 omit misses. */
     uint8_t* out_wire_buf,
     size_t out_wire_cap
 );

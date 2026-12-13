@@ -11,18 +11,29 @@ import java.nio.charset.StandardCharsets
 internal object WireReader {
     private class Cursor(private val buf: ByteBuffer, private val limit: Int) {
         init {
+            require(limit in 0..buf.capacity()) { "Invalid wire length" }
             buf.order(ByteOrder.LITTLE_ENDIAN)
             buf.position(0)
             buf.limit(limit)
         }
 
-        fun u8(): Int = buf.get().toInt() and 0xFF
-        fun u32(): Int = buf.int
-        fun f32(): Float = buf.float
-        fun f64(): Double = buf.double
+        fun remaining() = buf.remaining()
+        fun startsWith(marker: Int): Boolean = remaining() >= 4 && buf.getInt(buf.position()) == marker
+        fun recovery(n: Int): RecoveryTrace {
+            require(remaining() in 12..RecoveryTrace.MAX_BYTES)
+            return RecoveryTrace.read(ByteArray(remaining()).also { buf.get(it) }, n)
+        }
+        private fun need(n: Int) = require(remaining() >= n) { "Truncated wire field" }
+        fun u8(): Int { need(1); return buf.get().toInt() and 0xFF }
+        fun u32(): Int { need(4); return buf.int }
+        fun f64(): Double { need(8); return buf.double }
+        fun count(minBytes: Int): Int = u32().also {
+            require(it in 0..(remaining() / minBytes)) { "Invalid wire element count" }
+        }
 
         fun bytes(): ByteArray {
             val len = u32()
+            require(len in 0..remaining()) { "Invalid wire byte length" }
             val out = ByteArray(len)
             if (len > 0) {
                 buf.get(out)
@@ -37,9 +48,14 @@ internal object WireReader {
 
         fun f32Array(): FloatArray {
             val count = u32()
+            require(count in 0..remaining() / 4) { "Invalid wire float count" }
             val out = FloatArray(count)
-            for (i in 0 until count) {
-                out[i] = f32()
+            // Android's direct buffer checks and native access are expensive per module.
+            // This little-endian view starts at the current (possibly unaligned) position.
+            // It never escapes the call. Own the floats even if the next frame reuses buf.
+            if (count > 0) {
+                buf.asFloatBuffer().get(out)
+                buf.position(buf.position() + count * 4)
             }
             return out
         }
@@ -52,7 +68,7 @@ internal object WireReader {
         )
 
         fun rsBlocks(): List<RsBlockTrace> {
-            val count = u32()
+            val count = count(25)
             if (count == 0) return emptyList()
             val list = ArrayList<RsBlockTrace>(count)
             for (i in 0 until count) {
@@ -72,7 +88,7 @@ internal object WireReader {
         }
 
         fun segments(): List<SegmentTrace> {
-            val count = u32()
+            val count = count(33)
             if (count == 0) return emptyList()
             val list = ArrayList<SegmentTrace>(count)
             for (i in 0 until count) {
@@ -103,14 +119,7 @@ internal object WireReader {
     }
 
     fun parseDecodeWire(buf: ByteBuffer, byteLength: Int): DecodeResult {
-        if (byteLength < 64) {
-            return DecodeResult(
-                symbols = emptyList(),
-                hypothesisEvaluations = 0,
-                timings = TimingsUs(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
-                trace = null,
-            )
-        }
+        require(byteLength >= 72) { "Truncated QRS1 decode result ($byteLength bytes)" }
         val r = Cursor(buf, byteLength)
         val m0 = r.u8()
         val m1 = r.u8()
@@ -120,7 +129,7 @@ internal object WireReader {
             "Invalid QRS1 binary wire header"
         }
 
-        val symbolCount = r.u32()
+        val symbolCount = r.count(105)
         val hypothesisEvaluations = r.u32()
         val timings = TimingsUs(
             conditionUs = r.f64(),
@@ -132,9 +141,12 @@ internal object WireReader {
             totalUs = r.f64(),
         )
         val hasTrace = r.u8() != 0
-        r.u8()
-        r.u8()
-        r.u8()
+        val status = requireNotNull(SearchStatus.entries.getOrNull(r.u8())) { "Invalid search status" }
+        val revision = r.u8()
+        val flags = r.u8()
+        require(revision in 0..2 && (revision > 0 || flags == 0) && (revision < 2 || hasTrace)) { "Unknown QRS1 revision" }
+        val sampling = requireNotNull(SamplingSource.entries.getOrNull(flags and 127)) { "Unknown sampler" }
+        val transposed = flags and 128 != 0
 
         val symbols = ArrayList<DecodedSymbol>(symbolCount)
         for (i in 0 until symbolCount) {
@@ -210,7 +222,7 @@ internal object WireReader {
             }
 
             val winningChannel = r.str()
-            val finderCount = r.u32()
+            val finderCount = r.count(37)
             val finders = ArrayList<FinderTrace>(finderCount)
             for (i in 0 until finderCount) {
                 val cx = r.f64()
@@ -218,7 +230,7 @@ internal object WireReader {
                 val size = r.f64()
                 val score = r.f64()
                 val polarity = r.u8()
-                val cc = r.u32()
+                val cc = r.count(16)
                 val fc = ArrayList<Point2D>(cc)
                 for (k in 0 until cc) {
                     fc.add(Point2D(r.f64(), r.f64()))
@@ -265,6 +277,11 @@ internal object WireReader {
             val qrSize = r.u32()
             val softLlr = r.f32Array()
             val triState = r.bytes()
+            require(qrSize in 0..177 && rectifiedSize in 0..65535)
+            require(rectifiedSize.toLong() * rectifiedSize == rectifiedGray.size.toLong())
+            require(softLlr.isEmpty() || softLlr.size == qrSize * qrSize)
+            require(triState.size == softLlr.size)
+            if (revision > 0 && rectifiedSize != 0) require(sampling == SamplingSource.RECTIFIED)
             val unmaskedBits = r.bytes()
             val hasFmt = r.u8() != 0
             val fmtEc = r.u8()
@@ -275,7 +292,30 @@ internal object WireReader {
             val rsBlocks = r.rsBlocks()
             val segments = r.segments()
 
+            var centers = floatArrayOf()
+            var chart: ChartEvidence? = null
+            if (r.startsWith(0x314d5351)) {
+                require(r.u32() == 0x314d5351) { "Invalid QSM1 extension" }
+                centers = r.f32Array()
+                require(centers.size.toLong() == 2L * qrSize * qrSize) { "Invalid module-center count" }
+                if (r.u8() != 0) {
+                    val cycle = r.u32()
+                    val dof = r.u32()
+                    val rank = r.u32()
+                    val key = r.u32()
+                    val retained = r.u32()
+                    val verified = r.u32()
+                    val coupled = r.u8() != 0
+                    val count = r.u32()
+                    require(count in 0..r.remaining()/2)
+                    val shifts = List(count) { r.u8().toByte().toInt() to r.u8().toByte().toInt() }
+                    chart = ChartEvidence(cycle, dof, rank, key, retained, verified, coupled, shifts)
+                }
+            }
             DecodeTraceSnapshot(
+                moduleCenters = centers, chart = chart, sampling = sampling,
+                recovery = if (revision == 2) r.recovery(qrSize) else null,
+                transposed = transposed, wireRevision = revision,
                 conditioned = conditioned,
                 winningChannel = winningChannel,
                 finders = finders,
@@ -297,11 +337,13 @@ internal object WireReader {
             null
         }
 
+        require(r.remaining() == 0) { "Trailing QRS1 bytes" }
         return DecodeResult(
             symbols = symbols,
             hypothesisEvaluations = hypothesisEvaluations,
             timings = timings,
             trace = trace,
+            searchStatus = status,
         )
     }
 
@@ -322,6 +364,7 @@ internal object WireReader {
         val size = r.u32()
         val modules = r.bytes()
         val penaltyScore = r.u32()
+        require(version in 1..40 && size == 17 + version * 4 && modules.size == size * size && r.remaining() == 0)
         return EncodedMatrix(
             version = version,
             ecLevel = ecLevel,

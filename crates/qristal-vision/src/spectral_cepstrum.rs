@@ -2,118 +2,9 @@
 /// and 2D Cepstral Motion-Blur Estimator + Frequency-Domain Wiener Pre-Deblurrer.
 use std::cell::RefCell;
 
-#[inline]
-fn reverse_bits(mut x: usize, log2_n: u32) -> usize {
-    let mut r = 0usize;
-    for _ in 0..log2_n {
-        r = (r << 1) | (x & 1);
-        x >>= 1;
-    }
-    r
-}
-
-/// In-place 1D radix-2 Cooley-Tukey complex FFT (`n` must be a power of two in `2..=512`).
-pub(crate) fn fft1d_in_place(re: &mut [f32], im: &mut [f32], n: usize, inverse: bool) {
-    debug_assert!(n.is_power_of_two() && re.len() >= n && im.len() >= n);
-    let log2_n = n.trailing_zeros();
-    for i in 0..n {
-        let j = reverse_bits(i, log2_n);
-        if i < j {
-            re.swap(i, j);
-            im.swap(i, j);
-        }
-    }
-
-    let sign = if inverse { 1.0_f32 } else { -1.0_f32 };
-    let mut len = 2usize;
-    while len <= n {
-        let half = len >> 1;
-        let ang = sign * core::f32::consts::TAU / (len as f32);
-        let (wlen_im, wlen_re) = ang.sin_cos();
-        let mut base = 0usize;
-        while base < n {
-            let mut w_re = 1.0_f32;
-            let mut w_im = 0.0_f32;
-            for j in 0..half {
-                let u = base + j;
-                let v = u + half;
-                let vr = re[v] * w_re - im[v] * w_im;
-                let vi = re[v] * w_im + im[v] * w_re;
-                let ur = re[u];
-                let ui = im[u];
-                re[u] = ur + vr;
-                im[u] = ui + vi;
-                re[v] = ur - vr;
-                im[v] = ui - vi;
-                let next_re = w_re * wlen_re - w_im * wlen_im;
-                let next_im = w_re * wlen_im + w_im * wlen_re;
-                w_re = next_re;
-                w_im = next_im;
-            }
-            base += len;
-        }
-        len <<= 1;
-    }
-
-    if inverse {
-        let inv_n = 1.0_f32 / (n as f32);
-        for k in 0..n {
-            re[k] *= inv_n;
-            im[k] *= inv_n;
-        }
-    }
-}
-
-/// Cache-friendly in-place `n x n` 2D complex FFT (`n` power of two).
-pub(crate) fn fft2d_in_place(
-    re: &mut [f32],
-    im: &mut [f32],
-    scratch_re: &mut [f32],
-    scratch_im: &mut [f32],
-    n: usize,
-    inverse: bool,
-) {
-    let total = n * n;
-    debug_assert!(re.len() >= total && im.len() >= total);
-    debug_assert!(scratch_re.len() >= total && scratch_im.len() >= total);
-
-    // Row passes
-    for r in 0..n {
-        let off = r * n;
-        fft1d_in_place(&mut re[off..off + n], &mut im[off..off + n], n, inverse);
-    }
-
-    // Transpose into scratch
-    for r in 0..n {
-        let r_off = r * n;
-        for c in 0..n {
-            let dst = c * n + r;
-            scratch_re[dst] = re[r_off + c];
-            scratch_im[dst] = im[r_off + c];
-        }
-    }
-
-    // Column passes (contiguous in transposed layout)
-    for c in 0..n {
-        let off = c * n;
-        fft1d_in_place(
-            &mut scratch_re[off..off + n],
-            &mut scratch_im[off..off + n],
-            n,
-            inverse,
-        );
-    }
-
-    // Transpose back
-    for c in 0..n {
-        let c_off = c * n;
-        for r in 0..n {
-            let dst = r * n + c;
-            re[dst] = scratch_re[c_off + r];
-            im[dst] = scratch_im[c_off + r];
-        }
-    }
-}
+pub(crate) mod exposure;
+mod fft;
+pub(crate) use fft::fft2d_in_place;
 
 #[inline]
 fn parabolic_peak_offset(v_minus: f32, v_center: f32, v_plus: f32) -> f32 {
@@ -786,6 +677,9 @@ impl SpectralCepstrumState {
         }
         let x0 = rx0.min(width - 2);
         let y0 = ry0.min(height - 2);
+        if width - x0 < 20 || height - y0 < 20 {
+            return None;
+        }
         let x1 = rx1.clamp(x0 + 15, width - 1);
         let y1 = ry1.clamp(y0 + 15, height - 1);
         let rw = x1 - x0 + 1;
@@ -1085,9 +979,30 @@ thread_local! {
     pub(crate) static CEPSTRUM: RefCell<SpectralCepstrumState> = RefCell::new(SpectralCepstrumState::default());
 }
 
+/// Admission estimate for a forward image FFT, PSF FFT, filtering and
+/// inverse transform. Power-of-two padding produces large cost steps.
+pub(crate) fn transform_us(side: usize) -> u64 {
+    let n = side.clamp(64, 512) as u64;
+    300 + n * n * (u64::from(n.ilog2()) + 1) / 64
+}
+
+pub(crate) fn roi_deblur_us(w: usize, h: usize) -> u64 {
+    1700 + (w * h) as u64 / 100 + transform_us(w.max(h).min(256).next_power_of_two())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transform_price_accounts_for_padding_and_roi_clipping() {
+        assert!(transform_us(512) > 4 * transform_us(256));
+        assert!(roi_deblur_us(129, 100) > roi_deblur_us(128, 100));
+        let mut state = SpectralCepstrumState::default();
+        assert!(state
+            .analyze_and_deblur_pose_roi(&[0; 64 * 64], 64, 64, 60, 60, 63, 63)
+            .is_none());
+    }
 
     #[test]
     fn fft2d_round_trip_is_exact() {

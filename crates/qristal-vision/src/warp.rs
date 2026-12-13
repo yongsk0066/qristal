@@ -21,7 +21,7 @@ impl Warp {
     }
     fn render(&mut self) {
         let gray = std::mem::take(&mut self.gray);
-        let _ = self.render_slice(&gray, self.width, self.height, self.side);
+        let _ = self.render_slice(&gray, self.width, self.height, self.side, None);
         self.gray = gray;
     }
 }
@@ -38,7 +38,14 @@ struct Warp {
 }
 
 impl Warp {
-    fn render_slice(&mut self, gray: &[u8], width: usize, height: usize, side: usize) -> bool {
+    fn render_slice(
+        &mut self,
+        gray: &[u8],
+        width: usize,
+        height: usize,
+        side: usize,
+        budget: Option<&qristal_hal::BudgetTracker<'_>>,
+    ) -> bool {
         if !(1..=MAX_FRAME_DIM).contains(&width)
             || !(1..=MAX_FRAME_DIM).contains(&height)
             || !(1..=MAX_SIDE).contains(&side)
@@ -58,6 +65,9 @@ impl Warp {
             }
         };
         for (y, row) in self.output.chunks_exact_mut(side).enumerate() {
+            if y % 16 == 0 && budget.is_some_and(|b| !b.can_afford_us(200)) {
+                return false;
+            }
             let y = y as f64;
             let (ax, ay, aw) = (m[1] * y + m[2], m[4] * y + m[5], m[7] * y + m[8]);
             for (x, out) in row.iter_mut().enumerate() {
@@ -86,10 +96,11 @@ pub(crate) fn warp_perspective_into(
     inv: &[f64; 9],
     side: usize,
     out: &mut Vec<u8>,
+    budget: &qristal_hal::BudgetTracker<'_>,
 ) -> bool {
     WARP.with_borrow_mut(|w| {
         w.inverse = *inv;
-        if w.render_slice(gray, width, height, side) {
+        if w.render_slice(gray, width, height, side, Some(budget)) {
             out.resize(side * side, 255);
             out.copy_from_slice(&w.output[..side * side]);
             true
@@ -114,5 +125,26 @@ mod tests {
         assert_eq!(warp.output, [128, 50, 203, 175]);
         assert!(!warp.prepare(1, 1, MAX_SIDE + 1));
         assert!(warp.prepare(4032, 3024, 320));
+    }
+
+    #[test]
+    fn cancelled_render_does_not_publish_partial_raster() {
+        use core::sync::atomic::AtomicBool;
+        use qristal_hal::{BudgetPolicy, BudgetTracker, FixedClock};
+        let matrix = [1., 0., 0., 0., 1., 0., 0., 0., 1.];
+        let stop = AtomicBool::new(true);
+        let budget =
+            BudgetTracker::with_abort(&FixedClock(0), BudgetPolicy::realtime_42ms(), Some(&stop));
+        let mut out = vec![9; 3];
+        let image = vec![71; 48 * 48];
+        assert!(!warp_perspective_into(
+            &image, 48, 48, &matrix, 48, &mut out, &budget
+        ));
+        assert_eq!(&out, &[9; 3]);
+        stop.store(false, core::sync::atomic::Ordering::Relaxed);
+        assert!(warp_perspective_into(
+            &image, 48, 48, &matrix, 48, &mut out, &budget
+        ));
+        assert_eq!(out, image);
     }
 }

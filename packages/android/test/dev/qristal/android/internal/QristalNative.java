@@ -24,7 +24,7 @@ public final class QristalNative {
         int format,
         int deadlineMs,
         int maxSymbols,
-        boolean withTrace,
+        int traceMode,
         ByteBuffer outWireBuf
     );
 
@@ -38,7 +38,7 @@ public final class QristalNative {
         int format,
         int deadlineMs,
         int maxSymbols,
-        boolean withTrace,
+        int traceMode,
         ByteBuffer outWireBuf
     );
 

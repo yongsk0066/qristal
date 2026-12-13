@@ -379,6 +379,47 @@ pub fn two_finder_axes(pose: &TwoFinderPose) -> ((f64, f64), (f64, f64)) {
     }
 }
 
+/// With only two measured centers the orientation-preserving similarity
+/// is the uniquely determined 4-parameter model. A corner-based projective
+/// seed has more freedom but can amplify small errors on the missing side.
+pub(crate) fn two_center_similarity(pose: &TwoFinderPose) -> Option<PlanarHomography> {
+    let geom = pose.seed_hom.geom;
+    let n = geom.qr_size as f64;
+    let ((ux, uy), (vx, vy)) = two_finder_axes(pose);
+    let d = (pose.second.cx - pose.first.cx).hypot(pose.second.cy - pose.first.cy);
+    let (u, span) = match pose.role {
+        TwoFinderRole::TrBl => (n - 3.5, core::f64::consts::SQRT_2 * (n - 7.)),
+        _ => (3.5, n - 7.),
+    };
+    let pitch = d / span;
+    // A strongly asymmetric pair violates this model. Keep its original
+    // projective and alignment proposals available to the scheduler.
+    if ![pose.first, pose.second]
+        .iter()
+        .all(|f| (0.78..=1.22).contains(&(f.size / (7. * pitch))))
+    {
+        return None;
+    }
+    let origin = (
+        pose.first.cx - pitch * (u * ux + 3.5 * vx),
+        pose.first.cy - pitch * (u * uy + 3.5 * vy),
+    );
+    PlanarHomography::from_module_map(
+        pose.est_version,
+        [
+            pitch * ux,
+            pitch * vx,
+            origin.0,
+            pitch * uy,
+            pitch * vy,
+            origin.1,
+            0.,
+            0.,
+            1.,
+        ],
+    )
+}
+
 /// Radiometrically & projectively ranked `k = 2` two-finder pose generator (`V1..V40`).
 /// Replaces blind `V1..V15` unranked homography sweeps by:
 /// 1. Reading local Golay(18,6) (`V7..V40`) directly from surviving `TR` and/or `BL`, and
@@ -655,6 +696,46 @@ pub fn propose_two_finder_poses(
     scored.into_iter().map(|(_, p)| p).collect()
 }
 
+/// Refine a pair using only measured alignment marks. A failed fit does
+/// not attach an unused bottom-right correspondence to the original seed.
+pub(crate) fn align_two_finders(
+    pose: &TwoFinderPose,
+    seed: &PlanarHomography,
+    gray: &[u8],
+    width: usize,
+    height: usize,
+    budget: Option<&BudgetTracker<'_>>,
+) -> Option<(PlanarHomography, Option<((f64, f64), (f64, f64))>)> {
+    let ver = seed.version;
+    let last = f64::from(*ver.alignment_centers().last()?) + 0.5;
+    let off = seed.geom.content_offset;
+    let pitch = seed.geom.module_pitch;
+    let found = detect_camera_space_alignments_with_budget(
+        ver,
+        |mu, mv| map_homography(&seed.rect_to_img, off + mu * pitch, off + mv * pitch),
+        gray,
+        width,
+        height,
+        if ver.0 <= 10 { 8.5 } else { 6.0 },
+        budget,
+    );
+    if found.is_empty() {
+        return None;
+    }
+    let mut pins = Vec::with_capacity(found.len());
+    let mut br = None;
+    for (address, image, _) in found {
+        pins.push((image, address));
+        if (address.0 - last).abs() < 0.1 && (address.1 - last).abs() < 0.1 {
+            br = Some((image, address));
+        }
+    }
+    let (u, v) = two_finder_axes(pose);
+    let aligned =
+        build_two_finder_seed_homography(&pose.first, &pose.second, pose.role, u, v, ver, &pins)?;
+    Some((aligned, br))
+}
+
 /// Closes the extrapolated half of a `k = 2` pose in camera space by locking Annex E `5x5` alignment
 /// rings (`V2..V40`) and/or refining the unpinned outer corner via MIP edge-projection (`V1..V40`).
 pub fn refine_two_finder_pose_in_camera_space(
@@ -677,52 +758,14 @@ pub fn refine_two_finder_pose_in_camera_space(
         &[],
     )?;
 
-    // 1. Camera-space topological alignment ring search (`+-8.5` modules) across `V2..V40`
-    let mut locked_corrs: Vec<((f64, f64), (f64, f64))> = Vec::new();
-    let mut br_align: Option<((f64, f64), (f64, f64))> = None;
-
-    if ver.0 >= 2 {
-        let off = seed.geom.content_offset;
-        let pitch = seed.geom.module_pitch;
-        let rad = if ver.0 <= 10 { 8.5 } else { 6.0 };
-        let found = detect_camera_space_alignments(
-            ver,
-            |mu, mv| map_homography(&seed.rect_to_img, off + mu * pitch, off + mv * pitch),
-            gray,
-            width,
-            height,
-            rad,
-        );
-        if let Some(&last_c) = ver.alignment_centers().last() {
-            let target = (f64::from(last_c) + 0.5, f64::from(last_c) + 0.5);
-            for &(mod_pt, src_pt, _) in &found {
-                locked_corrs.push((src_pt, mod_pt));
-                if (mod_pt.0 - target.0).abs() < 0.1 && (mod_pt.1 - target.1).abs() < 0.1 {
-                    br_align = Some((src_pt, mod_pt));
-                }
-            }
-        }
+    if let Some(measured) = align_two_finders(pose, &seed, gray, width, height, budget) {
+        return Some(measured);
     }
-
-    if !locked_corrs.is_empty() {
-        if let Some(closed_hom) = build_two_finder_seed_homography(
-            &pose.first,
-            &pose.second,
-            pose.role,
-            u_dir,
-            v_dir,
-            ver,
-            &locked_corrs,
-        ) {
-            return Some((closed_hom, br_align));
-        }
-    }
-
     if budget.is_some_and(|b| !b.can_afford_us(400)) {
-        return Some((seed, br_align));
+        return Some((seed, None));
     }
 
-    // 2. Missing-corner MIP edge-projection polish (`24` fast evaluations, covers `V1` & glare-washed `P4`)
+    // Missing-corner MIP edge-projection polish (`24` fast evaluations, covers `V1` & glare-washed `P4`)
     let [p1, p2, p4, p3] = seed.source_quad;
     let mod_px = (pose.avg_finder_px / 7.0).max(1.2);
     let ws = (seed.geom.qr_size * 3).clamp(84, 144);
@@ -811,6 +854,29 @@ pub fn detect_camera_space_alignments<F>(
 where
     F: Fn(f64, f64) -> Option<(f64, f64)>,
 {
+    detect_camera_space_alignments_with_budget(
+        ver,
+        map_mod_to_img,
+        gray,
+        width,
+        height,
+        search_rad_mods,
+        None,
+    )
+}
+
+pub(crate) fn detect_camera_space_alignments_with_budget<F>(
+    ver: Version,
+    map_mod_to_img: F,
+    gray: &[u8],
+    width: usize,
+    height: usize,
+    search_rad_mods: f64,
+    budget: Option<&BudgetTracker<'_>>,
+) -> Vec<((f64, f64), (f64, f64), f64)>
+where
+    F: Fn(f64, f64) -> Option<(f64, f64)>,
+{
     if ver.0 < 2 || width < 16 || height < 16 || gray.len() < width * height {
         return Vec::new();
     }
@@ -848,59 +914,91 @@ where
                 continue;
             }
 
-            let eval_at = |du: f64, dv: f64| -> Option<(f64, f64)> {
-                let cx = orig.0 + du * ux + dv * vx;
-                let cy = orig.1 + du * uy + dv * vy;
-                let mut g = [0.0_f64; 25];
-                let mut sum = 0.0_f64;
-                let mut idx = 0usize;
-                for mr in -2isize..=2 {
-                    for mc in -2isize..=2 {
-                        let sx = cx + (mc as f64) * ux + (mr as f64) * vx;
-                        let sy = cy + (mc as f64) * uy + (mr as f64) * vy;
-                        let lum = sample_bilinear(gray, width, height, sx, sy)?;
-                        g[idx] = lum;
-                        sum += lum;
-                        idx += 1;
-                    }
+            // Neighboring 5x5 ring tests share luminances on a half-module lattice.
+            // Compute each bilinear observation once per alignment search.
+            let radius = steps_coarse + 4;
+            let side = (2 * radius + 1) as usize;
+            let mut samples = vec![f64::NAN; side * side];
+            for (y, row) in samples.chunks_exact_mut(side).enumerate() {
+                if y % 4 == 0 && budget.is_some_and(|b| !b.can_afford_us(200)) {
+                    return out;
                 }
-                let mid = sum / 25.0;
-                let c0 = g[12];
-                if c0 >= mid - 2.0 {
-                    return None;
+                let dv = 0.5 * (y as isize - radius) as f64;
+                for (x, v) in row.iter_mut().enumerate() {
+                    let du = 0.5 * (x as isize - radius) as f64;
+                    *v = sample_bilinear(
+                        gray,
+                        width,
+                        height,
+                        orig.0 + du * ux + dv * vx,
+                        orig.1 + du * uy + dv * vy,
+                    )
+                    .unwrap_or(f64::NAN);
                 }
-                let mut r1_s = 0.0_f64;
-                let mut r2_s = 0.0_f64;
-                let mut matches = 0usize;
-                for mr in -2isize..=2 {
-                    for mc in -2isize..=2 {
-                        let v = g[((mr + 2) * 5 + (mc + 2)) as usize];
-                        let ring = mr.abs().max(mc.abs());
-                        if ring == 1 {
-                            r1_s += v;
-                            if v > mid {
-                                matches += 1;
-                            }
+            }
+            let eval_at =
+                |du: f64, dv: f64, coarse: Option<(isize, isize)>| -> Option<(f64, f64)> {
+                    let cx = orig.0 + du * ux + dv * vx;
+                    let cy = orig.1 + du * uy + dv * vy;
+                    let mut g = [0.0_f64; 25];
+                    let mut sum = 0.0_f64;
+                    for (i, v) in g.iter_mut().enumerate() {
+                        let mc = (i % 5) as isize - 2;
+                        let mr = (i / 5) as isize - 2;
+                        *v = if let Some((ix, iy)) = coarse {
+                            samples[(iy + radius + 2 * mr) as usize * side
+                                + (ix + radius + 2 * mc) as usize]
                         } else {
-                            if ring == 2 {
-                                r2_s += v;
-                            }
-                            if v < mid {
-                                matches += 1;
+                            sample_bilinear(
+                                gray,
+                                width,
+                                height,
+                                cx + mc as f64 * ux + mr as f64 * vx,
+                                cy + mc as f64 * uy + mr as f64 * vy,
+                            )?
+                        };
+                        sum += *v;
+                    }
+                    if !sum.is_finite() {
+                        return None;
+                    }
+                    let mid = sum / 25.0;
+                    let c0 = g[12];
+                    if c0 >= mid - 2.0 {
+                        return None;
+                    }
+                    let mut r1_s = 0.0_f64;
+                    let mut r2_s = 0.0_f64;
+                    let mut matches = 0usize;
+                    for mr in -2isize..=2 {
+                        for mc in -2isize..=2 {
+                            let v = g[((mr + 2) * 5 + (mc + 2)) as usize];
+                            let ring = mr.abs().max(mc.abs());
+                            if ring == 1 {
+                                r1_s += v;
+                                if v > mid {
+                                    matches += 1;
+                                }
+                            } else {
+                                if ring == 2 {
+                                    r2_s += v;
+                                }
+                                if v < mid {
+                                    matches += 1;
+                                }
                             }
                         }
                     }
-                }
-                if matches < 21 {
-                    return None;
-                }
-                let ct = (r1_s / 8.0) - 0.55 * c0 - 0.45 * (r2_s / 16.0);
-                if ct < 12.0 {
-                    return None;
-                }
-                let score = ct - 0.65 * du.hypot(dv);
-                Some((score, ct))
-            };
+                    if matches < 21 {
+                        return None;
+                    }
+                    let ct = (r1_s / 8.0) - 0.55 * c0 - 0.45 * (r2_s / 16.0);
+                    if ct < 12.0 {
+                        return None;
+                    }
+                    let score = ct - 0.65 * du.hypot(dv);
+                    Some((score, ct))
+                };
 
             let mut best_sc = 7.5_f64;
             let mut best_ct = 0.0_f64;
@@ -909,10 +1007,13 @@ where
             let mut found = false;
 
             for sy in -steps_coarse..=steps_coarse {
+                if budget.is_some_and(|b| !b.can_afford_us(200)) {
+                    return out;
+                }
                 let dv = (sy as f64) * 0.5;
                 for sx in -steps_coarse..=steps_coarse {
                     let du = (sx as f64) * 0.5;
-                    if let Some((sc, ct)) = eval_at(du, dv) {
+                    if let Some((sc, ct)) = eval_at(du, dv, Some((sx, sy))) {
                         if sc > best_sc {
                             best_sc = sc;
                             best_ct = ct;
@@ -934,7 +1035,7 @@ where
                 let dv = s_dv + (sy as f64) * 0.125;
                 for sx in -4isize..=4 {
                     let du = s_du + (sx as f64) * 0.125;
-                    if let Some((sc, ct)) = eval_at(du, dv) {
+                    if let Some((sc, ct)) = eval_at(du, dv, None) {
                         if sc > best_sc {
                             best_sc = sc;
                             best_ct = ct;
@@ -1135,6 +1236,21 @@ pub fn solve_c0_planar_hinge_homology(
     width: usize,
     height: usize,
 ) -> Option<PlanarHingeHomology> {
+    solve_c0_planar_hinge_homology_until(
+        pose, hom, alignments, h_kink_u, v_kink_v, gray, width, height, None,
+    )
+}
+fn solve_c0_planar_hinge_homology_until(
+    pose: &ThreeFinderPose,
+    hom: &PlanarHomography,
+    alignments: &[((f64, f64), (f64, f64), f64)],
+    h_kink_u: Option<f64>,
+    v_kink_v: Option<f64>,
+    gray: &[u8],
+    width: usize,
+    height: usize,
+    budget: Option<&qristal_hal::BudgetTracker<'_>>,
+) -> Option<PlanarHingeHomology> {
     let ver = hom.version;
     let nf = hom.geom.qr_size as f64;
     let ux = pose.tr.cx - pose.tl.cx;
@@ -1208,6 +1324,9 @@ pub fn solve_c0_planar_hinge_homology(
         }
         for pu in pivots_u {
             for deg in [-24.0_f64, -12.0, 0.0, 12.0, 24.0] {
+                if budget.is_some_and(|b| !b.has_time_budget()) {
+                    return None;
+                }
                 let rad = deg.to_radians();
                 let (n_v, n_u) = rad.sin_cos(); // normal near `(+1, 0)`
                 let d = n_u * pu + n_v * 6.5;
@@ -1256,6 +1375,9 @@ pub fn solve_c0_planar_hinge_homology(
         }
         for pv in pivots_v {
             for deg in [-24.0_f64, -12.0, 0.0, 12.0, 24.0] {
+                if budget.is_some_and(|b| !b.has_time_budget()) {
+                    return None;
+                }
                 let rad = deg.to_radians();
                 let (n_u, n_v) = rad.sin_cos(); // normal near `(0, +1)`
                 let d = n_u * 6.5 + n_v * pv;
@@ -1348,6 +1470,9 @@ pub fn solve_c0_planar_hinge_homology(
             for phi_deg in [32.0_f64, 45.0, 58.0] {
                 let (n_v, n_u) = phi_deg.to_radians().sin_cos();
                 for d_frac in [0.92_f64, 1.08, 1.24] {
+                    if budget.is_some_and(|b| !b.has_time_budget()) {
+                        return None;
+                    }
                     let d = nf * d_frac;
                     if let Some(cand) = fit_hinge_homology_vector(&h_3f, n_u, n_v, d, &all_pts) {
                         let sc = score_chart_function_correlation(
@@ -1384,6 +1509,7 @@ fn trace_timing_bridge_on_chart<F>(
     height: usize,
     qr_size: usize,
     horiz: bool,
+    budget: Option<&BudgetTracker<'_>>,
 ) -> ChartTimingTrack
 where
     F: Fn(f64, f64) -> Option<(f64, f64)>,
@@ -1422,6 +1548,9 @@ where
     let mut j_ty = vec![0.0_f64; steps];
 
     for (si, &k) in k_list.iter().enumerate() {
+        if budget.is_some_and(|b| !b.has_time_budget()) {
+            return empty;
+        }
         let kf = k as f64;
         let (Some(p0), Some(pl), Some(pt)) = (
             if horiz {
@@ -1472,6 +1601,9 @@ where
     let mut best_pu = [0u16; S];
 
     for (si, &k) in k_list.iter().enumerate() {
+        if budget.is_some_and(|b| !b.has_time_budget()) {
+            return empty;
+        }
         let d2l = (k & 1) == 1;
         let (bx, by) = (base_x[si], base_y[si]);
         let (lx, ly) = (j_lx[si], j_ly[si]);
@@ -1861,6 +1993,27 @@ pub fn build_unified_landmark_mesh(
     width: usize,
     height: usize,
 ) -> Option<UnifiedLandmarkMesh> {
+    build_unified_landmark_mesh_until(
+        three_pose,
+        two_pose,
+        hom,
+        radial_seed,
+        gray,
+        width,
+        height,
+        None,
+    )
+}
+pub(crate) fn build_unified_landmark_mesh_until(
+    three_pose: Option<&ThreeFinderPose>,
+    two_pose: Option<&TwoFinderPose>,
+    hom: &PlanarHomography,
+    radial_seed: Option<(f64, [(f64, f64); 4])>,
+    gray: &[u8],
+    width: usize,
+    height: usize,
+    budget: Option<&qristal_hal::BudgetTracker<'_>>,
+) -> Option<UnifiedLandmarkMesh> {
     if width < 16 || height < 16 || gray.len() < width * height {
         return None;
     }
@@ -1926,16 +2079,43 @@ pub fn build_unified_landmark_mesh(
     } else {
         5.0
     };
-    let mut alignments =
-        detect_camera_space_alignments(ver, eval_initial_chart, gray, width, height, search_rad);
+    if budget.is_some_and(|b| !b.has_time_budget()) {
+        return None;
+    }
+    let mut alignments = detect_camera_space_alignments_with_budget(
+        ver,
+        eval_initial_chart,
+        gray,
+        width,
+        height,
+        search_rad,
+        budget,
+    );
 
     // 2. 2D Viterbi Timing Bridges (`row 6.5` & `col 6.5`) + Crease Kink Discovery
-    let h_track =
-        trace_timing_bridge_on_chart(&eval_initial_chart, gray, width, height, qr_size, true);
-    let v_track =
-        trace_timing_bridge_on_chart(&eval_initial_chart, gray, width, height, qr_size, false);
+    let h_track = trace_timing_bridge_on_chart(
+        &eval_initial_chart,
+        gray,
+        width,
+        height,
+        qr_size,
+        true,
+        budget,
+    );
+    let v_track = trace_timing_bridge_on_chart(
+        &eval_initial_chart,
+        gray,
+        width,
+        height,
+        qr_size,
+        false,
+        budget,
+    );
 
     // 3. Test closed-form `C^0` Planar Hinge Homology (`Axis 14`) when `k = 3` and radial barrel is absent
+    if budget.is_some_and(|b| !b.has_time_budget()) {
+        return None;
+    }
     let mut hinge_opt: Option<PlanarHingeHomology> = None;
     if radial_u_rect_to_img.is_none() {
         if let Some(pose) = three_pose {
@@ -1947,7 +2127,7 @@ pub fn build_unified_landmark_mesh(
                     .is_some_and(|pred| (pred.0 - s_pt.0).hypot(pred.1 - s_pt.1) >= 1.2 * mod_px)
             });
             if has_kink || has_align_jump || ver.0 == 1 {
-                hinge_opt = solve_c0_planar_hinge_homology(
+                hinge_opt = solve_c0_planar_hinge_homology_until(
                     pose,
                     hom,
                     &alignments,
@@ -1956,11 +2136,15 @@ pub fn build_unified_landmark_mesh(
                     gray,
                     width,
                     height,
+                    budget,
                 );
             }
         }
     }
 
+    if budget.is_some_and(|b| !b.has_time_budget()) {
+        return None;
+    }
     let eval_base_chart = |mu: f64, mv: f64| -> Option<(f64, f64)> {
         if let Some(ref hg) = hinge_opt {
             hg.eval(mu, mv)
@@ -1971,21 +2155,45 @@ pub fn build_unified_landmark_mesh(
 
     // If a sharp `C^0` fold was locked, re-detect alignments & timing bridges around the folded chart!
     let (final_h_knots, final_v_knots) = if hinge_opt.is_some() {
-        let re_align =
-            detect_camera_space_alignments(ver, eval_base_chart, gray, width, height, 6.0);
+        let re_align = detect_camera_space_alignments_with_budget(
+            ver,
+            eval_base_chart,
+            gray,
+            width,
+            height,
+            6.0,
+            budget,
+        );
         if re_align.len() >= alignments.len() {
             alignments = re_align;
         }
-        let ht2 =
-            trace_timing_bridge_on_chart(&eval_base_chart, gray, width, height, qr_size, true);
-        let vt2 =
-            trace_timing_bridge_on_chart(&eval_base_chart, gray, width, height, qr_size, false);
+        let ht2 = trace_timing_bridge_on_chart(
+            &eval_base_chart,
+            gray,
+            width,
+            height,
+            qr_size,
+            true,
+            budget,
+        );
+        let vt2 = trace_timing_bridge_on_chart(
+            &eval_base_chart,
+            gray,
+            width,
+            height,
+            qr_size,
+            false,
+            budget,
+        );
         (ht2.knots, vt2.knots)
     } else {
         (h_track.knots, v_track.knots)
     };
 
     // 4. Assemble all landmark residual knots `((gx, gy), (dx, dy), weight)` in `33x33` coordinates `[0, 32]^2`
+    if budget.is_some_and(|b| !b.has_time_budget()) {
+        return None;
+    }
     let max_px = (output_size.saturating_sub(1).max(1)) as f64;
     let mod_to_grid = |mu: f64, mv: f64| -> (f64, f64) {
         let gx = ((off + mu * pitch) / max_px) * 32.0;
@@ -2068,6 +2276,9 @@ pub fn build_unified_landmark_mesh(
     }
 
     // 5. Solve `9x9 -> 17x17 -> 33x33` Multigrid Residual Mesh (`< 0.06ms`!)
+    if budget.is_some_and(|b| !b.has_time_budget()) {
+        return None;
+    }
     let (dx_grid, dy_grid) = interpolate_multigrid_33x33(&knots_grid);
 
     let gn = SURFACE_GRID_N;
@@ -2172,5 +2383,69 @@ mod tests {
         let gt_dy = -3.0 * (16.0_f64 * 0.1).cos();
         assert!((ux[16 * 33 + 16] - gt_dx).abs() < 0.35);
         assert!((uy[16 * 33 + 16] - gt_dy).abs() < 0.35);
+    }
+}
+
+#[cfg(test)]
+mod similarity_tests {
+    use super::*;
+    #[test]
+    fn two_measured_centers_determine_all_oriented_roles() {
+        let version = Version::new(2).unwrap();
+        let seed = PlanarHomography {
+            version,
+            geom: RectifiedGeom {
+                qr_size: 25,
+                module_pitch: 8.,
+                content_offset: 16.,
+                output_size: 232,
+            },
+            rect_to_img: [0.; 9],
+            img_to_rect: [0.; 9],
+            source_quad: [(0., 0.); 4],
+        };
+        // Translated and rotated. A unit step in the code changes x,y by
+        // (4,3) or (-3,4) in sensor coordinates.
+        let at = |x: f64, y: f64| (160. + 4. * x - 3. * y, 20. + 3. * x + 4. * y);
+        let obs = |x, y| {
+            let (cx, cy) = at(x, y);
+            FinderObs {
+                cx,
+                cy,
+                size: 35.,
+                score: 0.8,
+                polarity: 0,
+                run_confirmed: true,
+                corners: None,
+            }
+        };
+        let (tl, tr, bl) = (obs(3.5, 3.5), obs(21.5, 3.5), obs(3.5, 21.5));
+        for (first, second, role) in [
+            (tl, tr, TwoFinderRole::TlTr),
+            (tl, bl, TwoFinderRole::TlBl),
+            (tr, bl, TwoFinderRole::TrBl),
+        ] {
+            let mut pose = TwoFinderPose {
+                first,
+                second,
+                role,
+                avg_finder_px: 35.,
+                est_version: version,
+                seed_hom: seed,
+            };
+            let hom = two_center_similarity(&pose).unwrap();
+            for (&(x, y), (u, v)) in
+                hom.source_quad
+                    .iter()
+                    .zip([(0., 0.), (25., 0.), (25., 25.), (0., 25.)])
+            {
+                let (a, b) = at(u, v);
+                assert!((x - a).hypot(y - b) < 1e-8);
+            }
+            pose.second.size = 70.;
+            assert!(two_center_similarity(&pose).is_none());
+            pose.second = pose.first;
+            assert!(two_center_similarity(&pose).is_none());
+        }
     }
 }

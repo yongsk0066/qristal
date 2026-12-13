@@ -371,6 +371,19 @@ impl ManifoldCalibrator {
         qr_size: usize,
         has_source_quad: bool,
     ) -> *const f64 {
+        self.calibrate_until(gray, width, height, qr_size, has_source_quad, None)
+    }
+
+    fn calibrate_until(
+        &mut self,
+        gray: &[u8],
+        width: usize,
+        height: usize,
+        qr_size: usize,
+        has_source_quad: bool,
+        budget: Option<&qristal_hal::BudgetTracker<'_>>,
+    ) -> *const f64 {
+        let stopped = || budget.is_some_and(|b| !b.can_afford_us(400));
         self.output = [0.0; 22];
         if !(21..=177).contains(&qr_size)
             || width < 16
@@ -497,6 +510,9 @@ impl ManifoldCalibrator {
             let mut dp4y = 0.0;
             let mut joint_best = score_rad(best_k1, 0.0, 0.0, true);
             for step in [22.0, 10.0, 4.0, 1.5] {
+                if stopped() {
+                    return std::ptr::null();
+                }
                 for _ in 0..2 {
                     let mut improved = false;
                     let mut next_dx = dp4x;
@@ -586,6 +602,9 @@ impl ManifoldCalibrator {
             let mut c_beta = 0.0;
             for phi in [0.0, pi * 0.5] {
                 for kappa in [0.6, 1.05, 1.45, 1.8, 2.15] {
+                    if stopped() {
+                        return std::ptr::null();
+                    }
                     for tau in [0.08, 0.22, 0.38] {
                         for beta in [-0.22, -0.1, 0.0, 0.1, 0.22] {
                             let sc = eval_cyl(
@@ -606,6 +625,9 @@ impl ManifoldCalibrator {
             }
             if c_kappa >= 0.25 {
                 for r in [1.0, 0.45, 0.18, 0.07] {
+                    if stopped() {
+                        return std::ptr::null();
+                    }
                     for dk in [-0.24 * r, 0.24 * r] {
                         let k_try = (c_kappa + dk).clamp(0.15, 2.5);
                         let sc = eval_cyl(
@@ -683,6 +705,9 @@ impl ManifoldCalibrator {
 
         for phi in [0.0, pi * 0.5] {
             for kappa in [0.65, 1.15, 1.55, 1.95] {
+                if stopped() {
+                    return std::ptr::null();
+                }
                 for c0 in [0.24, 0.5, 0.76] {
                     for beta in [-0.24, 0.0, 0.24] {
                         let sc = eval_cyl(
@@ -703,6 +728,9 @@ impl ManifoldCalibrator {
         }
         for phi in [pi / 6.0, pi / 3.0, 2.0 * pi / 3.0, 5.0 * pi / 6.0] {
             for kappa in [0.85, 1.45, 1.95] {
+                if stopped() {
+                    return std::ptr::null();
+                }
                 for c0 in [0.32, 0.5, 0.68] {
                     for beta in [-0.18, 0.18] {
                         let sc = eval_cyl(
@@ -738,6 +766,9 @@ impl ManifoldCalibrator {
                           beta: &mut f64,
                           k2: &mut f64| {
                 for &r in rounds {
+                    if stopped() {
+                        return;
+                    }
                     for dp in [-0.18 * r, 0.18 * r] {
                         let p_try = normalize_phi(*phi + dp);
                         let sc = eval_cyl(
@@ -836,6 +867,9 @@ impl ManifoldCalibrator {
 
             if has_source_quad {
                 for (step, p_round) in [(24.0, 0.55), (10.0, 0.3), (4.0, 0.15), (1.2, 0.07)] {
+                    if stopped() {
+                        return std::ptr::null();
+                    }
                     for _ in 0..2 {
                         let mapper_cur = CylMapper::new(
                             best_phi, best_kappa, best_tau, best_c0, best_beta, best_k2,
@@ -934,10 +968,42 @@ impl ManifoldCalibrator {
         module_pitch: f64,
         quad: [(f64, f64); 4], // [TL, TR, BR(P4), BL] outer module corners `(0,0),(N,0),(N,N),(0,N)`
     ) -> Vec<CalibratedChart> {
+        self.build_charts_until(
+            gray,
+            width,
+            height,
+            qr_size,
+            output_size,
+            content_offset,
+            module_pitch,
+            quad,
+            None,
+        )
+    }
+
+    pub(crate) fn build_charts_until(
+        &mut self,
+        gray: &[u8],
+        width: usize,
+        height: usize,
+        qr_size: usize,
+        output_size: usize,
+        content_offset: f64,
+        module_pitch: f64,
+        quad: [(f64, f64); 4],
+        budget: Option<&qristal_hal::BudgetTracker<'_>>,
+    ) -> Vec<CalibratedChart> {
         self.input_quad = [
             quad[0].0, quad[0].1, quad[1].0, quad[1].1, quad[2].0, quad[2].1, quad[3].0, quad[3].1,
         ];
-        self.calibrate_on(gray, width, height, qr_size, true);
+        if budget.is_some_and(|b| !b.can_afford_us(400))
+            || self
+                .calibrate_until(gray, width, height, qr_size, true, budget)
+                .is_null()
+            || budget.is_some_and(|b| !b.can_afford_us(400))
+        {
+            return Vec::new();
+        }
         let out = self.output;
         let gn = 33usize;
         let nf = qr_size as f64;

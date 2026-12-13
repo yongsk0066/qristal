@@ -8,6 +8,8 @@
 use std::cell::{Cell, RefCell};
 
 pub const SURFACE_GRID_N: usize = 33;
+pub(crate) mod coupled;
+pub(crate) mod profile;
 
 /// Configurable anisotropic PDE regularizer & solver schedule for `SurfaceFieldSolver`.
 ///
@@ -905,7 +907,14 @@ impl SurfaceFieldSolver {
         true
     }
 
-    fn warp_current_grid(&mut self, gray: &[u8], width: usize, height: usize, side: usize) {
+    fn warp_current_grid(
+        &mut self,
+        gray: &[u8],
+        width: usize,
+        height: usize,
+        side: usize,
+        budget: Option<&qristal_hal::BudgetTracker<'_>>,
+    ) -> bool {
         let gn = SURFACE_GRID_N;
         self.warped_gray.resize(side * side, 255);
         let scale = ((gn - 1) as f32) / ((side.saturating_sub(1).max(1)) as f32);
@@ -914,6 +923,9 @@ impl SurfaceFieldSolver {
         let coords = &self.grid_coords;
 
         for y in 0..side {
+            if y % 8 == 0 && budget.is_some_and(|b| !b.can_afford_us(250)) {
+                return false;
+            }
             let fy_full = (y as f32) * scale;
             let gy = (fy_full.floor() as usize).min(gn - 2);
             let ty = fy_full - (gy as f32);
@@ -952,10 +964,62 @@ impl SurfaceFieldSolver {
                 *dst = (top + (bot - top) * dy + 0.5).clamp(0.0, 255.0) as u8;
             }
         }
+        true
     }
 
     /// Composes a module-space displacement field `(du[gn*gn], dv[gn*gn])` onto `self.grid_coords`
     /// while enforcing the diffeomorphism invariant `det J > 0.15 * det J_0` (`PhaseLockConvergence.tla`).
+    fn try_joint_shift(
+        &mut self,
+        du: &[f32],
+        dv: &[f32],
+        pitch: f32,
+        side: usize,
+        scale: f32,
+        base: &[f32],
+    ) -> bool {
+        let n = SURFACE_GRID_N;
+        let k = scale * pitch * (n - 1) as f32 / (side - 1) as f32;
+        self.next_coords.resize(2 * n * n, 0.);
+        for i in 0..n * n {
+            let (x, y) = sample_grid_coord(
+                &self.grid_coords,
+                n,
+                (i % n) as f32 + k * du[i],
+                (i / n) as f32 + k * dv[i],
+            );
+            self.next_coords[2 * i] = x;
+            self.next_coords[2 * i + 1] = y;
+        }
+        // The determinant of a bilinear cell is affine. Check *every*
+        // extremal corner before publishing the entire candidate.
+        for y in 0..n - 1 {
+            for x in 0..n - 1 {
+                let idx = 2 * (y * n + x);
+                let at = |j: usize| [self.next_coords[j], self.next_coords[j + 1]];
+                let diff = |j: usize, k: usize| {
+                    let p = at(j);
+                    let q = at(k);
+                    [p[0] - q[0], p[1] - q[1]]
+                };
+                let a = base[y * (n - 1) + x];
+                if !a.is_finite() || a.abs() < 1e-7 {
+                    return false;
+                }
+                for u in [diff(idx + 2, idx), diff(idx + 2 * n + 2, idx + 2 * n)] {
+                    for v in [diff(idx + 2 * n, idx), diff(idx + 2 * n + 2, idx + 2)] {
+                        let ratio = (u[0] * v[1] - u[1] * v[0]) / a;
+                        if !ratio.is_finite() || ratio < 0.15 {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        core::mem::swap(&mut self.grid_coords, &mut self.next_coords);
+        true
+    }
+
     fn compose_diffeomorphic_shift(
         &mut self,
         du_mod: &[f32],
@@ -1024,6 +1088,32 @@ impl SurfaceFieldSolver {
         use_existing_grid: bool,
         phase_lock_iters: usize,
     ) -> *const u8 {
+        self.solve_profiled(
+            gray,
+            width,
+            height,
+            qr_size,
+            output_size,
+            content_offset,
+            module_pitch,
+            use_existing_grid,
+            phase_lock_iters,
+            None,
+        )
+    }
+    pub(crate) fn solve_profiled(
+        &mut self,
+        gray: &[u8],
+        width: usize,
+        height: usize,
+        qr_size: usize,
+        output_size: usize,
+        content_offset: f64,
+        module_pitch: f64,
+        use_existing_grid: bool,
+        phase_lock_iters: usize,
+        mut context: Option<coupled::Context<'_, '_>>,
+    ) -> *const u8 {
         if !(21..=177).contains(&qr_size)
             || !(21..=1810).contains(&output_size)
             || width < 16
@@ -1056,8 +1146,14 @@ impl SurfaceFieldSolver {
             }
         }
 
+        // The same budget applies to chart, mesh and planar seeds. A
+        // partially written warp must never reach sampling or NONRIGID.
+        let budget = context.as_ref().map(|ctx| ctx.budget);
+        let stopped = |reserve| budget.is_some_and(|b| !b.can_afford_us(reserve));
         // Initial warp `G^(0)`
-        self.warp_current_grid(gray, width, height, output_size);
+        if !self.warp_current_grid(gray, width, height, output_size, budget) {
+            return std::ptr::null();
+        }
 
         let pitch_f = module_pitch as f32;
         let offset_f = content_offset as f32;
@@ -1206,6 +1302,9 @@ impl SurfaceFieldSolver {
                     dp[s] = -3.0 * d * d;
                 }
                 for step in 0..t_len {
+                    if step % 16 == 0 && stopped(750) {
+                        return std::ptr::null();
+                    }
                     let k = 8 + step;
                     let want_dark = k % 2 == 0;
                     let frac = (step as f32) / ((t_len.saturating_sub(1).max(1)) as f32);
@@ -1268,6 +1367,9 @@ impl SurfaceFieldSolver {
                     dp[s] = -3.0 * d * d;
                 }
                 for step in 0..t_len {
+                    if step % 16 == 0 && stopped(750) {
+                        return std::ptr::null();
+                    }
                     let k = 8 + step;
                     let want_dark = k % 2 == 0;
                     let frac = (step as f32) / ((t_len.saturating_sub(1).max(1)) as f32);
@@ -1386,6 +1488,9 @@ impl SurfaceFieldSolver {
                         let mut best_sc = 58.0_f32;
                         let mut best_off = None;
                         for oy_i in -search_steps..=search_steps {
+                            if oy_i % 4 == 0 && stopped(750) {
+                                return std::ptr::null();
+                            }
                             let oy = (oy_i as f32) * 0.25;
                             for ox_i in -search_steps..=search_steps {
                                 let ox = (ox_i as f32) * 0.25;
@@ -1566,7 +1671,9 @@ impl SurfaceFieldSolver {
                 .fold(0.0_f32, f32::max);
             if max_l1 >= 0.04 {
                 self.compose_diffeomorphic_shift(&l1_du, &l1_dv, pitch_f, output_size, &base_dets);
-                self.warp_current_grid(gray, width, height, output_size);
+                if !self.warp_current_grid(gray, width, height, output_size, budget) {
+                    return std::ptr::null();
+                }
             }
         } // end `if !use_existing_grid`
 
@@ -1592,8 +1699,10 @@ impl SurfaceFieldSolver {
             let work_offset_f = work_offset as f32;
             let p_step_px = ((work_side.saturating_sub(1).max(1)) as f32) / ((PN - 1) as f32);
 
-            if work_side != output_size {
-                self.warp_current_grid(gray, width, height, work_side);
+            if work_side != output_size
+                && !self.warp_current_grid(gray, width, height, work_side, budget)
+            {
+                return std::ptr::null();
             }
 
             self.sin_u.resize(work_side, 0.0);
@@ -1643,6 +1752,9 @@ impl SurfaceFieldSolver {
             let mut cut_vy = [false; PN * PN];
 
             for iter in 0..iters {
+                if stopped(1450) {
+                    return std::ptr::null();
+                }
                 sum_su.fill(0.0);
                 sum_cu.fill(0.0);
                 sum_wu.fill(0.0);
@@ -1651,6 +1763,9 @@ impl SurfaceFieldSolver {
                 sum_wv.fill(0.0);
 
                 for ry in px_min..=px_max {
+                    if ry % 16 == 0 && stopped(750) {
+                        return std::ptr::null();
+                    }
                     let py_f = ((ry as f32) / p_step_px).clamp(0.0, (PN - 1) as f32);
                     let py0 = (py_f.floor() as usize).min(PN - 2);
                     let ty = py_f - py0 as f32;
@@ -2110,7 +2225,32 @@ impl SurfaceFieldSolver {
                         }
                     }
                 }
-                for gs in 0..16 {
+                // Reuse these same measured phases, directional weights
+                // and cuts. A rejected/incomplete joint solve leaves the
+                // previous warp available for the original SOR fallback.
+                let joint = if let Some(ctx) = context.as_ref().filter(|_| iter == 0 || iter == 2) {
+                    coupled::Phase {
+                        grid: &self.grid_coords,
+                        side: PN,
+                        offset: f64::from(self.last_norm_offset),
+                        pitch: f64::from(self.last_norm_pitch),
+                        w: [&wu_cell, &wv_cell],
+                        dx: [&wx_u, &wx_v],
+                        dy: [&wy_u, &wy_v],
+                        data: [&du_cell, &dv_cell],
+                    }
+                    .solve(ctx)
+                } else {
+                    None
+                };
+                if let Some(proposal) = &joint {
+                    s_du.copy_from_slice(&proposal.flow[0]);
+                    s_dv.copy_from_slice(&proposal.flow[1]);
+                }
+                for gs in 0..if joint.is_some() { 0 } else { 16 } {
+                    if stopped(750) {
+                        return std::ptr::null();
+                    }
                     // Damped lexicographic SOR (`omega = pde_cfg.sor_omega`) for sweeps `0..14`, followed by `2` exact
                     // Gauss-Seidel (`omega = 1.0`) sweeps so `(2*gx, 2*gy)` subsampling has zero checkerboard mode!
                     let omega = if gs < 14 { pde_cfg.sor_omega } else { 1.0_f32 };
@@ -2190,21 +2330,53 @@ impl SurfaceFieldSolver {
                 if max_step < 0.015 {
                     break;
                 }
-                self.compose_diffeomorphic_shift(
-                    &sub_du,
-                    &sub_dv,
-                    pitch_f,
-                    output_size,
-                    &base_dets,
-                );
-                if iter + 1 < iters {
-                    self.warp_current_grid(gray, width, height, work_side);
+                if let (Some(update), Some(ctx)) = (joint, context.as_mut()) {
+                    let mut accepted = None;
+                    for factor in [1., 0.5, 0.25, 0.125] {
+                        if !ctx.budget.can_afford_us(650) {
+                            return std::ptr::null();
+                        }
+                        if self.try_joint_shift(
+                            &sub_du,
+                            &sub_dv,
+                            pitch_f,
+                            output_size,
+                            factor,
+                            &base_dets,
+                        ) {
+                            accepted = Some(gain * factor);
+                            break;
+                        }
+                    }
+                    if let Some(g) = accepted {
+                        update.record(ctx, g);
+                    } else {
+                        break;
+                    }
+                } else {
+                    self.compose_diffeomorphic_shift(
+                        &sub_du,
+                        &sub_dv,
+                        pitch_f,
+                        output_size,
+                        &base_dets,
+                    );
+                }
+                if iter + 1 < iters
+                    && !self.warp_current_grid(gray, width, height, work_side, budget)
+                {
+                    return std::ptr::null();
                 }
             }
             // Final full-resolution `output_size x output_size` rectification!
-            self.warp_current_grid(gray, width, height, output_size);
+            if !self.warp_current_grid(gray, width, height, output_size, budget) {
+                return std::ptr::null();
+            }
         }
 
+        if stopped(150) {
+            return std::ptr::null();
+        }
         // Mirror final rectified image into `NONRIGID` so existing `sample_warped_llr(use_nonrigid = true)`
         // can sample directly from resident linear memory with zero JS->Wasm copies!
         super::warp_nonrigid::NONRIGID.with_borrow_mut(|nr| {
@@ -2222,6 +2394,83 @@ thread_local! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interrupted_surface_restarts_from_the_seed_on_both_paths() {
+        use core::sync::atomic::{AtomicU64, Ordering};
+        use qristal_hal::{BudgetPolicy, BudgetTracker, MonotonicClock};
+        struct StopAt {
+            read: AtomicU64,
+            stop: u64,
+        }
+        impl MonotonicClock for StopAt {
+            fn now_us(&self) -> u64 {
+                if self.read.fetch_add(1, Ordering::Relaxed) < self.stop {
+                    0
+                } else {
+                    42_000
+                }
+            }
+        }
+        let side = 232;
+        let gray: Vec<u8> = (0..side * side)
+            .map(|i| ((i * 13 + i / side * 19) % 247) as u8)
+            .collect();
+        let mut state = SurfaceFieldSolver::default();
+        state.set_inv_hom(&[1., 0., 0., 0., 1., 0., 0., 0., 1.]);
+        assert!(state.init_grid_from_inv_hom(side));
+        let grid = state.grid_coords_slice().to_vec();
+        for existing in [false, true] {
+            state.set_existing_grid(&grid);
+            assert!(!state
+                .solve_and_warp(&gray, side, side, 25, side, 16., 8., existing, 4)
+                .is_null());
+            let reference = (
+                state.warped_slice().to_vec(),
+                state.grid_coords_slice().to_vec(),
+            );
+            for stop in [5, 45, 100] {
+                let clock = StopAt {
+                    read: AtomicU64::new(0),
+                    stop,
+                };
+                let budget = BudgetTracker::new(&clock, BudgetPolicy::realtime_42ms());
+                state.set_existing_grid(&grid);
+                let output = state.solve_profiled(
+                    &gray,
+                    side,
+                    side,
+                    25,
+                    side,
+                    16.,
+                    8.,
+                    existing,
+                    4,
+                    Some(coupled::Context::phase_only(&budget)),
+                );
+                assert!(output.is_null(), "existing={existing}, stop={stop}");
+                assert_eq!(budget.evaluations(), 0);
+                state.set_existing_grid(&grid);
+                let fixed = qristal_hal::FixedClock(0);
+                let retry = BudgetTracker::new(&fixed, BudgetPolicy::realtime_42ms());
+                let output = state.solve_profiled(
+                    &gray,
+                    side,
+                    side,
+                    25,
+                    side,
+                    16.,
+                    8.,
+                    existing,
+                    4,
+                    Some(coupled::Context::phase_only(&retry)),
+                );
+                assert!(!output.is_null());
+                assert_eq!(state.warped_slice(), reference.0);
+                assert_eq!(state.grid_coords_slice(), reference.1);
+            }
+        }
+    }
 
     #[test]
     fn phase_lock_unwraps_sinusoidal_crumpled_qr_grid() {

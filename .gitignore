@@ -1,7 +1,10 @@
 /target/
-/node_modules/
+node_modules/
 /packages/*/dist/
-/packages/*/*.wasm
+/packages/*/**/*.wasm
+!/packages/web/wasm/qristal_wasm.wasm
+__pycache__/
+*.pyc
 /bench/.cache/
 /bench/target/
 /formal/.cache/

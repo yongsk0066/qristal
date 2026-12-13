@@ -13,6 +13,7 @@ pub mod landmark_mesh;
 pub mod lattice_transport;
 pub mod llr_sampler;
 pub mod manifold_calib;
+mod motion;
 pub mod pose_graph;
 pub mod projection;
 pub mod rescue;
@@ -26,6 +27,7 @@ pub mod warp;
 pub mod warp_nonrigid;
 
 pub use engine::{DecodeConfig, DecodedSymbol, VisionDecodeResult, VisionEngine};
+pub use lattice_transport::LatticePolicy;
 pub use qristal_codec::{
     encode_bytes, encode_str, DecodedQrPayload, EcLevel, EncodeError, EncodeOptions, EncodedQr,
     StructuredAppendMeta, Version,
@@ -45,6 +47,25 @@ pub use surface_field::{
     PdeRegularizerConfig,
 };
 
+// Unit tests that exercise image reconstruction can also run with
+// qristal-hal's std feature disabled. Wall-time tests use the host clock.
+#[cfg(test)]
+fn reconstruction_clock() -> impl MonotonicClock {
+    #[cfg(feature = "std")]
+    {
+        StdClock::new()
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        FnClock(|| {
+            static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+            START
+                .get_or_init(std::time::Instant::now)
+                .elapsed()
+                .as_micros() as u64
+        })
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -87,7 +108,7 @@ mod tests {
     #[test]
     fn decodes_planar_inverted_and_exact_1px_per_module_qrs_with_trace() {
         let mut engine = VisionEngine::new();
-        let clock = StdClock::new();
+        let clock = reconstruction_clock();
 
         // 1. Standard planar UTF-8 QR + full diagnostic trace recording
         let qr1 = encode_str(
@@ -182,7 +203,7 @@ mod tests {
         }
 
         let mut engine = VisionEngine::new();
-        let clock = StdClock::new();
+        let clock = reconstruction_clock();
         let mut trace_wall = RecordingTraceSink::new();
         let res = engine.decode_with_trace(
             ImageView::gray8(&wall, cw, ch).unwrap(),
@@ -205,7 +226,7 @@ mod tests {
     #[test]
     fn decodes_glare_destroyed_k2_finder_in_realtime_42ms_and_bounds_non_qr_latency() {
         let mut engine = VisionEngine::new();
-        let clock = StdClock::new();
+        let clock = reconstruction_clock();
 
         // 1. Render V5 QR (`37x37`, has bottom-right alignment ring!) and completely erase BL finder (`k = 2`)
         let qr = encode_str(
@@ -270,7 +291,7 @@ mod tests {
 
     #[test]
     fn interleaved_multi_engine_instances_never_collide_on_thread_local_pyramid() {
-        let clock = StdClock::new();
+        let clock = reconstruction_clock();
         let cfg = DecodeConfig::default();
         let mut eng_a = VisionEngine::new();
         let mut eng_b = VisionEngine::new();

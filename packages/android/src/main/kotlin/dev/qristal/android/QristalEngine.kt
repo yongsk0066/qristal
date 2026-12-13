@@ -6,41 +6,40 @@ import dev.qristal.android.internal.QristalNative
 import java.io.Closeable
 import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
-import java.util.concurrent.atomic.AtomicBoolean
+
+class EngineClosedException internal constructor() : IllegalStateException("QristalEngine has already been closed")
 
 /**
- * Reusable, zero-copy pure-Rust `qristal` QR vision & ISO/IEC 18004 codec engine for Android.
+ * Reusable Rust-backed `qristal` QR vision & ISO/IEC 18004 codec engine for Android.
  *
  * Threading model:
  * - Each `QristalEngine` instance owns internal Rust scratch workspaces and a reusable
  *   `DirectByteBuffer` for zero-reflection `QRS1`/`QRE1` binary wire decoding.
- * - Decode/encode calls are serialized via an instance lock; [requestAbort] is lock-free and safe
+ * - Decode/encode calls are serialized via an instance lock; [requestAbort] uses a separate handle lock and is safe
  *   to invoke from any thread (e.g., UI lifecycle pause or CameraX shutdown).
  * - Always call [close] (or Kotlin `.use { ... }`) to release native memory deterministically.
  */
-class QristalEngine(
+class QristalEngine @JvmOverloads constructor(
     initialWireCapacityBytes: Int = DEFAULT_WIRE_CAPACITY_BYTES,
+    val policy: ObservationPolicy = ObservationPolicy.DEFAULT,
 ) : Closeable {
-    private val closed = AtomicBoolean(false)
+    private val handleLock = Any()
     private val decodeLock = Any()
-
-    @Volatile
-    private var nativeHandle: Long = QristalNative.nativeCreate().also { h ->
-        check(h != 0L) { "Failed to allocate native QristalEngine" }
-    }
 
     private var wireBuf: ByteBuffer = ByteBuffer.allocateDirect(
         initialWireCapacityBytes.coerceAtLeast(16 * 1024)
     )
 
+    private var nativeHandle: Long = (if (policy == ObservationPolicy.DEFAULT)
+        QristalNative.nativeCreate() else QristalNative.nativeCreateWithPolicy(policy.code)).also { h ->
+        check(h != 0L) { "Native engine unavailable for policy $policy" }
+    }
+
     /**
-     * Thread-safe, lock-free cooperative cancellation signal for an in-flight decode call.
+     * Cooperatively cancels an in-flight decode without waiting for the decode lock.
      */
-    fun requestAbort() {
-        val h = nativeHandle
-        if (h != 0L && !closed.get()) {
-            QristalNative.nativeRequestAbort(h)
-        }
+    fun requestAbort() = synchronized(handleLock) {
+        if (nativeHandle != 0L) QristalNative.nativeRequestAbort(nativeHandle)
     }
 
     /**
@@ -54,13 +53,19 @@ class QristalEngine(
         rowStride: Int = width,
         pixelStride: Int = 1,
         format: PixelFormat = PixelFormat.GRAY8,
-        planeOffsetBytes: Int = 0,
+        planeOffsetBytes: Int = plane.position(),
         options: DecodeOptions = DecodeOptions(),
     ): DecodeResult = synchronized(decodeLock) {
-        val h = requireOpenHandle()
+        val h = requireOpenHandle(forDecode = true)
         require(plane.isDirect) {
             "decodeDirectPlane requires a direct ByteBuffer; use decodeByteArray for heap buffers"
         }
+        val step = if (format == PixelFormat.GRAY8) pixelStride.toLong().coerceAtLeast(1L) else 4L
+        val span = (width.toLong() - 1L) * step + if (format == PixelFormat.GRAY8) 1L else 4L
+        val stride = if (rowStride == 0) span else rowStride.toLong()
+        require(width > 0 && height > 0 && pixelStride >= 0 && stride >= span &&
+            planeOffsetBytes >= 0 && span <= plane.limit().toLong() - planeOffsetBytes &&
+            height - 1L <= (plane.limit().toLong() - planeOffsetBytes - span) / stride) { "Invalid direct plane layout or limit" }
         val written = QristalNative.nativeDecodeDirectPlane(
             handle = h,
             planeBuf = plane,
@@ -72,7 +77,7 @@ class QristalEngine(
             format = format.ffiCode,
             deadlineMs = options.deadlineMs,
             maxSymbols = options.maxSymbols,
-            withTrace = options.withTrace,
+            traceMode = options.traceMode,
             outWireBuf = wireBuf,
         )
         readDecodeWire(h, written)
@@ -104,7 +109,7 @@ class QristalEngine(
             rowStride = rowStride,
             pixelStride = pixelStride,
             format = PixelFormat.GRAY8,
-            planeOffsetBytes = offset,
+            planeOffsetBytes = yPlane.buffer.position() + offset,
             options = options,
         )
     }
@@ -121,7 +126,7 @@ class QristalEngine(
         format: PixelFormat = PixelFormat.GRAY8,
         options: DecodeOptions = DecodeOptions(),
     ): DecodeResult = synchronized(decodeLock) {
-        val h = requireOpenHandle()
+        val h = requireOpenHandle(forDecode = true)
         val written = QristalNative.nativeDecodeByteArray(
             handle = h,
             pixels = pixels,
@@ -132,7 +137,7 @@ class QristalEngine(
             format = format.ffiCode,
             deadlineMs = options.deadlineMs,
             maxSymbols = options.maxSymbols,
-            withTrace = options.withTrace,
+            traceMode = options.traceMode,
             outWireBuf = wireBuf,
         )
         readDecodeWire(h, written)
@@ -147,13 +152,13 @@ class QristalEngine(
         bitmap: Bitmap,
         options: DecodeOptions = DecodeOptions(),
     ): DecodeResult = synchronized(decodeLock) {
-        val h = requireOpenHandle()
+        val h = requireOpenHandle(forDecode = true)
         var written = QristalNative.nativeDecodeBitmap(
             handle = h,
             bitmap = bitmap,
             deadlineMs = options.deadlineMs,
             maxSymbols = options.maxSymbols,
-            withTrace = options.withTrace,
+            traceMode = options.traceMode,
             outWireBuf = wireBuf,
         )
         if (written == -1) {
@@ -165,7 +170,7 @@ class QristalEngine(
                     bitmap = converted,
                     deadlineMs = options.deadlineMs,
                     maxSymbols = options.maxSymbols,
-                    withTrace = options.withTrace,
+                    traceMode = options.traceMode,
                     outWireBuf = wireBuf,
                 )
             } finally {
@@ -215,20 +220,15 @@ class QristalEngine(
             emitUtf8Eci = options.emitUtf8Eci,
             outWireBuf = wireBuf,
         )
+        check(written != -2) { "Native encoder failed internally; recreate this engine" }
         require(written >= 16) { "qristal encode failed for payload (${payload.size} bytes)" }
         ensureWireCopied(h, written)
         WireReader.parseEncodeWire(wireBuf, written)
     }
 
     private fun readDecodeWire(handle: Long, written: Int): DecodeResult {
-        if (written <= 0) {
-            return DecodeResult(
-                symbols = emptyList(),
-                hypothesisEvaluations = 0,
-                timings = TimingsUs(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
-                trace = null,
-            )
-        }
+        check(written != -2) { "Native decoder failed internally; recreate this engine" }
+        require(written > 0) { "Native decoder rejected the input plane or output buffer" }
         ensureWireCopied(handle, written)
         return WireReader.parseDecodeWire(wireBuf, written)
     }
@@ -237,7 +237,7 @@ class QristalEngine(
         if (requiredBytes > wireBuf.capacity()) {
             var nextCap = wireBuf.capacity().coerceAtLeast(16 * 1024)
             while (nextCap < requiredBytes) {
-                nextCap = nextCap shl 1
+                nextCap = if (nextCap > Int.MAX_VALUE / 2) requiredBytes else nextCap * 2
             }
             wireBuf = ByteBuffer.allocateDirect(nextCap)
             val copied = QristalNative.nativeCopyLastWire(handle, wireBuf)
@@ -247,24 +247,23 @@ class QristalEngine(
         }
     }
 
-    private fun requireOpenHandle(): Long {
-        check(!closed.get() && nativeHandle != 0L) { "QristalEngine has already been closed" }
-        return nativeHandle
+    private fun requireOpenHandle(forDecode: Boolean = false): Long = synchronized(handleLock) {
+        if (nativeHandle == 0L) throw EngineClosedException()
+        if (forDecode) QristalNative.nativePrepareDecode(nativeHandle)
+        nativeHandle
     }
 
     override fun close() {
-        if (closed.compareAndSet(false, true)) {
-            val h = nativeHandle
-            if (h != 0L) {
-                QristalNative.nativeRequestAbort(h)
-            }
-            synchronized(decodeLock) {
-                val live = nativeHandle
+        val handle = synchronized(handleLock) {
+            val live = nativeHandle
+            if (live != 0L) {
                 nativeHandle = 0L
-                if (live != 0L) {
-                    QristalNative.nativeDestroy(live)
-                }
+                QristalNative.nativeShutdown(live)
             }
+            live
+        }
+        synchronized(decodeLock) {
+            if (handle != 0L) QristalNative.nativeDestroy(handle)
         }
     }
 

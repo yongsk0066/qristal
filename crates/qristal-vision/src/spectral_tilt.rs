@@ -91,6 +91,24 @@ impl SpectralTiltState {
         theta_rad: f64,
         scale: f64,
     ) -> *const f64 {
+        self.warp_and_detect_with_budget(
+            src_gray, width, height, x0, y0, x1, y1, theta_rad, scale, None,
+        )
+    }
+
+    pub(crate) fn warp_and_detect_with_budget(
+        &mut self,
+        src_gray: &[u8],
+        width: usize,
+        height: usize,
+        x0: usize,
+        y0: usize,
+        x1: usize,
+        y1: usize,
+        theta_rad: f64,
+        scale: f64,
+        budget: Option<&qristal_hal::BudgetTracker<'_>>,
+    ) -> *const f64 {
         self.meta = [0.0; 7];
         if width < 16
             || height < 16
@@ -147,6 +165,9 @@ impl SpectralTiltState {
         let hf = (height - 1) as f64;
 
         for wy in 0..out_h {
+            if wy % 8 == 0 && budget.is_some_and(|b| !b.can_afford_us(250)) {
+                return std::ptr::null();
+            }
             let v = min_v + (wy as f64) * inv_down;
             let base_x = cx - v * sin_t;
             let base_y = cy + v * cos_t;
@@ -167,6 +188,9 @@ impl SpectralTiltState {
         }
 
         // Unsharp 3x3 contrast restoration (`amount = 1.05`)
+        if budget.is_some_and(|b| !b.can_afford_us(400 + pixels as u64 / 140)) {
+            return std::ptr::null();
+        }
         self.sharp_gray.resize(pixels, 0);
         super::rescue::denoise_3x3(
             &self.raw_gray,
@@ -185,19 +209,25 @@ impl SpectralTiltState {
         let tile = if out_w.max(out_h) >= 512 { 16 } else { 8 };
         self.binary.resize(pixels, 255);
         self.threshold.resize(pixels, 128.0);
-        self.grid.apply(
+        if !self.grid.apply_until(
             &self.sharp_gray,
             out_w,
             tile,
             &mut self.binary,
             &mut self.threshold,
-        );
+            budget,
+        ) {
+            return std::ptr::null();
+        }
 
         // Multi-level persistence Jordan-tree extraction (`[-16, -6, 0, 6, 16]`) in native Rust
         let mut persist: Vec<PersistCand> = Vec::with_capacity(MAX_PERSIST_CANDIDATES);
         self.shifted_bin.resize(pixels, 255);
 
         for offset in [-16.0_f32, -6.0, 0.0, 6.0, 16.0] {
+            if budget.is_some_and(|b| !b.can_afford_us(700 + pixels as u64 / 220)) {
+                break;
+            }
             let plane: &[u8] = if offset == 0.0 {
                 &self.binary
             } else {
@@ -213,7 +243,7 @@ impl SpectralTiltState {
             };
 
             super::topo_finder::TOPO.with_borrow_mut(|topo| {
-                let count = topo.detect_topo_on(plane, out_w, out_h);
+                let count = topo.detect_topo_with_budget(plane, out_w, out_h, budget);
                 let ptr = topo.output_ptr();
                 // SAFETY: `detect_topo_on` populated `count * TOPO_STRIDE` f64 elements.
                 let slice = unsafe { std::slice::from_raw_parts(ptr, count * TOPO_STRIDE) };
@@ -248,8 +278,13 @@ impl SpectralTiltState {
             self.merged_topo.extend_from_slice(&p.rec);
         }
 
-        let runs_count =
-            super::finder_runs::RUNS.with_borrow_mut(|r| r.scan_on(&self.binary, out_w, out_h));
+        // The native tilt channel only consumes topology. A separate
+        // run scan is part of the public buffer API, not this channel.
+        let runs_count = if budget.is_none() {
+            super::finder_runs::RUNS.with_borrow_mut(|r| r.scan_on(&self.binary, out_w, out_h))
+        } else {
+            0
+        };
 
         self.meta = [
             out_w as f64,

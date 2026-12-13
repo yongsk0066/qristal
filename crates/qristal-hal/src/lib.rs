@@ -4,7 +4,7 @@ extern crate alloc;
 
 pub mod linalg;
 pub use linalg::{
-    householder_qr_rank_and_solve, jacobi_symmetric_eigen, matrix_rank_qr,
+    householder_qr_rank_and_solve, jacobi_symmetric_eigen, matrix_rank_qr, matrix_rank_qr_in_place,
     solve_damped_linear_system, sqrt_f64_nostd,
 };
 
@@ -114,8 +114,10 @@ impl<'a> ImageView<'a> {
 
 // ==================== MULTI-ISA SIMD DISPATCH (`wasm32-simd128` / `NEON` / `AVX2` / `Scalar`) ====================
 
+// The source histogram is unused when downsampling or reading an ROI.
+// Keep the SIMD kernels free of indexed writes and count only final pixels.
 #[inline]
-fn rgba_row_to_luma_scalar<const BGRA: bool>(row: &[u8], out: &mut [u8], hist: &mut [u32; 256]) {
+fn rgba_row_to_luma_scalar<const BGRA: bool>(row: &[u8], out: &mut [u8]) {
     for (px, dst) in row.chunks_exact(4).zip(out.iter_mut()) {
         let (r, g, b) = if BGRA {
             (u32::from(px[2]), u32::from(px[1]), u32::from(px[0]))
@@ -124,13 +126,12 @@ fn rgba_row_to_luma_scalar<const BGRA: bool>(row: &[u8], out: &mut [u8], hist: &
         };
         let y = ((LUMA_Q16_R * r + LUMA_Q16_G * g + LUMA_Q16_B * b + 32_768) >> 16) as u8;
         *dst = y;
-        hist[usize::from(y)] += 1;
     }
 }
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline]
-fn rgba_row_to_luma_wasm<const BGRA: bool>(row: &[u8], out: &mut [u8], hist: &mut [u32; 256]) {
+fn rgba_row_to_luma_wasm<const BGRA: bool>(row: &[u8], out: &mut [u8]) {
     use core::arch::wasm32::*;
     let pixels = out.len();
     let chunks = pixels / 4;
@@ -163,24 +164,18 @@ fn rgba_row_to_luma_wasm<const BGRA: bool>(row: &[u8], out: &mut [u8], hist: &mu
         out[base + 1] = y1;
         out[base + 2] = y2;
         out[base + 3] = y3;
-        hist[usize::from(y0)] += 1;
-        hist[usize::from(y1)] += 1;
-        hist[usize::from(y2)] += 1;
-        hist[usize::from(y3)] += 1;
     }
     let rem = chunks * 4;
     if rem < pixels {
-        rgba_row_to_luma_scalar::<BGRA>(&row[(rem * 4)..], &mut out[rem..], hist);
+        rgba_row_to_luma_scalar::<BGRA>(&row[(rem * 4)..], &mut out[rem..]);
     }
 }
 
 #[cfg(target_arch = "aarch64")]
 #[inline]
-fn rgba_row_to_luma_neon<const BGRA: bool>(row: &[u8], out: &mut [u8], hist: &mut [u32; 256]) {
+fn rgba_row_to_luma_neon<const BGRA: bool>(row: &[u8], out: &mut [u8]) {
     use core::arch::aarch64::*;
     let pixels = out.len();
-    let chunks = pixels / 8;
-    // Q8 weights (`54 + 183 + 19 = 256`) match BT.709 within <= 1 LSB, or exact Q16 4-wide:
     // Use exact Q16 4-wide lanes so NEON, AVX2, Wasm SIMD128, and Scalar produce bit-identical u8 luma!
     let chunks4 = pixels / 4;
     // SAFETY: `aarch64` always mandates NEON.
@@ -193,7 +188,6 @@ fn rgba_row_to_luma_neon<const BGRA: bool>(row: &[u8], out: &mut [u8], hist: &mu
         let w1 = vdupq_n_u32(LUMA_Q16_G);
         let half = vdupq_n_u32(32_768);
         let mask = vdupq_n_u32(0xFF);
-        let _ = chunks;
         for i in 0..chunks4 {
             let base = i * 4;
             let v = vld1q_u32(row.as_ptr().add(base * 4) as *const u32);
@@ -210,23 +204,18 @@ fn rgba_row_to_luma_neon<const BGRA: bool>(row: &[u8], out: &mut [u8], hist: &mu
             for k in 0..4 {
                 let yk = lanes[k] as u8;
                 out[base + k] = yk;
-                hist[usize::from(yk)] += 1;
             }
         }
     }
     let rem = chunks4 * 4;
     if rem < pixels {
-        rgba_row_to_luma_scalar::<BGRA>(&row[(rem * 4)..], &mut out[rem..], hist);
+        rgba_row_to_luma_scalar::<BGRA>(&row[(rem * 4)..], &mut out[rem..]);
     }
 }
 
 #[cfg(all(feature = "std", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
-unsafe fn rgba_row_to_luma_avx2<const BGRA: bool>(
-    row: &[u8],
-    out: &mut [u8],
-    hist: &mut [u32; 256],
-) {
+unsafe fn rgba_row_to_luma_avx2<const BGRA: bool>(row: &[u8], out: &mut [u8]) {
     use core::arch::x86_64::*;
     let pixels = out.len();
     let chunks8 = pixels / 8;
@@ -261,12 +250,11 @@ unsafe fn rgba_row_to_luma_avx2<const BGRA: bool>(
         for k in 0..8 {
             let yk = lanes[k] as u8;
             out[base + k] = yk;
-            hist[usize::from(yk)] += 1;
         }
     }
     let rem = chunks8 * 8;
     if rem < pixels {
-        rgba_row_to_luma_scalar::<BGRA>(&row[(rem * 4)..], &mut out[rem..], hist);
+        rgba_row_to_luma_scalar::<BGRA>(&row[(rem * 4)..], &mut out[rem..]);
     }
 }
 
@@ -293,40 +281,46 @@ pub fn extract_luma_and_histogram(view: ImageView<'_>, dst_gray: &mut [u8], hist
             for y in 0..view.height {
                 let row = &view.data[(y * view.row_stride)..(y * view.row_stride + view.width * 4)];
                 let dst = &mut dst_gray[(y * view.width)..((y + 1) * view.width)];
-                dispatch_rgba_row::<false>(row, dst, hist);
+                dispatch_rgba_row::<false>(row, dst);
+                for &g in dst.iter() {
+                    hist[usize::from(g)] += 1;
+                }
             }
         }
         PixelFormat::Bgra8 => {
             for y in 0..view.height {
                 let row = &view.data[(y * view.row_stride)..(y * view.row_stride + view.width * 4)];
                 let dst = &mut dst_gray[(y * view.width)..((y + 1) * view.width)];
-                dispatch_rgba_row::<true>(row, dst, hist);
+                dispatch_rgba_row::<true>(row, dst);
+                for &g in dst.iter() {
+                    hist[usize::from(g)] += 1;
+                }
             }
         }
     }
 }
 
 #[inline]
-fn dispatch_rgba_row<const BGRA: bool>(row: &[u8], dst: &mut [u8], hist: &mut [u32; 256]) {
+#[allow(unreachable_code)] // Architecture-specific returns precede the scalar fallback.
+fn dispatch_rgba_row<const BGRA: bool>(row: &[u8], dst: &mut [u8]) {
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
-        return rgba_row_to_luma_wasm::<BGRA>(row, dst, hist);
+        return rgba_row_to_luma_wasm::<BGRA>(row, dst);
     }
     #[cfg(target_arch = "aarch64")]
     {
-        return rgba_row_to_luma_neon::<BGRA>(row, dst, hist);
+        return rgba_row_to_luma_neon::<BGRA>(row, dst);
     }
     #[cfg(all(feature = "std", target_arch = "x86_64"))]
     {
         if std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: guarded by runtime AVX2 detection.
             unsafe {
-                return rgba_row_to_luma_avx2::<BGRA>(row, dst, hist);
+                return rgba_row_to_luma_avx2::<BGRA>(row, dst);
             }
         }
     }
-    #[allow(unreachable_code)]
-    rgba_row_to_luma_scalar::<BGRA>(row, dst, hist);
+    rgba_row_to_luma_scalar::<BGRA>(row, dst);
 }
 
 /// Extracts an exact 1:1 native-sensor luma ROI `[rx0..rx0+rw, ry0..ry0+rh]` directly from a strided
@@ -345,7 +339,6 @@ pub fn extract_luma_roi(
     if dst_gray.len() < rw * rh {
         return false;
     }
-    let mut dummy_hist = [0u32; 256];
     match view.format {
         PixelFormat::Gray8 => {
             for y in 0..rh {
@@ -359,7 +352,6 @@ pub fn extract_luma_roi(
                 dispatch_rgba_row::<false>(
                     &view.data[off..off + rw * 4],
                     &mut dst_gray[y * rw..(y + 1) * rw],
-                    &mut dummy_hist,
                 );
             }
         }
@@ -369,7 +361,6 @@ pub fn extract_luma_roi(
                 dispatch_rgba_row::<true>(
                     &view.data[off..off + rw * 4],
                     &mut dst_gray[y * rw..(y + 1) * rw],
-                    &mut dummy_hist,
                 );
             }
         }
@@ -502,7 +493,6 @@ pub fn extract_luma_scaled_and_histogram(
     if view.width / 2 == dst_w && view.height / 2 == dst_h {
         let pair_w = dst_w * 2;
         let mut row_pair = alloc::vec![0u8; pair_w * 2];
-        let mut dummy_hist = [0u32; 256];
         for dy in 0..dst_h {
             let sy0 = dy * 2;
             let sy1 = sy0 + 1;
@@ -519,12 +509,10 @@ pub fn extract_luma_scaled_and_histogram(
                     dispatch_rgba_row::<false>(
                         &view.data[o0..o0 + pair_w * 4],
                         &mut row_pair[..pair_w],
-                        &mut dummy_hist,
                     );
                     dispatch_rgba_row::<false>(
                         &view.data[o1..o1 + pair_w * 4],
                         &mut row_pair[pair_w..pair_w * 2],
-                        &mut dummy_hist,
                     );
                 }
                 PixelFormat::Bgra8 => {
@@ -533,12 +521,10 @@ pub fn extract_luma_scaled_and_histogram(
                     dispatch_rgba_row::<true>(
                         &view.data[o0..o0 + pair_w * 4],
                         &mut row_pair[..pair_w],
-                        &mut dummy_hist,
                     );
                     dispatch_rgba_row::<true>(
                         &view.data[o1..o1 + pair_w * 4],
                         &mut row_pair[pair_w..pair_w * 2],
-                        &mut dummy_hist,
                     );
                 }
             }
@@ -559,6 +545,17 @@ pub fn extract_luma_scaled_and_histogram(
     let max_sx = view.width - 1;
     let max_sy = view.height - 1;
 
+    // Every output row uses the same two Q16 taps per column. Precompute
+    // them once, including the exact edge clamping used by the scalar path.
+    let columns: Vec<[usize; 2]> = (0..dst_w)
+        .map(|dx| {
+            let cx = dx as u64 * step_x_q16 + (step_x_q16 >> 1);
+            [
+                (cx.saturating_sub(half_x_q16) >> 16).min(max_sx as u64) as usize,
+                (((cx + half_x_q16) >> 16) as usize).min(max_sx),
+            ]
+        })
+        .collect();
     let luma_at = |sx: usize, sy: usize| -> u32 {
         match view.format {
             PixelFormat::Gray8 => u32::from(view.data[sy * view.row_stride + sx]),
@@ -584,10 +581,17 @@ pub fn extract_luma_scaled_and_histogram(
         let y0 = ((cy_q16.saturating_sub(half_y_q16)) >> 16).min(max_sy as u64) as usize;
         let y1 = (((cy_q16 + half_y_q16) >> 16) as usize).min(max_sy);
         let dst_row = &mut dst_gray[dy * dst_w..(dy + 1) * dst_w];
-        for (dx, slot) in dst_row.iter_mut().enumerate() {
-            let cx_q16 = (dx as u64) * step_x_q16 + (step_x_q16 >> 1);
-            let x0 = ((cx_q16.saturating_sub(half_x_q16)) >> 16).min(max_sx as u64) as usize;
-            let x1 = (((cx_q16 + half_x_q16) >> 16) as usize).min(max_sx);
+        if view.format == PixelFormat::Gray8 {
+            let row = |sy| &view.data[sy * view.row_stride..][..view.width];
+            let (a, b) = (row(y0), row(y1));
+            for (slot, &[l, r]) in dst_row.iter_mut().zip(&columns) {
+                let sum = u16::from(a[l]) + u16::from(a[r]) + u16::from(b[l]) + u16::from(b[r]);
+                *slot = ((sum + 2) >> 2) as u8;
+                hist[usize::from(*slot)] += 1;
+            }
+            continue;
+        }
+        for (slot, &[x0, x1]) in dst_row.iter_mut().zip(&columns) {
             let y = ((luma_at(x0, y0) + luma_at(x1, y0) + luma_at(x0, y1) + luma_at(x1, y1) + 2)
                 >> 2) as u8;
             *slot = y;
@@ -598,6 +602,7 @@ pub fn extract_luma_scaled_and_histogram(
 
 /// Fast SIMD bitwise polarity inversion (`buf[i] ^= 0xFF`).
 #[inline]
+#[allow(unreachable_code)] // Architecture-specific returns precede the scalar fallback.
 pub fn invert_u8_in_place(buf: &mut [u8]) {
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
@@ -631,13 +636,11 @@ pub fn invert_u8_in_place(buf: &mut [u8]) {
         }
         return;
     }
-    #[allow(unreachable_code)]
     for word in buf.chunks_exact_mut(8) {
         let v = u64::from_ne_bytes(word.try_into().unwrap()) ^ u64::MAX;
         word.copy_from_slice(&v.to_ne_bytes());
     }
     let rem = (buf.len() / 8) * 8;
-    #[allow(unreachable_code)]
     for b in &mut buf[rem..] {
         *b ^= 0xFF;
     }
@@ -646,16 +649,37 @@ pub fn invert_u8_in_place(buf: &mut [u8]) {
 /// Exact 2x2 rounded box-filter dyadic downsampler (`((a + b + c + d + 2) >> 2)`).
 #[inline]
 pub fn downsample_2x2_box(src: &[u8], dst: &mut [u8], width: usize, height: usize) {
+    downsample_2x2_box_strided(src, dst, width, height, width);
+}
+
+/// Same rounding on a view whose first pixel is at `src[0]`. The last
+/// row may end exactly after the last column of the requested rectangle.
+#[inline]
+pub fn downsample_2x2_box_strided(
+    src: &[u8],
+    dst: &mut [u8],
+    width: usize,
+    height: usize,
+    stride: usize,
+) {
     let hw = width >> 1;
     let hh = height >> 1;
+    assert!(
+        stride >= width
+            && height
+                .saturating_sub(1)
+                .checked_mul(stride)
+                .and_then(|n| n.checked_add(if height == 0 { 0 } else { width }))
+                .is_some_and(|n| n <= src.len())
+    );
     assert!(dst.len() >= hw * hh);
 
     #[cfg(target_arch = "aarch64")]
     {
         use core::arch::aarch64::*;
         for y in 0..hh {
-            let r0 = &src[(y * 2) * width..];
-            let r1 = &src[(y * 2 + 1) * width..];
+            let r0 = &src[(y * 2) * stride..];
+            let r1 = &src[(y * 2 + 1) * stride..];
             let out_row = &mut dst[(y * hw)..((y + 1) * hw)];
             let chunks = hw / 8;
             unsafe {
@@ -682,8 +706,8 @@ pub fn downsample_2x2_box(src: &[u8], dst: &mut [u8], width: usize, height: usiz
 
     #[allow(unreachable_code)]
     for y in 0..hh {
-        let r0 = (y * 2) * width;
-        let r1 = r0 + width;
+        let r0 = (y * 2) * stride;
+        let r1 = r0 + stride;
         let out_off = y * hw;
         for x in 0..hw {
             let c = x * 2;
@@ -697,12 +721,21 @@ pub fn downsample_2x2_box(src: &[u8], dst: &mut [u8], width: usize, height: usiz
     }
 }
 
-// ==================== MONOTONIC CLOCK & SUB-MILLISECOND BUDGET PREEMPTION ====================
+// ==================== MONOTONIC CLOCK AND COOPERATIVE BUDGET ====================
 
 /// Monotonic microsecond clock trait for Anytime deadline scheduling.
 pub trait MonotonicClock: Sync {
     /// Returns elapsed microseconds since an arbitrary monotonic epoch.
     fn now_us(&self) -> u64;
+    /// A diagnostic clock can assign a cost to the work completed
+    /// since the last mark. Reading a clock never advances such a replay.
+    #[cfg(feature = "action-clock")]
+    fn completed(&self, _stage: &'static str, _branch: &'static str, _key: u64) {}
+    /// Optional replay instrumentation for a just-completed work item.
+    /// Frame-relative limit, used and available evaluations, verification
+    /// trial count and cumulative Q48 spend. Reading it cannot mint a trial.
+    #[cfg(feature = "action-clock")]
+    fn resources(&self, _snapshot: [u64; 5]) {}
 }
 
 /// Externally driven or zero-clock (`no_std` / deterministic unit test fallback).
@@ -761,9 +794,9 @@ impl MonotonicClock for StdClock {
 /// Execution budget policy shared across every Anytime tier, surface solver, and RS OSD loop.
 #[derive(Clone, Copy, Debug)]
 pub struct BudgetPolicy {
-    /// Soft deadline in microseconds (`u64::MAX` for `exhaustive-offline`, `42_000` for `realtime-42ms`).
+    /// Soft deadline in microseconds (650,000 for single-symbol offline, 42,000 for realtime-42ms).
     pub deadline_us: u64,
-    /// Maximum hypothesis evaluations (`usize::MAX` for multi-QR / offline, `10` for realtime single-QR).
+    /// Maximum hypothesis evaluations (84 for single-symbol offline, 36 for realtime-42ms).
     pub max_hypothesis_evaluations: usize,
 }
 
@@ -798,8 +831,8 @@ impl BudgetPolicy {
     }
 
     /// Canonical deadline policy constructor shared across Native CLI, C99 FFI, WebAssembly, and Benchmark hosts:
-    /// - `deadline_ms == 0`: exhaustive offline (`650ms` single-symbol / `1500ms` multi-symbol)
-    /// - `deadline_ms > 0`: exact `deadline_ms * 1_000` microsecond monotonic ceiling (never rounding `16ms` up to `42ms`!)
+    /// - `deadline_ms == 0`: bounded offline search (`650ms` single-symbol / `1500ms` multi-symbol)
+    /// - `deadline_ms > 0`: cooperative `deadline_ms * 1_000` microsecond monotonic target (never rounding `16ms` up to `42ms`!)
     #[inline]
     pub const fn from_deadline_ms(deadline_ms: u64, max_symbols: usize) -> Self {
         if deadline_ms == 0 {
@@ -834,9 +867,29 @@ pub struct BudgetTracker<'a> {
     start_us: u64,
     deadline_abs_us: u64,
     max_evals: usize,
-    evals: AtomicUsize,
     abort_flag: Option<&'a core::sync::atomic::AtomicBool>,
+    counters: FrameCounters<'a>,
+}
+
+struct Counters {
+    evals: AtomicUsize,
     ledger: VerificationLedger,
+}
+
+/// No allocation on the decode path. Descendants always borrow the root
+/// counters, even if another scoped allowance is nested inside them.
+enum FrameCounters<'a> {
+    Local(Counters),
+    Shared(&'a Counters),
+}
+impl FrameCounters<'_> {
+    #[inline]
+    fn get(&self) -> &Counters {
+        match self {
+            Self::Local(state) => state,
+            Self::Shared(state) => state,
+        }
+    }
 }
 
 /// Frame-scoped fixed-point (`Q48`, `1.0 == 2^48`) Boole Union-Bound False-Positive Verification Ledger.
@@ -956,6 +1009,11 @@ impl VerificationLedger {
     #[inline]
     pub fn trials(&self) -> usize {
         self.trials.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn remaining_alpha_q48(&self) -> u64 {
+        self.target_alpha_q48.saturating_sub(self.spent_alpha_q48())
     }
 
     #[inline]
@@ -1163,15 +1221,71 @@ impl<'a> BudgetTracker<'a> {
             start_us,
             deadline_abs_us: start_us.saturating_add(policy.deadline_us),
             max_evals: policy.max_hypothesis_evaluations,
-            evals: AtomicUsize::new(0),
             abort_flag,
-            ledger: VerificationLedger::new(VerificationLedger::DEFAULT_TARGET_ALPHA_Q48),
+            counters: FrameCounters::Local(Counters {
+                evals: AtomicUsize::new(0),
+                ledger: VerificationLedger::new(VerificationLedger::DEFAULT_TARGET_ALPHA_Q48),
+            }),
         }
+    }
+
+    /// A child window ending reserve_us before this window. Both
+    /// deadlines have the same absolute origin. Launch overhead cannot
+    /// push the child into the region reserved for the next observation.
+    /// Non-preemptible work still requires conservative admission checks.
+    #[inline]
+    pub fn reserving(&self, reserve_us: u64) -> BudgetTracker<'_> {
+        self.window(
+            self.deadline_abs_us.saturating_sub(reserve_us),
+            self.max_evals,
+        )
+    }
+
+    /// Limit work relative to the original frame start, never to the
+    /// moment this method is called. Trial and evaluation counts remain
+    /// cumulative. The parent can continue after this horizon.
+    #[inline]
+    pub fn horizon(&self, policy: BudgetPolicy) -> BudgetTracker<'_> {
+        self.window(
+            self.start_us.saturating_add(policy.deadline_us),
+            policy.max_hypothesis_evaluations,
+        )
+    }
+
+    #[inline]
+    fn window(&self, end: u64, max_evals: usize) -> BudgetTracker<'_> {
+        BudgetTracker {
+            clock: self.clock,
+            start_us: self.start_us,
+            deadline_abs_us: self.deadline_abs_us.min(end),
+            max_evals: self.max_evals.min(max_evals),
+            abort_flag: self.abort_flag,
+            counters: FrameCounters::Shared(self.counters.get()),
+        }
+    }
+
+    /// Temporarily cap one part of a frame. Calls use the same evaluation
+    /// counter, cancellation flag, monotonic epoch and verification ledger.
+    /// The shared deadline is restored on scope exit, including unwinding.
+    pub fn within_us<T>(&mut self, allowance: u64, f: impl FnOnce(&Self) -> T) -> T {
+        struct Restore<'b, 'c> {
+            budget: &'b mut BudgetTracker<'c>,
+            end: u64,
+        }
+        impl Drop for Restore<'_, '_> {
+            fn drop(&mut self) {
+                self.budget.deadline_abs_us = self.end;
+            }
+        }
+        let end = self.deadline_abs_us;
+        self.deadline_abs_us = end.min(self.clock.now_us().saturating_add(allowance));
+        let guard = Restore { budget: self, end };
+        f(guard.budget)
     }
 
     #[inline]
     pub fn verification_ledger(&self) -> &VerificationLedger {
-        &self.ledger
+        &self.counters.get().ledger
     }
 
     #[inline]
@@ -1180,9 +1294,21 @@ impl<'a> BudgetTracker<'a> {
             .is_some_and(|flag| flag.load(Ordering::Relaxed))
     }
 
+    /// Common epoch for the decoder's intervals, deadlines and child jobs.
+    /// An absolute reading of the supplied monotonic clock, not civil time.
+    #[inline]
+    pub fn start_us(&self) -> u64 {
+        self.start_us
+    }
+
     #[inline]
     pub fn elapsed_us(&self) -> u64 {
         self.clock.now_us().saturating_sub(self.start_us)
+    }
+
+    #[inline]
+    pub fn limit_elapsed_us(&self) -> u64 {
+        self.deadline_abs_us.saturating_sub(self.start_us)
     }
 
     #[inline]
@@ -1203,22 +1329,45 @@ impl<'a> BudgetTracker<'a> {
     /// of monotonic wall-clock budget, with zero exemptions when `evaluations() == 0`.
     #[inline]
     pub fn can_afford_us(&self, est_cost_us: u64) -> bool {
-        self.evals.load(Ordering::Relaxed) < self.max_evals && self.remaining_us() >= est_cost_us
+        self.evaluations() < self.max_evals && self.remaining_us() >= est_cost_us.max(1)
     }
 
     #[inline]
     pub fn has_budget(&self) -> bool {
-        self.evals.load(Ordering::Relaxed) < self.max_evals && self.has_time_budget()
+        self.evaluations() < self.max_evals && self.has_time_budget()
+    }
+
+    #[inline]
+    pub fn completed(&self, stage: &'static str, branch: &'static str, key: u64) {
+        #[cfg(feature = "action-clock")]
+        {
+            self.clock.completed(stage, branch, key);
+            let ledger = self.verification_ledger();
+            self.clock.resources([
+                self.limit_elapsed_us(),
+                self.evaluations() as u64,
+                self.evaluation_limit() as u64,
+                ledger.trials() as u64,
+                ledger.spent_alpha_q48(),
+            ]);
+        }
+        #[cfg(not(feature = "action-clock"))]
+        let _ = (stage, branch, key);
     }
 
     #[inline]
     pub fn record_evaluation(&self) -> usize {
-        self.evals.fetch_add(1, Ordering::Relaxed) + 1
+        self.counters.get().evals.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    #[inline]
+    pub fn evaluation_limit(&self) -> usize {
+        self.max_evals
     }
 
     #[inline]
     pub fn evaluations(&self) -> usize {
-        self.evals.load(Ordering::Relaxed)
+        self.counters.get().evals.load(Ordering::Relaxed)
     }
 }
 
@@ -1233,6 +1382,25 @@ pub trait ParallelPool: Sync {
         T: Sync,
         R: Send,
         F: Fn(usize, &T) -> R + Sync;
+
+    /// Run a fixed decomposition in input order. An unfinished tile is
+    /// distinct from a finished, empty result. The label and workload
+    /// (e.g. pixels or points) are for optional dispatch measurements.
+    fn map_tiles<T, R, F>(
+        &self,
+        _stage: &'static str,
+        _units: usize,
+        items: &[T],
+        _budget: &BudgetTracker<'_>,
+        f: F,
+    ) -> Vec<Option<R>>
+    where
+        T: Sync,
+        R: Send,
+        F: Fn(usize, &T) -> Option<R> + Sync,
+    {
+        self.map_indexed(items, f)
+    }
 }
 
 /// Single-threaded deterministic executor (`#![no_std]` & single-worker Wasm).
@@ -1259,7 +1427,7 @@ impl ParallelPool for SequentialPool {
     }
 }
 
-/// Zero-crate lock-free atomic work-stealing thread pool built on `std::thread::scope`!
+/// Scoped parallel map using an atomic work index and per-call worker threads.
 /// Automatically scales across all cores on macOS, Linux, and Windows without `rayon`.
 #[cfg(feature = "std")]
 #[derive(Clone, Copy, Debug)]
@@ -1279,7 +1447,51 @@ impl Default for NativeWorkStealingPool {
 }
 
 #[cfg(feature = "std")]
+impl NativeWorkStealingPool {
+    /// Executor for an already partitioned array of short contiguous tiles.
+    /// A rough cost (w-1) * launch + n * tile / w suggests sqrt(n) workers
+    /// if the two units are comparable. Long independent jobs keep their
+    /// original width. This never changes a tile boundary.
+    pub fn for_tiles(&self, n: usize, budget: &BudgetTracker<'_>) -> Self {
+        let mut hi = self.threads.min(n).max(1);
+        let mut lo = 1;
+        while lo < hi {
+            let m = lo + (hi - lo) / 2;
+            if m >= n.div_ceil(m) {
+                hi = m;
+            } else {
+                lo = m + 1;
+            }
+        }
+        // Don't start a new wave when there is little time to drain it.
+        // The individual operations still check the common deadline.
+        let launch_us = (hi.saturating_sub(1) as u64).saturating_mul(250);
+        let threads = if launch_us > 0 && budget.remaining_us() <= launch_us {
+            1
+        } else {
+            hi
+        };
+        Self { threads }
+    }
+}
+#[cfg(feature = "std")]
 impl ParallelPool for NativeWorkStealingPool {
+    fn map_tiles<T, R, F>(
+        &self,
+        _stage: &'static str,
+        _units: usize,
+        items: &[T],
+        budget: &BudgetTracker<'_>,
+        f: F,
+    ) -> Vec<Option<R>>
+    where
+        T: Sync,
+        R: Send,
+        F: Fn(usize, &T) -> Option<R> + Sync,
+    {
+        self.for_tiles(items.len(), budget).map_indexed(items, f)
+    }
+
     #[inline]
     fn thread_count(&self) -> usize {
         self.threads
@@ -1300,21 +1512,33 @@ impl ParallelPool for NativeWorkStealingPool {
         let mut slots: Vec<Option<R>> = (0..n).map(|_| None).collect();
         // Split `slots` into per-worker collected `(idx, R)` batches to avoid false sharing
         let batches: Vec<Vec<(usize, R)>> = std::thread::scope(|s| {
-            let mut handles = Vec::with_capacity(workers);
-            for _ in 0..workers {
-                handles.push(s.spawn(|| {
-                    let mut local = Vec::new();
-                    loop {
-                        let idx = cursor.fetch_add(1, Ordering::Relaxed);
-                        if idx >= n {
-                            break;
-                        }
-                        local.push((idx, f(idx, &items[idx])));
+            // The caller is a worker too. If the OS cannot start more
+            // threads the same atomic queue is drained by those already running.
+            let run = || {
+                let mut local = Vec::new();
+                loop {
+                    let idx = cursor.fetch_add(1, Ordering::Relaxed);
+                    if idx >= n {
+                        break;
                     }
-                    local
-                }));
+                    local.push((idx, f(idx, &items[idx])));
+                }
+                local
+            };
+            let mut handles = Vec::with_capacity(workers - 1);
+            for _ in 1..workers {
+                match std::thread::Builder::new().spawn_scoped(s, run) {
+                    Ok(handle) => handles.push(handle),
+                    Err(_) => break,
+                }
             }
-            handles.into_iter().map(|h| h.join().unwrap()).collect()
+            let mut results = vec![run()];
+            results.extend(
+                handles
+                    .into_iter()
+                    .map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p))),
+            );
+            results
         });
         for batch in batches {
             for (idx, val) in batch {
@@ -1368,13 +1592,66 @@ mod tests {
             rgba_row_to_luma_scalar::<false>(
                 &rgba[(y * stride)..(y * stride + width * 4)],
                 &mut ref_g[(y * width)..((y + 1) * width)],
-                &mut ref_h,
             );
+        }
+        for &g in &ref_g {
+            ref_h[usize::from(g)] += 1;
         }
         assert_eq!(g1, ref_g);
         assert_eq!(h1, ref_h);
+        for view in [v_rgba, v_bgra] {
+            // Crop and odd-size reduction must not count discarded source pixels.
+            let mut crop = alloc::vec![0u8; 11 * 3];
+            assert!(extract_luma_roi(view, 3, 1, 11, 3, &mut crop));
+            for y in 0..3 {
+                let start = (y + 1) * width + 3;
+                assert_eq!(crop[y * 11..y * 11 + 11], ref_g[start..start + 11]);
+            }
+            let (w, h) = (width / 2, height / 2);
+            let mut half = alloc::vec![0; w * h];
+            let mut counts = [0; 256];
+            extract_luma_scaled_and_histogram(view, &mut half, w, h, &mut counts);
+            let mut expected = [0; 256];
+            for y in 0..h {
+                for x in 0..w {
+                    let offset = 2 * y * width + 2 * x;
+                    let sum: u16 = [0, 1, width, width + 1]
+                        .iter()
+                        .map(|&d| u16::from(ref_g[offset + d]))
+                        .sum();
+                    let value = ((sum + 2) / 4) as u8;
+                    assert_eq!(half[y * w + x], value);
+                    expected[usize::from(value)] += 1;
+                }
+            }
+            assert_eq!(counts, expected);
+        }
     }
 
+    #[test]
+    fn every_window_pitch_matches_an_independent_tight_crop() {
+        let stride = 57;
+        let gray: Vec<_> = (0..stride * 36)
+            .map(|i| ((i * 37) ^ (i * 11 / 7)) as u8)
+            .collect();
+        for width in 1..=stride - 3 {
+            for height in [1, 2, 3, 18, 35] {
+                let src = &gray[3..3 + stride * (height - 1) + width];
+                let mut result = alloc::vec![0;width/2*(height/2)];
+                downsample_2x2_box_strided(src, &mut result, width, height, stride);
+                for (i, &value) in result.iter().enumerate() {
+                    let x = 2 * (i % (width / 2));
+                    let y = 2 * (i / (width / 2));
+                    let k = y * stride + x;
+                    let sum: u32 = [0, 1, stride, stride + 1]
+                        .iter()
+                        .map(|d| u32::from(src[k + d]))
+                        .sum();
+                    assert_eq!(value, ((sum + 2) >> 2) as u8);
+                }
+            }
+        }
+    }
     #[test]
     fn box_2x2_and_invert_preserve_exact_values() {
         let src: Vec<u8> = (0..64).map(|i| (i * 3) as u8).collect();
@@ -1401,6 +1678,141 @@ mod tests {
         for i in 0..100 {
             assert_eq!(out[i], i + i * i);
         }
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn continuous_tiles_keep_order_and_claim_once_even_when_execution_width_shrinks() {
+        use core::sync::atomic::{AtomicBool, AtomicU64};
+        struct Clock(AtomicU64);
+        impl MonotonicClock for Clock {
+            fn now_us(&self) -> u64 {
+                self.0.load(Ordering::Relaxed)
+            }
+        }
+        let clock = Clock(AtomicU64::new(0));
+        let stop = AtomicBool::new(false);
+        let d = BudgetTracker::with_abort(&clock, BudgetPolicy::realtime_42ms(), Some(&stop));
+        let pool = NativeWorkStealingPool { threads: 8 };
+        for (n, k) in [
+            (0, 1),
+            (1, 1),
+            (3, 2),
+            (4, 2),
+            (5, 3),
+            (9, 3),
+            (10, 4),
+            (64, 8),
+            (65, 8),
+        ] {
+            assert_eq!(pool.for_tiles(n, &d).threads, k);
+        }
+        for us in [751, 750] {
+            clock
+                .0
+                .store(d.remaining_us() + clock.now_us() - us, Ordering::Relaxed);
+            let visits: Vec<_> = (0..10).map(|_| AtomicUsize::new(0)).collect();
+            let values = pool.map_tiles("test", 10, &visits, &d, |i, visit| {
+                assert_eq!(visit.fetch_add(1, Ordering::Relaxed), 0);
+                (i != 5).then_some(i * 11)
+            });
+            assert_eq!(
+                values,
+                (0..10)
+                    .map(|i| (i != 5).then_some(i * 11))
+                    .collect::<Vec<_>>()
+            );
+            assert!(visits.iter().all(|n| n.load(Ordering::Relaxed) == 1));
+            assert_eq!(
+                pool.for_tiles(10, &d).threads,
+                if us == 750 { 1 } else { 4 }
+            );
+        }
+        stop.store(true, Ordering::Relaxed);
+        assert!(pool
+            .map_tiles("test", 10, &[(); 10], &d, |_, _| (!d.is_aborted())
+                .then_some(()))
+            .into_iter()
+            .all(|x| x.is_none()));
+        assert_eq!(pool.thread_count(), 8);
+    }
+
+    #[test]
+    fn immutable_deadlines_reserve_from_absolute_end_and_share_all_charges() {
+        use core::sync::atomic::{AtomicBool, AtomicU64};
+        struct Clock(AtomicU64);
+        impl MonotonicClock for Clock {
+            fn now_us(&self) -> u64 {
+                self.0.load(Ordering::Relaxed)
+            }
+        }
+        let clock = Clock(AtomicU64::new(9_000));
+        let stop = AtomicBool::new(false);
+        let parent = BudgetTracker::with_abort(&clock, BudgetPolicy::realtime_42ms(), Some(&stop));
+        let mut local = parent.reserving(6_500);
+        clock.0.store(12_000, Ordering::Relaxed);
+        assert_eq!(local.remaining_us(), 32_500);
+        let first = local.horizon(BudgetPolicy {
+            deadline_us: 16_000,
+            max_hypothesis_evaluations: 1,
+        });
+        assert_eq!(first.remaining_us(), 13_000);
+        first.record_evaluation();
+        assert!(!first.has_budget());
+        assert!(first.verification_ledger().try_admit_trial(28, 0).is_some());
+        assert_eq!(parent.verification_ledger().trials(), 1);
+        assert_eq!(local.evaluations(), 1);
+        assert_eq!(local.verification_ledger().spent_alpha_q48(), 1 << 20);
+        local.within_us(2_000, |short| {
+            let nested = short.reserving(500);
+            assert_eq!(nested.remaining_us(), 1_500);
+            assert_eq!(
+                nested
+                    .horizon(BudgetPolicy::exhaustive_offline())
+                    .remaining_us(),
+                1_500
+            );
+        });
+        assert_eq!(local.remaining_us(), 32_500);
+        clock.0.store(44_500, Ordering::Relaxed);
+        assert!(!local.has_budget());
+        assert_eq!(parent.remaining_us(), 6_500);
+        assert!(!parent.reserving(u64::MAX).can_afford_us(0));
+        stop.store(true, Ordering::Relaxed);
+        assert!(!parent.reserving(0).can_afford_us(0));
+        assert!(!parent.has_budget());
+    }
+
+    #[test]
+    fn subwindow_shares_deadline_epoch_trials_and_cancellation() {
+        use core::sync::atomic::{AtomicBool, AtomicU64};
+        struct T(AtomicU64);
+        impl MonotonicClock for T {
+            fn now_us(&self) -> u64 {
+                self.0.load(Ordering::Relaxed)
+            }
+        }
+        let ms = T(AtomicU64::new(123));
+        let stop = AtomicBool::new(false);
+        let mut budget = BudgetTracker::with_abort(&ms, BudgetPolicy::realtime_42ms(), Some(&stop));
+        ms.0.store(1123, Ordering::Relaxed);
+        budget.within_us(4000, |b| {
+            assert_eq!(b.elapsed_us(), 1000);
+            assert_eq!(b.remaining_us(), 4000);
+            b.record_evaluation();
+            assert!(b.verification_ledger().try_admit_trial(32, 0).is_some());
+            ms.0.store(5123, Ordering::Relaxed);
+            assert!(!b.has_budget());
+        });
+        assert_eq!(budget.remaining_us(), 37000);
+        assert_eq!(budget.evaluations(), 1);
+        assert_eq!(budget.verification_ledger().trials(), 1);
+        budget.within_us(u64::MAX, |b| {
+            assert_eq!(b.remaining_us(), 37000);
+            stop.store(true, Ordering::Relaxed);
+            assert!(!b.has_budget());
+        });
+        assert!(!budget.has_budget());
     }
 
     #[test]
@@ -1480,6 +1892,43 @@ mod tests {
         extract_luma_scaled_and_histogram(view, &mut half, 8, 6, &mut half_hist);
         let total_hist: u32 = half_hist.iter().sum();
         assert_eq!(total_hist, 48);
+    }
+
+    #[test]
+    fn arbitrary_scale_matches_four_q16_taps_with_padded_rows() {
+        let (w, h) = (73usize, 57usize);
+        for format in [PixelFormat::Gray8, PixelFormat::Rgba8, PixelFormat::Bgra8] {
+            let stride = w * if format == PixelFormat::Gray8 { 1 } else { 4 } + 7;
+            let image = (0..stride * h)
+                .map(|i| (i * 71 + i / 11) as u8)
+                .collect::<Vec<_>>();
+            let view = ImageView::with_stride(&image, w, h, stride, format).unwrap();
+            let mut full = alloc::vec![0; w * h];
+            extract_luma_and_histogram(view, &mut full, &mut [0; 256]);
+            for (dw, dh) in [(32, 24), (28, 19), (17, 1), (79, 61)] {
+                let mut pixels = alloc::vec![0; dw * dh];
+                let mut hist = [0u32; 256];
+                extract_luma_scaled_and_histogram(view, &mut pixels, dw, dh, &mut hist);
+                let taps = |at: usize, src: usize, dst: usize| {
+                    let step = (src << 16) / dst;
+                    let c = at * step + step / 2;
+                    let r = (step / 4).max(1);
+                    [c.saturating_sub(r), c + r].map(|x| (x >> 16).min(src - 1))
+                };
+                let mut expected_hist = [0u32; 256];
+                for (i, &pixel) in pixels.iter().enumerate() {
+                    let mut sum = 2u32;
+                    for y in taps(i / dw, h, dh) {
+                        for x in taps(i % dw, w, dw) {
+                            sum += u32::from(full[y * w + x]);
+                        }
+                    }
+                    assert_eq!(u32::from(pixel), sum / 4);
+                    expected_hist[pixel as usize] += 1;
+                }
+                assert_eq!(hist, expected_hist);
+            }
+        }
     }
 
     #[test]

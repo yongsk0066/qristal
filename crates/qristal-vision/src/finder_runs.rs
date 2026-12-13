@@ -146,6 +146,15 @@ fn pack_row_dark_bits(row: &[u8], words: &mut [u64]) {
 
 impl RunScanner {
     pub fn scan_on(&mut self, binary: &[u8], width: usize, height: usize) -> usize {
+        self.scan_on_until(binary, width, height, None)
+    }
+    pub(crate) fn scan_on_until(
+        &mut self,
+        binary: &[u8],
+        width: usize,
+        height: usize,
+        budget: Option<&qristal_hal::BudgetTracker<'_>>,
+    ) -> usize {
         self.output.clear();
         if width < 7 || height < 7 || binary.len() < width * height {
             return 0;
@@ -159,6 +168,10 @@ impl RunScanner {
         let stride = (height / 420).max(1);
         let mut y = 0;
         while y < height {
+            if y % 16 == 0 && budget.is_some_and(|b| !b.has_time_budget()) {
+                self.found.clear();
+                return 0;
+            }
             let row_off = y * width;
             pack_row_dark_bits(
                 &binary[row_off..(row_off + width)],
@@ -268,6 +281,10 @@ impl RunScanner {
         let step_anti = (width - 1) as isize;
         let mut d_idx = 0usize;
         while d_idx < total_diags {
+            if d_idx % 8 == 0 && budget.is_some_and(|b| !b.has_time_budget()) {
+                self.found.clear();
+                return 0;
+            }
             let (x0, y0) = if d_idx < width {
                 (width - 1 - d_idx, 0usize)
             } else {

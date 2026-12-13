@@ -1,7 +1,13 @@
 use alloc::format;
+mod ordered;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+pub use ordered::{
+    decode_anchored_grid_with_budget, decode_ordered_grid_with_budget,
+    decode_punctured_grid_with_budget, decode_reobserved_grid_with_budget, FormatSupport,
+    OrderConflict, OrderRevision, OrderedRead, Remeasurement, TailChange,
+};
 use qristal_trace::{RsBlockTrace, SegmentTrace};
 
 use crate::binary_nullspace::{
@@ -279,6 +285,7 @@ pub struct StructuredAppendMeta {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct DecodedQrPayload {
+    pub transposed: bool,
     pub text: String,
     pub raw_bytes: Vec<u8>,
     pub data_codewords: Vec<u8>,
@@ -348,6 +355,22 @@ fn unescape_gs1_alphanumeric(s: &str) -> String {
         }
     }
     out
+}
+
+/// Extra format evidence for short V1 candidates offered by OSD. Check the complete
+/// tail from the actual parsed segment end; occurrences inside payload data do not count.
+fn has_recovery_padding(data: &[u8], end: usize) -> bool {
+    let padding_start = (end + 4).div_ceil(8);
+    if padding_start + 4 > data.len() {
+        return false;
+    }
+    let zero_alignment =
+        (end..padding_start * 8).all(|bit| data[bit / 8] & (0x80 >> (bit % 8)) == 0);
+    zero_alignment
+        && data[padding_start..]
+            .iter()
+            .enumerate()
+            .all(|(i, &v)| v == [0xec, 0x11][i % 2])
 }
 
 /// Parses ISO/IEC 18004 §7.4 segments from RS-verified data codewords.
@@ -653,9 +676,26 @@ pub fn decode_soft_grid_with_context(
     ctx: &ModuleOpticalContext<'_>,
     allow_osd: bool,
 ) -> Option<DecodedQrPayload> {
+    decode_soft_grid_with_budget(ctx, allow_osd, None)
+}
+
+/// Cooperatively stop *between* format candidates, RS blocks and orientations.
+/// One block is still atomic. A deadline cannot turn a partial set of blocks
+/// into a payload. Existing ledger reservations are never refunded on exit.
+pub fn decode_soft_grid_with_budget(
+    ctx: &ModuleOpticalContext<'_>,
+    allow_osd: bool,
+    budget: Option<&qristal_hal::BudgetTracker<'_>>,
+) -> Option<DecodedQrPayload> {
+    if budget.is_some_and(|b| !b.has_time_budget()) {
+        return None;
+    }
     let grid = ctx.base_grid;
-    if let Some(dec) = decode_soft_grid_single_orientation(ctx, allow_osd) {
+    if let Some(dec) = decode_soft_grid_single_orientation(ctx, allow_osd, budget) {
         return Some(dec);
+    }
+    if budget.is_some_and(|b| !b.has_time_budget()) {
+        return None;
     }
     // ISO/IEC 18004 §6.10 Mirror-Transpose Fallback: check transposed format plausibility in `< 0.2us`
     let t_cands = rank_soft_format_candidates_oriented(grid, true);
@@ -676,7 +716,12 @@ pub fn decode_soft_grid_with_context(
             let t_grid = SoftGrid { size, llr: t_llr };
             let mut t_ctx = ModuleOpticalContext::with_ledger(&t_grid, ctx.ledger);
             t_ctx.bounded_distance_only = ctx.bounded_distance_only;
-            return decode_soft_grid_single_orientation(&t_ctx, t_allow_osd);
+            return decode_soft_grid_single_orientation(&t_ctx, t_allow_osd, budget).map(
+                |mut hit| {
+                    hit.transposed = true;
+                    hit
+                },
+            );
         }
     }
     None
@@ -685,6 +730,7 @@ pub fn decode_soft_grid_with_context(
 fn decode_soft_grid_single_orientation(
     ctx: &ModuleOpticalContext<'_>,
     allow_osd: bool,
+    budget: Option<&qristal_hal::BudgetTracker<'_>>,
 ) -> Option<DecodedQrPayload> {
     let grid = ctx.base_grid;
     let version = Version::from_matrix_size(grid.size)?;
@@ -712,6 +758,9 @@ fn decode_soft_grid_single_orientation(
 
     let top_fmt_errs = format_cands[0].hamming_errors;
     for (fmt_idx, fmt) in format_cands.into_iter().enumerate() {
+        if budget.is_some_and(|b| !b.has_time_budget()) {
+            return None;
+        }
         let fmt_allow_osd = allow_osd
             && version.0 <= 12
             && fmt.hamming_errors <= 3
@@ -829,6 +878,9 @@ fn decode_soft_grid_single_orientation(
         let mut holdout_rv_bits = 0usize;
 
         for bi in 0..num_blocks {
+            if budget.is_some_and(|b| !b.has_time_budget()) {
+                return None;
+            }
             let (_, tot_cnt) = layout.block_spec(bi);
             if let Some(out) = decode_rs_block_bounded_distance(
                 &block_bufs[bi],
@@ -869,6 +921,9 @@ fn decode_soft_grid_single_orientation(
         // algebraic feasibility pre-gate (`0` premature ledger burn on misaligned multi-block poses!).
         let mut block_stream_map: Option<Vec<Vec<usize>>> = None;
         for &bi in &pending_blocks {
+            if budget.is_some_and(|b| !b.has_time_budget()) {
+                return None;
+            }
             let (_, tot_cnt) = layout.block_spec(bi);
             let mut outcome: Option<RsBlockOutcome> = None;
 
@@ -926,6 +981,9 @@ fn decode_soft_grid_single_orientation(
             }
 
             if outcome.is_none() {
+                if budget.is_some_and(|b| !b.has_time_budget()) {
+                    return None;
+                }
                 outcome = decode_rs_block_adaptive_rescue_with_holdout(
                     &block_bufs[bi],
                     ec_len,
@@ -948,61 +1006,163 @@ fn decode_soft_grid_single_orientation(
             continue;
         }
 
-        let mut data_codewords = Vec::with_capacity(layout.total_data_codewords);
-        let mut rs_traces = Vec::with_capacity(num_blocks);
-        let mut total_rs_fixed = 0usize;
-        for (bi, opt_out) in block_outcomes.into_iter().enumerate() {
-            let (d_cnt, tot_cnt) = layout.block_spec(bi);
-            let out = opt_out.expect("all_blocks_ok guarantees every block outcome");
-            total_rs_fixed += out.errors_fixed;
-            data_codewords.extend_from_slice(&out.corrected[..d_cnt]);
-            rs_traces.push(RsBlockTrace {
-                block_index: bi,
-                total_codewords: tot_cnt,
-                data_codewords: d_cnt,
-                ec_codewords: ec_len,
-                corrected_errors: out.errors_fixed,
-                method: out.method,
-                success: true,
-            });
+        if let Some(payload) = finish_blocks(grid, version, fmt, &layout, block_outcomes) {
+            return Some(payload);
         }
-
-        let Some((text, raw_bytes, segments, structured_append, fnc1_first, fnc1_second)) =
-            parse_iso18004_bitstream(&data_codewords, version)
-        else {
-            continue;
-        };
-
-        // Materialize unmasked bits (`size * size`) for visualizer diagnostics
-        let mut unmasked_bits = vec![0u8; size * size];
-        for r in 0..size {
-            for c in 0..size {
-                let raw_bit = u8::from(grid.llr[r * size + c] < 0.0);
-                unmasked_bits[r * size + c] = if crate::tables::is_function_module(version, r, c) {
-                    raw_bit
-                } else {
-                    raw_bit ^ u8::from(mask_bit(fmt.mask, r, c))
-                };
-            }
-        }
-
-        return Some(DecodedQrPayload {
-            text,
-            raw_bytes,
-            data_codewords,
-            version,
-            ec_level: fmt.ec_level,
-            mask: fmt.mask,
-            format_errors: fmt.hamming_errors,
-            total_rs_errors_corrected: total_rs_fixed,
-            structured_append,
-            fnc1_first_position: fnc1_first,
-            fnc1_second_indicator: fnc1_second,
-            segments,
-            rs_blocks: rs_traces,
-            unmasked_bits,
-        });
     }
 
     None
+}
+
+#[cfg(all(test, feature = "encode"))]
+mod cooperative_tests {
+    use super::*;
+    use core::sync::atomic::{AtomicU64, Ordering};
+    use qristal_hal::{BudgetPolicy, BudgetTracker, FixedClock, MonotonicClock};
+    struct Tick(AtomicU64);
+    impl MonotonicClock for Tick {
+        fn now_us(&self) -> u64 {
+            self.0.fetch_add(1, Ordering::Relaxed)
+        }
+    }
+
+    #[test]
+    fn interrupted_disjoint_search_exits_before_the_next_atomic_step() {
+        let grid = SoftGrid {
+            size: 57,
+            llr: vec![1.0; 57 * 57],
+        };
+        let mut policy = BudgetPolicy::realtime_42ms();
+        policy.deadline_us = 8;
+        let ticking = Tick(AtomicU64::new(0));
+        let budget = BudgetTracker::new(&ticking, policy);
+        let ctx = ModuleOpticalContext::plain(&grid);
+        assert!(crate::try_disjoint_phase_slip_with_budget(&ctx, &[], Some(&budget)).is_none());
+        assert!(ticking.0.load(Ordering::Relaxed) <= 12);
+        let short = SoftGrid {
+            size: 57,
+            llr: vec![],
+        };
+        assert!(crate::try_disjoint_phase_slip_with_grid(
+            &ModuleOpticalContext::plain(&short),
+            &[]
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn expiration_between_blocks_never_returns_a_partial_payload() {
+        let q = crate::encode_str(
+            "complete data",
+            crate::EncodeOptions {
+                version: Version::new(7),
+                mask: Some(2),
+                ec_level: EcLevel::H,
+                emit_utf8_eci: false,
+            },
+        )
+        .unwrap();
+        let grid = SoftGrid {
+            size: q.size,
+            llr: q
+                .modules
+                .iter()
+                .map(|&b| if b == 0 { 6. } else { -6. })
+                .collect(),
+        };
+        let ctx = ModuleOpticalContext::plain(&grid);
+        let mut policy = BudgetPolicy::realtime_42ms();
+        policy.deadline_us = 5;
+        let ticking = Tick(AtomicU64::new(0));
+        let expired = BudgetTracker::new(&ticking, policy);
+        assert!(decode_soft_grid_with_budget(&ctx, true, Some(&expired)).is_none());
+        let ample = BudgetTracker::new(&FixedClock(0), policy);
+        let result = decode_soft_grid_with_budget(&ctx, true, Some(&ample)).unwrap();
+        assert_eq!(result.raw_bytes, b"complete data");
+        assert_eq!(
+            result.raw_bytes,
+            decode_soft_grid_with_context(&ctx, true).unwrap().raw_bytes
+        );
+    }
+}
+
+// Every correction policy supplies complete deinterleaved RS words to this
+// same parser, receipt construction and tail validation. Always preserve
+// *observed* source signs for diagnostics, including bits changed by RS.
+fn finish_blocks(
+    grid: &SoftGrid,
+    version: Version,
+    fmt: DecodedFormat,
+    layout: &BlockLayout,
+    block_outcomes: Vec<Option<RsBlockOutcome>>,
+) -> Option<DecodedQrPayload> {
+    let size = grid.size;
+    let num_blocks = layout.total_blocks;
+    if block_outcomes.len() != num_blocks {
+        return None;
+    }
+    let mut data_codewords = Vec::with_capacity(layout.total_data_codewords);
+    let mut rs_traces = Vec::with_capacity(num_blocks);
+    let mut total_rs_fixed = 0usize;
+    for (bi, opt_out) in block_outcomes.into_iter().enumerate() {
+        let (d_cnt, tot_cnt) = layout.block_spec(bi);
+        let out = opt_out?;
+        if out.corrected.len() != tot_cnt {
+            return None;
+        }
+        total_rs_fixed += out.errors_fixed;
+        data_codewords.extend_from_slice(&out.corrected[..d_cnt]);
+        rs_traces.push(RsBlockTrace {
+            block_index: bi,
+            total_codewords: tot_cnt,
+            data_codewords: d_cnt,
+            ec_codewords: layout.ec_per_block,
+            corrected_errors: out.errors_fixed,
+            method: out.method,
+            success: true,
+        });
+    }
+
+    let (text, raw_bytes, segments, structured_append, fnc1_first, fnc1_second) =
+        parse_iso18004_bitstream(&data_codewords, version)?;
+
+    if version.0 == 1 && rs_traces.iter().any(|b| b.method == "binary-osd2") {
+        let end = segments
+            .last()
+            .map_or(0, |seg| seg.bit_offset + seg.bit_length);
+        if !has_recovery_padding(&data_codewords, end) {
+            return None;
+        }
+    }
+
+    // Materialize unmasked bits (`size * size`) for visualizer diagnostics
+    let mut unmasked_bits = vec![0u8; size * size];
+    for r in 0..size {
+        for c in 0..size {
+            let raw_bit = u8::from(grid.llr[r * size + c] < 0.0);
+            unmasked_bits[r * size + c] = if crate::tables::is_function_module(version, r, c) {
+                raw_bit
+            } else {
+                raw_bit ^ u8::from(mask_bit(fmt.mask, r, c))
+            };
+        }
+    }
+
+    Some(DecodedQrPayload {
+        transposed: false,
+        text,
+        raw_bytes,
+        data_codewords,
+        version,
+        ec_level: fmt.ec_level,
+        mask: fmt.mask,
+        format_errors: fmt.hamming_errors,
+        total_rs_errors_corrected: total_rs_fixed,
+        structured_append,
+        fnc1_first_position: fnc1_first,
+        fnc1_second_indicator: fnc1_second,
+        segments,
+        rs_blocks: rs_traces,
+        unmasked_bits,
+    })
 }

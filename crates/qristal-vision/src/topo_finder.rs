@@ -9,33 +9,8 @@ struct Pt {
     y: f64,
 }
 
-#[inline]
-fn find_root(parent: &mut [u32], mut x: u32) -> u32 {
-    while parent[x as usize] != x {
-        let p = parent[x as usize];
-        parent[x as usize] = parent[p as usize];
-        x = p;
-    }
-    x
-}
+use super::finder_ccl::{components::Partition, find_root};
 
-#[inline]
-fn union_roots(parent: &mut [u32], a: u32, b: u32) -> u32 {
-    let ra = find_root(parent, a);
-    let rb = find_root(parent, b);
-    if ra == rb {
-        return ra;
-    }
-    if ra < rb {
-        parent[rb as usize] = ra;
-        ra
-    } else {
-        parent[ra as usize] = rb;
-        rb
-    }
-}
-
-#[inline]
 fn cross2(o: Pt, a: Pt, b: Pt) -> f64 {
     (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x)
 }
@@ -105,7 +80,7 @@ fn diagonal_intersection(q: [Pt; 4]) -> Option<Pt> {
 
 #[derive(Default)]
 pub struct TopoState {
-    labels: Vec<u32>,
+    partition: Partition,
     parent: Vec<u32>,
     output: Vec<f64>,
     sat: Vec<u32>,
@@ -124,141 +99,55 @@ impl TopoState {
 
     /// Resident `(8, 4)` Digital Jordan Inclusion Tree finder extractor.
     pub fn detect_topo_on(&mut self, binary: &[u8], width: usize, height: usize) -> usize {
+        self.detect_topo_with_budget(binary, width, height, None)
+    }
+
+    pub(crate) fn detect_topo_with_budget(
+        &mut self,
+        binary: &[u8],
+        width: usize,
+        height: usize,
+        budget: Option<&qristal_hal::BudgetTracker<'_>>,
+    ) -> usize {
         self.output.clear();
-        let pixels = width.saturating_mul(height);
-        if width < 7 || height < 7 || binary.len() < pixels {
+        if !self.partition.build(binary, width, height, true, budget) {
             return 0;
         }
-        self.labels.resize(pixels, 0);
-        self.parent.clear();
-        self.parent.push(0); // label 0 unused
-        let mut next_label = 1u32;
+        Self::find_rings(&mut self.output, &self.partition, width, height, budget)
+    }
 
-        // Pass 1: unified (8, 4) Jordan union-find
-        for y in 0..height {
-            let row = y * width;
-            let prev_row = row.wrapping_sub(width);
-            for x in 0..width {
-                let idx = row + x;
-                let dark = binary[idx] == 0;
-                let mut best = 0u32;
-                let mut try_merge = |n_idx: usize, parent: &mut Vec<u32>, labels: &[u32]| {
-                    if (binary[n_idx] == 0) != dark {
-                        return;
-                    }
-                    let root = find_root(parent, labels[n_idx]);
-                    if best == 0 {
-                        best = root;
-                    } else if best != root {
-                        best = union_roots(parent, best, root);
-                    }
-                };
-                if dark {
-                    if y > 0 {
-                        if x > 0 {
-                            try_merge(prev_row + x - 1, &mut self.parent, &self.labels);
-                        }
-                        try_merge(prev_row + x, &mut self.parent, &self.labels);
-                        if x + 1 < width {
-                            try_merge(prev_row + x + 1, &mut self.parent, &self.labels);
-                        }
-                    }
-                    if x > 0 {
-                        try_merge(idx - 1, &mut self.parent, &self.labels);
-                    }
-                } else {
-                    if y > 0 {
-                        try_merge(prev_row + x, &mut self.parent, &self.labels);
-                    }
-                    if x > 0 {
-                        try_merge(idx - 1, &mut self.parent, &self.labels);
-                    }
-                }
-                if best == 0 {
-                    self.parent.push(next_label);
-                    self.labels[idx] = next_label;
-                    next_label += 1;
-                } else {
-                    self.labels[idx] = best;
-                }
-            }
-        }
+    /// Consume the dual (8,4) partition borrowed from this exact binary plane.
+    pub(crate) fn detect_partition(
+        &mut self,
+        part: &Partition,
+        width: usize,
+        height: usize,
+        budget: Option<&qristal_hal::BudgetTracker<'_>>,
+    ) -> usize {
+        self.output.clear();
+        Self::find_rings(&mut self.output, part, width, height, budget)
+    }
 
-        // Pass 2: raster-first canonical IDs (`parent_id < child_id`!)
-        let mut remap = vec![0u32; next_label as usize];
-        let mut comp_count = 0usize;
-        for i in 1..(next_label as usize) {
-            let root = find_root(&mut self.parent, i as u32) as usize;
-            if remap[root] == 0 {
-                comp_count += 1;
-                remap[root] = comp_count as u32;
-            }
-            remap[i] = remap[root];
-        }
-        if comp_count < 4 {
+    fn find_rings(
+        output: &mut Vec<f64>,
+        part: &Partition,
+        width: usize,
+        height: usize,
+        budget: Option<&qristal_hal::BudgetTracker<'_>>,
+    ) -> usize {
+        let labels = &part.labels;
+        let regions = &part.regions;
+        let n_slots = regions.len();
+        if n_slots < 5 {
             return 0;
         }
-
-        let n_slots = comp_count + 1;
-        let mut is_dark = vec![0u8; n_slots];
-        let mut touches_border = vec![0u8; n_slots];
-        let mut first_pixel = vec![-1i32; n_slots];
-        let mut area = vec![0u32; n_slots];
-        let mut min_x = vec![u32::MAX; n_slots];
-        let mut min_y = vec![u32::MAX; n_slots];
-        let mut max_x = vec![0u32; n_slots];
-        let mut max_y = vec![0u32; n_slots];
-        let mut sum_x = vec![0.0f64; n_slots];
-        let mut sum_y = vec![0.0f64; n_slots];
-        let mut sum_xx = vec![0.0f64; n_slots];
-        let mut sum_xy = vec![0.0f64; n_slots];
-        let mut sum_yy = vec![0.0f64; n_slots];
-
-        for y in 0..height {
-            let row = y * width;
-            let y_border = y == 0 || y == height - 1;
-            let yf = y as f64;
-            let yu = y as u32;
-            for x in 0..width {
-                let idx = row + x;
-                let id = remap[self.labels[idx] as usize] as usize;
-                self.labels[idx] = id as u32;
-                if first_pixel[id] < 0 {
-                    first_pixel[id] = idx as i32;
-                    is_dark[id] = u8::from(binary[idx] == 0);
-                }
-                if y_border || x == 0 || x == width - 1 {
-                    touches_border[id] = 1;
-                }
-                let xf = x as f64;
-                let xu = x as u32;
-                area[id] += 1;
-                sum_x[id] += xf;
-                sum_y[id] += yf;
-                sum_xx[id] += xf * xf;
-                sum_xy[id] += xf * yf;
-                sum_yy[id] += yf * yf;
-                if xu < min_x[id] {
-                    min_x[id] = xu;
-                }
-                if xu > max_x[id] {
-                    max_x[id] = xu;
-                }
-                if yu < min_y[id] {
-                    min_y[id] = yu;
-                }
-                if yu > max_y[id] {
-                    max_y[id] = yu;
-                }
-            }
-        }
-
+        let comp_count = n_slots - 1;
         let mut enclosing_parent = vec![0usize; n_slots];
         let mut child_count = vec![0u32; n_slots];
-        let mut subtree_area = area.clone();
+        let mut subtree_area: Vec<u32> = regions.iter().map(|r| r.area).collect();
         for id in 1..=comp_count {
-            if touches_border[id] == 0 && first_pixel[id] >= width as i32 {
-                let p_id = self.labels[(first_pixel[id] as usize) - width] as usize;
+            if !regions[id].border && regions[id].first_pixel >= width {
+                let p_id = labels[regions[id].first_pixel - width] as usize;
                 enclosing_parent[id] = p_id;
                 child_count[p_id] += 1;
             }
@@ -280,10 +169,10 @@ impl TopoState {
         let mut best_by_ring: Vec<RingCand> = Vec::new();
 
         for core_id in 1..=comp_count {
-            if is_dark[core_id] == 0 || touches_border[core_id] != 0 {
+            if !regions[core_id].dark || regions[core_id].border {
                 continue;
             }
-            if child_count[core_id] > 1 || subtree_area[core_id] - area[core_id] > 2 {
+            if child_count[core_id] > 1 || subtree_area[core_id] - regions[core_id].area > 2 {
                 continue;
             }
             let a1 = f64::from(subtree_area[core_id]);
@@ -291,21 +180,21 @@ impl TopoState {
                 continue;
             }
             let sep_id = enclosing_parent[core_id];
-            if sep_id == 0 || is_dark[sep_id] != 0 || touches_border[sep_id] != 0 {
+            if sep_id == 0 || regions[sep_id].dark || regions[sep_id].border {
                 continue;
             }
             let ring_id = enclosing_parent[sep_id];
-            if ring_id == 0 || is_dark[ring_id] == 0 {
+            if ring_id == 0 || !regions[ring_id].dark {
                 continue;
             }
-            let ring_bw = max_x[ring_id] - min_x[ring_id] + 1;
-            let ring_bh = max_y[ring_id] - min_y[ring_id] + 1;
+            let ring_bw = regions[ring_id].max_x - regions[ring_id].min_x + 1;
+            let ring_bh = regions[ring_id].max_y - regions[ring_id].min_y + 1;
             if f64::from(ring_bw.max(ring_bh)) > max_side || ring_bw < 4 || ring_bh < 4 {
                 continue;
             }
 
             let a2 = f64::from(subtree_area[sep_id]);
-            let a3 = f64::from(area[ring_id]) + a2;
+            let a3 = f64::from(regions[ring_id].area) + a2;
             let bbox_area = f64::from(ring_bw) * f64::from(ring_bh);
             // Reject percolating fractal background webs enclosing thousands of unrelated holes
             if a3 < 0.08 * bbox_area || f64::from(subtree_area[ring_id]) > a3 * 1.45 {
@@ -317,15 +206,15 @@ impl TopoState {
                 continue;
             }
 
-            let ca = f64::from(area[core_id]);
-            let ra = f64::from(area[ring_id]);
-            let cx1 = sum_x[core_id] / ca;
-            let cy1 = sum_y[core_id] / ca;
-            let cx3 = sum_x[ring_id] / ra;
-            let cy3 = sum_y[ring_id] / ra;
-            let sxx = (sum_xx[ring_id] / ra - cx3 * cx3).max(0.25);
-            let sxy = sum_xy[ring_id] / ra - cx3 * cy3;
-            let syy = (sum_yy[ring_id] / ra - cy3 * cy3).max(0.25);
+            let ca = f64::from(regions[core_id].area);
+            let ra = f64::from(regions[ring_id].area);
+            let cx1 = regions[core_id].sum_x / ca;
+            let cy1 = regions[core_id].sum_y / ca;
+            let cx3 = regions[ring_id].sum_x / ra;
+            let cy3 = regions[ring_id].sum_y / ra;
+            let sxx = (regions[ring_id].sum_xx / ra - cx3 * cx3).max(0.25);
+            let sxy = regions[ring_id].sum_xy / ra - cx3 * cy3;
+            let syy = (regions[ring_id].sum_yy / ra - cy3 * cy3).max(0.25);
             let det = (sxx * syy - sxy * sxy).max(0.0625);
             let dx = cx1 - cx3;
             let dy = cy1 - cy3;
@@ -377,29 +266,35 @@ impl TopoState {
         let mut records: Vec<[f64; RECORD_STRIDE]> = Vec::with_capacity(best_by_ring.len());
         let mut boundary: Vec<Pt> = Vec::new();
         for cand in &best_by_ring {
+            if budget.is_some_and(|b| !b.can_afford_us(200)) {
+                return 0;
+            }
             let rid = cand.ring_id;
             let cid = cand.core_id;
-            let ca = f64::from(area[cid]);
+            let ca = f64::from(regions[cid].area);
             let core_center = Pt {
-                x: sum_x[cid] / ca,
-                y: sum_y[cid] / ca,
+                x: regions[cid].sum_x / ca,
+                y: regions[cid].sum_y / ca,
             };
             let mut center = core_center;
-            let mut size =
-                0.5 * f64::from((max_x[rid] - min_x[rid] + 1) + (max_y[rid] - min_y[rid] + 1));
+            let mut size = 0.5
+                * f64::from(
+                    (regions[rid].max_x - regions[rid].min_x + 1)
+                        + (regions[rid].max_y - regions[rid].min_y + 1),
+                );
 
             // Collect outer boundary pixels of `ring_id` within its bbox
             boundary.clear();
-            let y0 = min_y[rid] as usize;
-            let y1 = max_y[rid] as usize;
-            let x0 = min_x[rid] as usize;
-            let x1 = max_x[rid] as usize;
+            let y0 = regions[rid].min_y as usize;
+            let y1 = regions[rid].max_y as usize;
+            let x0 = regions[rid].min_x as usize;
+            let x1 = regions[rid].max_x as usize;
             for y in y0..=y1 {
                 let row = y * width;
                 let mut left = None;
                 let mut right = None;
                 for x in x0..=x1 {
-                    if self.labels[row + x] as usize == rid {
+                    if labels[row + x] as usize == rid {
                         if left.is_none() {
                             left = Some(x);
                         }
@@ -422,20 +317,20 @@ impl TopoState {
 
             let mut corners = [
                 Pt {
-                    x: min_x[rid] as f64,
-                    y: min_y[rid] as f64,
+                    x: regions[rid].min_x as f64,
+                    y: regions[rid].min_y as f64,
                 },
                 Pt {
-                    x: max_x[rid] as f64,
-                    y: min_y[rid] as f64,
+                    x: regions[rid].max_x as f64,
+                    y: regions[rid].min_y as f64,
                 },
                 Pt {
-                    x: max_x[rid] as f64,
-                    y: max_y[rid] as f64,
+                    x: regions[rid].max_x as f64,
+                    y: regions[rid].max_y as f64,
                 },
                 Pt {
-                    x: min_x[rid] as f64,
-                    y: max_y[rid] as f64,
+                    x: regions[rid].min_x as f64,
+                    y: regions[rid].max_y as f64,
                 },
             ];
             let hull = convex_hull(&mut boundary);
@@ -509,14 +404,28 @@ impl TopoState {
         records.sort_by(|a, b| b[3].total_cmp(&a[3]));
         records.truncate(256);
         for rec in &records {
-            self.output.extend_from_slice(rec);
+            output.extend_from_slice(rec);
         }
         records.len()
     }
 
     /// Resident O(W*H) Multi-Scale Concentric Box-Ring Matched Filter over grayscale integral tables.
     pub fn detect_ring_peaks_on(&mut self, gray: &[u8], width: usize, height: usize) -> usize {
+        self.detect_ring_peaks_until(gray, width, height, None)
+    }
+
+    pub(crate) fn detect_ring_peaks_until(
+        &mut self,
+        gray: &[u8],
+        width: usize,
+        height: usize,
+        budget: Option<&qristal_hal::BudgetTracker<'_>>,
+    ) -> usize {
         self.peaks_output.clear();
+        let stopped = || budget.is_some_and(|b| !b.can_afford_us(180));
+        if stopped() {
+            return 0;
+        }
         let pixels = width.saturating_mul(height);
         if width < 28 || height < 28 || gray.len() < pixels {
             return 0;
@@ -528,7 +437,12 @@ impl TopoState {
         self.sat[..stride].fill(0);
         self.sat2[..stride].fill(0.0);
 
+        // Local windows are small. Take differences in Z/(2^32) so
+        // large uniform inputs do not overflow the prefix addition.
         for y in 0..height {
+            if y % 16 == 0 && stopped() {
+                return 0;
+            }
             let mut r_sum = 0u32;
             let mut r_sum2 = 0.0f64;
             let src_off = y * width;
@@ -539,9 +453,9 @@ impl TopoState {
             for x in 0..width {
                 let g = u32::from(gray[src_off + x]);
                 let gf = f64::from(g);
-                r_sum += g;
+                r_sum = r_sum.wrapping_add(g);
                 r_sum2 += gf * gf;
-                self.sat[cur_off + x + 1] = self.sat[prev_off + x + 1] + r_sum;
+                self.sat[cur_off + x + 1] = self.sat[prev_off + x + 1].wrapping_add(r_sum);
                 self.sat2[cur_off + x + 1] = self.sat2[prev_off + x + 1] + r_sum2;
             }
         }
@@ -555,9 +469,10 @@ impl TopoState {
                 return (0.0, 0.0);
             }
             let area = ((cx1 - cx0) * (cy1 - cy0)) as f64;
-            let sum = sat[cy1 * stride + cx1] + sat[cy0 * stride + cx0]
-                - sat[cy0 * stride + cx1]
-                - sat[cy1 * stride + cx0];
+            let sum = sat[cy1 * stride + cx1]
+                .wrapping_sub(sat[cy0 * stride + cx1])
+                .wrapping_sub(sat[cy1 * stride + cx0])
+                .wrapping_add(sat[cy0 * stride + cx0]);
             (f64::from(sum), area)
         };
 
@@ -632,6 +547,9 @@ impl TopoState {
             if margin * 2 < height && margin * 2 < width {
                 let mut y = margin;
                 while y < height - margin {
+                    if stopped() {
+                        return 0;
+                    }
                     let mut x = margin;
                     while x < width - margin {
                         let (resp, c_snr, z) = eval_ring(x as isize, y as isize, s);
@@ -764,10 +682,16 @@ impl TopoState {
         };
 
         let rank = |p: &[f64; PEAK_STRIDE]| p[5] * (0.65 + 0.35 * (p[4] * 3.0).min(1.5));
+        if budget.is_some_and(|b| !b.can_afford_us(220 + (raw.len() as u64 / 12))) {
+            return 0;
+        }
         raw.sort_by(|a, b| rank(b).total_cmp(&rank(a)));
 
         let mut nms: Vec<[f64; PEAK_STRIDE]> = Vec::new();
         for pk in &raw {
+            if stopped() {
+                return 0;
+            }
             let suppressed = nms.iter().any(|k| {
                 let rad = (pk[2].min(k[2]) * 4.2).max(12.0);
                 (pk[0] - k[0]).hypot(pk[1] - k[1]) < rad
@@ -804,10 +728,6 @@ impl TopoState {
             }
         }
 
-        for pk in &nms {
-            self.peaks_output.extend_from_slice(pk);
-        }
-
         // Run continuous bilinear sub-Nyquist ring sweep ONLY on genuine low-resolution frames
         // (`max_side <= 360`, e.g. `@224px / @320px / axis27`) OR `<= 680px` frames lacking 3 strong integer finders!
         let max_side = width.max(height) as f64;
@@ -834,6 +754,9 @@ impl TopoState {
                 };
                 let mut y = margin;
                 while y < height - margin {
+                    if stopped() {
+                        return 0;
+                    }
                     let iy = y as isize;
                     let mut x = margin;
                     while x < width - margin {
@@ -872,9 +795,15 @@ impl TopoState {
         }
 
         if !sub_raw.is_empty() && nms.len() < 24 {
+            if budget.is_some_and(|b| !b.can_afford_us(220 + (sub_raw.len() as u64 / 12))) {
+                return 0;
+            }
             sub_raw.sort_by(|a, b| rank(b).total_cmp(&rank(a)));
             let mut sub_added = 0usize;
             for pk in &sub_raw {
+                if stopped() {
+                    return 0;
+                }
                 let suppressed = nms.iter().any(|k| {
                     let rad = (pk[2].min(k[2]) * 4.0).max(8.0);
                     (pk[0] - k[0]).hypot(pk[1] - k[1]) < rad
@@ -919,12 +848,18 @@ impl TopoState {
                     }
                 }
                 nms.push(best);
-                self.peaks_output.extend_from_slice(&best);
                 sub_added += 1;
                 if sub_added >= 8 || nms.len() >= 24 {
                     break;
                 }
             }
+        }
+        // Interrupted views have no published (or stale) prefix of NMS.
+        if stopped() {
+            return 0;
+        }
+        for pk in &nms {
+            self.peaks_output.extend_from_slice(pk);
         }
         nms.len()
     }
@@ -949,16 +884,34 @@ impl TopoState {
         width: usize,
         height: usize,
     ) -> usize {
+        self.detect_flash_until(gray, width, height, None)
+    }
+
+    /// Each prefix has a different component tree. Publish only the
+    /// completed sweep, even if some candidates were already discovered.
+    pub(crate) fn detect_flash_until(
+        &mut self,
+        gray: &[u8],
+        width: usize,
+        height: usize,
+        budget: Option<&qristal_hal::BudgetTracker<'_>>,
+    ) -> usize {
         self.output.clear();
+        let stopped = || budget.is_some_and(|b| !b.can_afford_us(180));
         let pixels = width.saturating_mul(height);
-        if width < 24 || height < 24 || gray.len() < pixels {
+        if stopped() || width < 24 || height < 24 || gray.len() < pixels {
             return 0;
         }
 
         // 256-bin counting sort of pixel indices by grayscale intensity `0..=255`
         let mut counts = [0u32; 256];
-        for &g in &gray[..pixels] {
-            counts[usize::from(g)] += 1;
+        for chunk in gray[..pixels].chunks(8192) {
+            if stopped() {
+                return 0;
+            }
+            for &g in chunk {
+                counts[usize::from(g)] += 1;
+            }
         }
         let mut offsets = [0usize; 256];
         let mut acc = 0usize;
@@ -969,6 +922,9 @@ impl TopoState {
         let mut write_ptr = offsets;
         let mut sorted_idx = vec![0u32; pixels];
         for (idx, &g) in gray[..pixels].iter().enumerate() {
+            if idx % 8192 == 0 && stopped() {
+                return 0;
+            }
             let slot = &mut write_ptr[usize::from(g)];
             sorted_idx[*slot] = idx as u32;
             *slot += 1;
@@ -989,7 +945,10 @@ impl TopoState {
         let max_finder_side = ((width.min(height) as f32) * 0.65).max(12.0);
         let mut cands: Vec<[f64; RECORD_STRIDE]> = Vec::new();
 
-        for &p_u32 in &sorted_idx {
+        for (index, &p_u32) in sorted_idx.iter().enumerate() {
+            if index % 256 == 0 && stopped() {
+                return 0;
+            }
             let p = p_u32 as usize;
             let lum = gray[p];
             let px = (p % width) as u16;
@@ -1129,6 +1088,9 @@ impl TopoState {
             }
         }
 
+        if stopped() {
+            return 0;
+        }
         cands.sort_by(|a, b| b[3].total_cmp(&a[3]));
         let mut nms: Vec<[f64; RECORD_STRIDE]> = Vec::new();
         for c in &cands {
@@ -1154,6 +1116,37 @@ thread_local! { pub(super) static TOPO: RefCell<TopoState> = RefCell::new(TopoSt
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expired_ring_pass_cannot_publish_partial_or_old_candidates() {
+        use core::sync::atomic::{AtomicU64, Ordering};
+        use qristal_hal::{BudgetPolicy, BudgetTracker, MonotonicClock};
+        struct Tick(AtomicU64);
+        impl MonotonicClock for Tick {
+            fn now_us(&self) -> u64 {
+                self.0.fetch_add(200, Ordering::Relaxed)
+            }
+        }
+        let (w, h) = (188, 151);
+        let mut gray = vec![220u8; w * h];
+        for y in 0..35 {
+            for x in 0..35 {
+                let r = (x / 5usize).abs_diff(3).max((y / 5usize).abs_diff(3));
+                if r != 2 {
+                    gray[(y + 55) * w + x + 50] = 12;
+                }
+            }
+        }
+        let mut state = TopoState::default();
+        assert!(state.detect_ring_peaks_on(&gray, w, h) > 0);
+        let reference = state.peaks_slice().to_vec();
+        let tick = Tick(AtomicU64::new(0));
+        let budget = BudgetTracker::new(&tick, BudgetPolicy::realtime_16ms());
+        assert_eq!(state.detect_ring_peaks_until(&gray, w, h, Some(&budget)), 0);
+        assert!(state.peaks_slice().is_empty());
+        assert!(state.detect_ring_peaks_on(&gray, w, h) > 0);
+        assert_eq!(state.peaks_slice(), reference);
+    }
 
     #[test]
     fn jordan_tree_finds_synthetic_7x7_finder() {
@@ -1237,5 +1230,20 @@ mod tests {
             n >= 2,
             "expected both shadow and spotlight finders, got {n}"
         );
+        use core::sync::atomic::{AtomicU64, Ordering};
+        use qristal_hal::{BudgetPolicy, BudgetTracker, MonotonicClock};
+        struct SweepClock(AtomicU64);
+        impl MonotonicClock for SweepClock {
+            fn now_us(&self) -> u64 {
+                self.0.fetch_add(1_000, Ordering::Relaxed)
+            }
+        }
+        let reference = state.output_slice().to_vec();
+        let clock = SweepClock(AtomicU64::new(0));
+        let budget = BudgetTracker::new(&clock, BudgetPolicy::realtime_16ms());
+        assert_eq!(state.detect_flash_until(&gray, w, h, Some(&budget)), 0);
+        assert!(state.output_slice().is_empty());
+        assert_eq!(state.detect_flash_cubical_persistence_on(&gray, w, h), n);
+        assert_eq!(state.output_slice(), reference);
     }
 }

@@ -1,16 +1,19 @@
 plugins {
+    `maven-publish`
     id("com.android.library") version "8.7.3"
     id("org.jetbrains.kotlin.android") version "2.1.0"
 }
 
 group = "dev.qristal"
-version = "0.4.0"
+version = "0.5.0"
 
 android {
     namespace = "dev.qristal.android"
     compileSdk = 35
 
+    buildFeatures { buildConfig = true }
     defaultConfig {
+        buildConfigField("String", "QRISTAL_VERSION", "\"" + project.version + "\"")
         minSdk = 24
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         consumerProguardFiles("consumer-rules.pro")
@@ -44,6 +47,8 @@ android {
         jvmTarget = "17"
     }
 
+    publishing { singleVariant("release") { withSourcesJar() } }
+
     packaging {
         jniLibs {
             useLegacyPackaging = false
@@ -53,7 +58,45 @@ android {
 
 dependencies {
     implementation("androidx.annotation:annotation:1.9.1")
-    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.9.0")
     compileOnly("androidx.camera:camera-core:1.4.1")
     testImplementation("junit:junit:4.13.2")
+}
+
+val repoRoot = projectDir.resolve("../..").canonicalFile
+val learnedLattice = providers.gradleProperty("qristalLearnedLattice")
+    .map { it.toBooleanStrict() }.orElse(false)
+// Keep developer paths out of panic locations in the distributed native library.
+val rustSysroot = providers.exec {
+    workingDir(repoRoot)
+    commandLine("rustc", "--print", "sysroot")
+}.standardOutput.asText.map { it.trim() }
+val rustFlags = providers.environmentVariable("CARGO_ENCODED_RUSTFLAGS").orElse(
+    providers.environmentVariable("RUSTFLAGS").map { it.split(' ').filter(String::isNotBlank).joinToString("\u001f") }
+).orElse("")
+val nativeArchives = listOf("aarch64-linux-android", "armv7-linux-androideabi", "x86_64-linux-android").map { triple ->
+    tasks.register<Exec>("buildRust" + triple.split('-').joinToString("") { it.replaceFirstChar(Char::uppercase) }) {
+        workingDir(repoRoot)
+        // The imported static library and Gradle outputs must reference this same build.
+        environment("CARGO_TARGET_DIR", repoRoot.resolve("target").absolutePath)
+        val flags = listOf(rustFlags.get(), "--remap-path-prefix=$repoRoot=/qristal",
+            "--remap-path-prefix=${rustSysroot.get()}=/rust").filter(String::isNotEmpty).joinToString("\u001f")
+        environment("CARGO_ENCODED_RUSTFLAGS", flags)
+        inputs.property("rustFlags", flags)
+        inputs.property("qristalLearnedLattice", learnedLattice)
+        inputs.files(fileTree(repoRoot.resolve("crates")) { include("**/src/**", "**/Cargo.toml", "**/build.rs") })
+        inputs.files(repoRoot.resolve("Cargo.toml"), repoRoot.resolve("Cargo.lock"))
+        outputs.file(repoRoot.resolve("target/$triple/release/libqristal_ffi.a"))
+        commandLine("cargo", "rustc", "--locked", "--release", "-p", "qristal-ffi",
+                    "--target", triple, "--crate-type", "staticlib")
+        if (learnedLattice.get()) args("--features", "learned-lattice")
+    }
+}
+tasks.matching { it.name.startsWith("configureCMake") || it.name.startsWith("buildCMake") }.configureEach {
+    dependsOn(nativeArchives)
+}
+afterEvaluate {
+    publishing.publications.create<MavenPublication>("release") {
+        artifactId = "qristal-android"
+        from(components["release"])
+    }
 }

@@ -8,6 +8,7 @@ repository.workspace = true
 documentation.workspace = true
 keywords.workspace = true
 categories.workspace = true
+readme.workspace = true
 description = "#![no_std] ISO/IEC 18004 Model 2 QR encoder, soft OSD-2 Reed-Solomon decoder, and MDL charset automaton"
 
 [features]
@@ -17,8 +18,8 @@ decode = []
 encode = []
 
 [dependencies]
-qristal-hal = { path = "../qristal-hal", default-features = false }
-qristal-trace = { path = "../qristal-trace", default-features = false }
+qristal-hal = { path = "../qristal-hal", version = "0.5.0", default-features = false }
+qristal-trace = { path = "../qristal-trace", version = "0.5.0", default-features = false }
 
 [lints]
 workspace = true

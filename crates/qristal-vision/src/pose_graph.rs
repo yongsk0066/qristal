@@ -80,12 +80,10 @@ pub struct PoseGraphState {
     cached_height: usize,
     harvested_tier: isize,
     harvested_inv_raw: bool,
+    harvested_interior: bool,
     harvested_inv_ret: bool,
     cached_ret_gray: Option<Vec<u8>>,
     cached_ret_bin: Option<Vec<u8>>,
-    cached_half_bin: Vec<u8>,
-    cached_half_w: usize,
-    cached_half_h: usize,
     nodes: Vec<FinderNode>,
     inv_bin: Vec<u8>,
     shifted_bin: Vec<u8>,
@@ -101,8 +99,10 @@ pub(crate) fn resolve_rectified_pitch(qr_size: usize, quiet_zone: usize) -> f64 
     target as f64
 }
 
+type QuadAxes = [(f64, f64); 2];
+
 #[inline]
-fn node_quad_axes(n: &FinderNode) -> Option<[(f64, f64); 2]> {
+fn node_quad_axes(n: &FinderNode) -> Option<QuadAxes> {
     if !n.has_quad {
         return None;
     }
@@ -119,25 +119,37 @@ fn node_quad_axes(n: &FinderNode) -> Option<[(f64, f64); 2]> {
     Some([(e0x / l0, e0y / l0), (e1x / l1, e1y / l1)])
 }
 
-/// `PGL(3)` incidence score in `[0, 4]` for treating `origin` as `TL` with neighbors `a` and `b`.
+/// `PGL(3)` incidence score in `[0, 4]` for each possible elbow.
+/// Compute the three directions once. Reversing one direction leaves
+/// its absolute dot products unchanged.
 #[inline]
-fn projective_node_alignment(origin: &FinderNode, a: &FinderNode, b: &FinderNode) -> Option<f64> {
-    let ao = node_quad_axes(origin)?;
-    let aa = node_quad_axes(a)?;
-    let ab = node_quad_axes(b)?;
-    let ul = (a.cx - origin.cx).hypot(a.cy - origin.cy);
-    let vl = (b.cx - origin.cx).hypot(b.cy - origin.cy);
-    if ul < 1e-6 || vl < 1e-6 {
+fn projective_alignments(
+    [a, b, c]: [&FinderNode; 3],
+    axes: [Option<QuadAxes>; 3],
+    [ab, bc, ac]: [f64; 3],
+) -> Option<[f64; 3]> {
+    let [Some(qa), Some(qb), Some(qc)] = axes else {
+        return None;
+    };
+    if ab < 1e-6 || bc < 1e-6 || ac < 1e-6 {
         return None;
     }
-    let u = ((a.cx - origin.cx) / ul, (a.cy - origin.cy) / ul);
-    let v = ((b.cx - origin.cx) / vl, (b.cy - origin.cy) / vl);
-    let dot_abs = |p: (f64, f64), q: (f64, f64)| (p.0 * q.0 + p.1 * q.1).abs();
-    let origin_fit =
-        (dot_abs(u, ao[0]) + dot_abs(v, ao[1])).max(dot_abs(u, ao[1]) + dot_abs(v, ao[0]));
-    let a_fit = dot_abs(u, aa[0]).max(dot_abs(u, aa[1]));
-    let b_fit = dot_abs(v, ab[0]).max(dot_abs(v, ab[1]));
-    Some(origin_fit + a_fit + b_fit)
+    let u = ((b.cx - a.cx) / ab, (b.cy - a.cy) / ab);
+    let v = ((c.cx - b.cx) / bc, (c.cy - b.cy) / bc);
+    let w = ((c.cx - a.cx) / ac, (c.cy - a.cy) / ac);
+    let score = |ao: QuadAxes, aa: QuadAxes, ab: QuadAxes, u: (f64, f64), v: (f64, f64)| {
+        let dot_abs = |p: (f64, f64), q: (f64, f64)| (p.0 * q.0 + p.1 * q.1).abs();
+        let origin_fit =
+            (dot_abs(u, ao[0]) + dot_abs(v, ao[1])).max(dot_abs(u, ao[1]) + dot_abs(v, ao[0]));
+        let a_fit = dot_abs(u, aa[0]).max(dot_abs(u, aa[1]));
+        let b_fit = dot_abs(v, ab[0]).max(dot_abs(v, ab[1]));
+        origin_fit + a_fit + b_fit
+    };
+    Some([
+        score(qa, qb, qc, u, w),
+        score(qb, qc, qa, v, u),
+        score(qc, qa, qb, w, v),
+    ])
 }
 
 /// Solves `8 x 8` linear system `A * x = b` via Gaussian elimination with partial pivoting.
@@ -1148,425 +1160,101 @@ fn refine_extrapolated_homography(
     cur_t
 }
 
-/// Detects isolated Annex E `5x5` alignment patterns (`1x1` dark core inside a sealed `3x3`
-/// 4-connected white ring inside an 8-connected dark ring) for `k = 0` Zero-Finder recovery.
-/// Even when the outer `5x5` dark ring merges with adjacent dark data modules, the `3x3` white
-/// separator ring (`sep_id`) and `1x1` dark core (`core_id`) remain 100% topologically sealed,
-/// allowing rotation-invariant extraction of the `[-1.5, +1.5]^2` subpixel corner quad!
-fn detect_isolated_alignment_rings(
-    binary: &[u8],
-    width: usize,
-    height: usize,
-) -> Vec<(f64, f64, f64, [(f64, f64); 4])> {
-    use super::finder_ccl::{convex_hull, find_root, reduce_hull_to_quad, union_roots, Pt};
+mod alignment;
 
-    let pixels = width.saturating_mul(height);
-    if width < 16 || height < 16 || binary.len() < pixels {
-        return Vec::new();
+/// An auxiliary dark level set for compressed rings. Downsampling can
+/// fuse the black core with its surround across a subpixel white strip.
+/// At full scale a dark fraction above two thirds still separates them
+/// in the two-level, linear pixel-mixture model. This is a proposal only.
+/// The luma used by the QR decoder and its adaptive thresholds never change.
+fn interior_cut(gray: &[u8]) -> Option<u8> {
+    let mut histogram = [0usize; 256];
+    let mut samples = 0;
+    for &g in gray.iter().step_by(31) {
+        histogram[g as usize] += 1;
+        samples += 1;
     }
-
-    // 1. 8-connected dark (`0`) component labeling
-    let mut dark_lbl = vec![0u32; pixels];
-    let mut dark_par: Vec<u32> = vec![0];
-    for y in 0..height {
-        let row = y * width;
-        for x in 0..width {
-            let idx = row + x;
-            if binary[idx] != 0 {
-                continue;
-            }
-            let mut best = 0u32;
-            let mut merge = |nb: u32, par: &mut Vec<u32>| {
-                if nb == 0 {
-                    return;
-                }
-                let r = find_root(par, nb);
-                if best == 0 {
-                    best = r;
-                } else if best != r {
-                    best = union_roots(par, best, r);
-                }
-            };
-            if y > 0 {
-                let pr = row - width;
-                if x > 0 {
-                    merge(dark_lbl[pr + x - 1], &mut dark_par);
-                }
-                merge(dark_lbl[pr + x], &mut dark_par);
-                if x + 1 < width {
-                    merge(dark_lbl[pr + x + 1], &mut dark_par);
-                }
-            }
-            if x > 0 {
-                merge(dark_lbl[idx - 1], &mut dark_par);
-            }
-            if best == 0 {
-                let next = dark_par.len() as u32;
-                dark_par.push(next);
-                dark_lbl[idx] = next;
-            } else {
-                dark_lbl[idx] = best;
+    if samples < 2 {
+        return None;
+    }
+    let quantile = |k| {
+        let mut n = 0;
+        for (i, &count) in histogram.iter().enumerate() {
+            n += count;
+            if n > k {
+                return i;
             }
         }
-    }
-    let mut dark_remap = vec![0u32; dark_par.len()];
-    let mut dark_cnt = 0usize;
-    for i in 1..dark_par.len() {
-        let r = find_root(&mut dark_par, i as u32) as usize;
-        if dark_remap[r] == 0 {
-            dark_cnt += 1;
-            dark_remap[r] = dark_cnt as u32;
-        }
-        dark_remap[i] = dark_remap[r];
-    }
-    if dark_cnt < 2 {
-        return Vec::new();
-    }
-
-    #[derive(Clone, Copy)]
-    struct BlobStat {
-        area: u32,
-        sum_x: f64,
-        sum_y: f64,
-        min_x: u32,
-        min_y: u32,
-        max_x: u32,
-        max_y: u32,
-        touches_border: bool,
-    }
-    let empty_blob = BlobStat {
-        area: 0,
-        sum_x: 0.0,
-        sum_y: 0.0,
-        min_x: u32::MAX,
-        min_y: u32::MAX,
-        max_x: 0,
-        max_y: 0,
-        touches_border: false,
+        255
     };
-    let mut dark_stats = vec![empty_blob; dark_cnt + 1];
-
-    // 2. 4-connected white (`!= 0`) component labeling
-    let mut white_lbl = vec![0u32; pixels];
-    let mut white_par: Vec<u32> = vec![0];
-    for y in 0..height {
-        let row = y * width;
-        let yf = y as f64;
-        let yu = y as u32;
-        for x in 0..width {
-            let idx = row + x;
-            let xu = x as u32;
-            if binary[idx] == 0 {
-                let id = dark_remap[dark_lbl[idx] as usize];
-                dark_lbl[idx] = id;
-                let s = &mut dark_stats[id as usize];
-                s.area += 1;
-                s.sum_x += x as f64;
-                s.sum_y += yf;
-                s.min_x = s.min_x.min(xu);
-                s.max_x = s.max_x.max(xu);
-                s.min_y = s.min_y.min(yu);
-                s.max_y = s.max_y.max(yu);
-                if x == 0 || y == 0 || x + 1 == width || y + 1 == height {
-                    s.touches_border = true;
-                }
-                continue;
-            }
-            let mut best = 0u32;
-            if y > 0 {
-                let up = white_lbl[idx - width];
-                if up != 0 {
-                    best = find_root(&mut white_par, up);
-                }
-            }
-            if x > 0 {
-                let lf = white_lbl[idx - 1];
-                if lf != 0 {
-                    let r = find_root(&mut white_par, lf);
-                    best = if best == 0 {
-                        r
-                    } else if best != r {
-                        union_roots(&mut white_par, best, r)
-                    } else {
-                        best
-                    };
-                }
-            }
-            if best == 0 {
-                let next = white_par.len() as u32;
-                white_par.push(next);
-                white_lbl[idx] = next;
-            } else {
-                white_lbl[idx] = best;
-            }
-        }
-    }
-    let mut white_remap = vec![0u32; white_par.len()];
-    let mut white_cnt = 0usize;
-    for i in 1..white_par.len() {
-        let r = find_root(&mut white_par, i as u32) as usize;
-        if white_remap[r] == 0 {
-            white_cnt += 1;
-            white_remap[r] = white_cnt as u32;
-        }
-        white_remap[i] = white_remap[r];
-    }
-    if white_cnt == 0 {
-        return Vec::new();
-    }
-    let mut white_stats = vec![empty_blob; white_cnt + 1];
-    for y in 0..height {
-        let row = y * width;
-        let yf = y as f64;
-        let yu = y as u32;
-        for x in 0..width {
-            let idx = row + x;
-            let raw = white_lbl[idx];
-            if raw == 0 {
-                continue;
-            }
-            let id = white_remap[raw as usize];
-            white_lbl[idx] = id;
-            let s = &mut white_stats[id as usize];
-            let xu = x as u32;
-            s.area += 1;
-            s.sum_x += x as f64;
-            s.sum_y += yf;
-            s.min_x = s.min_x.min(xu);
-            s.max_x = s.max_x.max(xu);
-            s.min_y = s.min_y.min(yu);
-            s.max_y = s.max_y.max(yu);
-            if x == 0 || y == 0 || x + 1 == width || y + 1 == height {
-                s.touches_border = true;
-            }
-        }
-    }
-
-    // 3. Match compact `1x1` dark `core_id` enclosed inside sealed `3x3` white `sep_id` enclosed inside dark `ring_id`
-    let max_mod = (width.min(height) as f64 * 0.14).max(4.0);
-    let mut best_for_sep: Vec<(usize, f64)> = vec![(0, f64::INFINITY); white_cnt + 1];
-    for core_id in 1..=dark_cnt {
-        let core = dark_stats[core_id];
-        if core.touches_border || core.area < 3 {
-            continue;
-        }
-        let cbw = (core.max_x - core.min_x + 1) as f64;
-        let cbh = (core.max_y - core.min_y + 1) as f64;
-        if cbw.max(cbh) > max_mod * 2.2 || cbw.max(cbh) / cbw.min(cbh).max(1.0) > 2.6 {
-            continue;
-        }
-        if f64::from(core.area) < 0.36 * cbw * cbh {
-            continue;
-        }
-        let acx = core.sum_x / f64::from(core.area);
-        let acy = core.sum_y / f64::from(core.area);
-        let sx = acx.round().clamp(1.0, (width - 2) as f64) as isize;
-        let sy = acy.round().clamp(1.0, (height - 2) as f64) as isize;
-        if dark_lbl[sy as usize * width + sx as usize] != core_id as u32 {
-            continue;
-        }
-
-        // Cast 4 orthogonal rays: `core_id` -> single white `sep_id` -> single dark `ring_id != core_id`
-        let max_ray = ((cbw.max(cbh) * 3.6).ceil() as isize).max(6);
-        let mut sep_hits = [0u32; 4];
-        let mut ring_hits = [0u32; 4];
-        for (di, &(dx, dy)) in [(1isize, 0isize), (-1, 0), (0, 1), (0, -1)]
-            .iter()
-            .enumerate()
-        {
-            let mut state = 0u8; // 0 = in core, 1 = in white sep
-            for step in 1..=max_ray {
-                let nx = sx + dx * step;
-                let ny = sy + dy * step;
-                if nx <= 0 || ny <= 0 || nx >= (width - 1) as isize || ny >= (height - 1) as isize {
-                    break;
-                }
-                let idx = ny as usize * width + nx as usize;
-                let dl = dark_lbl[idx];
-                let wl = white_lbl[idx];
-                if state == 0 {
-                    if dl != core_id as u32 {
-                        if wl != 0 {
-                            sep_hits[di] = wl;
-                            state = 1;
-                        } else {
-                            break;
-                        }
-                    }
-                } else if wl != sep_hits[di] {
-                    if dl != 0 && dl != core_id as u32 {
-                        ring_hits[di] = dl;
-                    }
-                    break;
-                }
-            }
-        }
-        let sep_id = sep_hits[0];
-        if sep_id == 0 || sep_hits.iter().any(|&h| h != sep_id) {
-            continue;
-        }
-        let sep = white_stats[sep_id as usize];
-        if sep.touches_border
-            || sep.min_x >= core.min_x
-            || sep.max_x <= core.max_x
-            || sep.min_y >= core.min_y
-            || sep.max_y <= core.max_y
-        {
-            continue;
-        }
-        // Require >= 3 of 4 orthogonal rays to hit the same enclosing dark `ring_id`
-        let mut ring_ok = false;
-        for &rh in &ring_hits {
-            if rh != 0 && ring_hits.iter().filter(|&&x| x == rh).count() >= 3 {
-                ring_ok = true;
-                break;
-            }
-        }
-        if !ring_ok {
-            continue;
-        }
-
-        let total_3x3 = f64::from(sep.area + core.area);
-        let ratio = total_3x3 / f64::from(core.area);
-        if !(4.0..=19.5).contains(&ratio) {
-            continue;
-        }
-        let mod_est = (total_3x3 / 9.0).sqrt();
-        if !(1.8..=max_mod).contains(&mod_est) {
-            continue;
-        }
-        let sbw = (sep.max_x - sep.min_x + 1) as f64;
-        let sbh = (sep.max_y - sep.min_y + 1) as f64;
-        if sbw.max(sbh) / sbw.min(sbh).max(1.0) > 2.4 {
-            continue;
-        }
-        let scx = (sep.sum_x + core.sum_x) / total_3x3;
-        let scy = (sep.sum_y + core.sum_y) / total_3x3;
-        let conc = (acx - scx).hypot(acy - scy);
-        if conc > 0.60 * mod_est {
-            continue;
-        }
-        // Check 8-point `5x5` outer dark ring perimeter (`r = 2.0 * mod_est`) to separate true
-        // Annex E `5x5` alignment patterns (`16/16` dark outer ring) from random `1x1`-in-`3x3` data pockets!
-        let mut outer_dark = 0usize;
-        let r2 = 2.0 * mod_est;
-        for &(ox, oy) in &[
-            (r2, 0.0),
-            (-r2, 0.0),
-            (0.0, r2),
-            (0.0, -r2),
-            (r2 * 0.85, r2 * 0.85),
-            (-r2 * 0.85, r2 * 0.85),
-            (r2 * 0.85, -r2 * 0.85),
-            (-r2 * 0.85, -r2 * 0.85),
-        ] {
-            let px = (scx + ox).round() as isize;
-            let py = (scy + oy).round() as isize;
-            if px >= 0
-                && py >= 0
-                && px < width as isize
-                && py < height as isize
-                && binary[py as usize * width + px as usize] == 0
-            {
-                outer_dark += 1;
-            }
-        }
-        if outer_dark < 5 {
-            continue;
-        }
-        let ring_pen = (8 - outer_dark) as f64 * 0.45;
-        let cost = (ratio / 9.0).ln().abs() + conc / mod_est + ring_pen;
-        if cost < best_for_sep[sep_id as usize].1 {
-            best_for_sep[sep_id as usize] = (core_id, cost);
-        }
-    }
-
-    let mut results: Vec<(f64, (f64, f64, f64, [(f64, f64); 4]))> = Vec::new();
-    let mut boundary: Vec<Pt> = Vec::new();
-    for (sep_idx, &(core_id, base_cost)) in best_for_sep.iter().enumerate() {
-        if core_id == 0 {
-            continue;
-        }
-        let sep = white_stats[sep_idx];
-        let core = dark_stats[core_id];
-        let sep_u32 = sep_idx as u32;
-        boundary.clear();
-        let min_x = sep.min_x as usize;
-        let max_x = sep.max_x as usize;
-        let min_y = sep.min_y as usize;
-        let max_y = sep.max_y as usize;
-        for y in min_y..=max_y {
-            let row = y * width;
-            for x in min_x..=max_x {
-                let idx = row + x;
-                if white_lbl[idx] != sep_u32 {
-                    continue;
-                }
-                if white_lbl[idx - 1] != sep_u32
-                    || white_lbl[idx + 1] != sep_u32
-                    || white_lbl[idx - width] != sep_u32
-                    || white_lbl[idx + width] != sep_u32
-                {
-                    boundary.push(Pt {
-                        x: x as f64,
-                        y: y as f64,
-                    });
-                }
-            }
-        }
-        let hull = convex_hull(&mut boundary);
-        let Some(mut quad) = reduce_hull_to_quad(hull) else {
-            continue;
-        };
-        let mut area2 = 0.0;
-        let mut edge_sum = 0.0;
-        let mut min_edge = f64::INFINITY;
-        let mut max_edge = 0.0_f64;
-        for i in 0..4 {
-            let p = quad[i];
-            let q = quad[(i + 1) % 4];
-            area2 += p.x * q.y - q.x * p.y;
-            let len = (q.x - p.x).hypot(q.y - p.y);
-            min_edge = min_edge.min(len);
-            max_edge = max_edge.max(len);
-            edge_sum += len;
-        }
-        let quad_area = 0.5 * area2.abs();
-        if quad_area < 6.0 || max_edge < 1e-6 || min_edge < 0.35 * max_edge {
-            continue;
-        }
-        let total_3x3 = f64::from(sep.area + core.area);
-        let expanded_area = quad_area + 0.5 * edge_sum + 1.0;
-        let fill = total_3x3 / expanded_area;
-        if !(0.48..=1.24).contains(&fill) {
-            continue;
-        }
-        let cx = 0.5 * (core.sum_x / f64::from(core.area) + (sep.sum_x + core.sum_x) / total_3x3);
-        let cy = 0.5 * (core.sum_y / f64::from(core.area) + (sep.sum_y + core.sum_y) / total_3x3);
-        for corner in &mut quad {
-            let dx = corner.x - cx;
-            let dy = corner.y - cy;
-            let d = dx.hypot(dy);
-            if d > 1e-6 {
-                corner.x += (dx / d) * 0.5;
-                corner.y += (dy / d) * 0.5;
-            }
-        }
-        let mod_est = (total_3x3 / 9.0).sqrt();
-        let out_quad = [
-            (quad[0].x, quad[0].y),
-            (quad[1].x, quad[1].y),
-            (quad[2].x, quad[2].y),
-            (quad[3].x, quad[3].y),
-        ];
-        results.push((base_cost + (fill - 1.0).abs(), (cx, cy, mod_est, out_quad)));
-    }
-
-    results.sort_by(|a, b| a.0.total_cmp(&b.0));
-    results.into_iter().map(|(_, v)| v).collect()
+    // Trim the tails so a small clipped highlight doesn't set the threshold.
+    let trim = samples / 15;
+    let lo = quantile(trim);
+    let hi = quantile(samples - 1 - trim);
+    (hi > lo + 44).then_some((lo + (hi - lo) / 3) as u8)
 }
 
 impl PoseGraphState {
+    fn order_nodes(&mut self) {
+        // Sort nodes by `(has_quad desc, score desc)`
+        self.nodes.sort_by(|a, b| {
+            b.has_quad
+                .cmp(&a.has_quad)
+                .then_with(|| b.score.total_cmp(&a.score))
+        });
+    }
+
+    /// Complete a measured pair once per generation. At least two outer
+    /// rings provide a frame for the third. With less support, let normal
+    /// full resolution sensing go first. A level set with no new quad
+    /// must not change existing scores or masquerade as a new observation.
+    pub(crate) fn complete_pair(
+        &mut self,
+        gray: &[u8],
+        generation: u64,
+        fine: bool,
+        budget: Option<&qristal_hal::BudgetTracker<'_>>,
+    ) -> bool {
+        if self.harvested_interior || self.cached_generation != generation || self.nodes.len() < 2 {
+            return false;
+        }
+        let count = |list: &[FinderNode]| {
+            list.iter()
+                .filter(|n| n.polarity == 0 && n.has_quad)
+                .take(3)
+                .count()
+        };
+        let have = count(&self.nodes);
+        if have == 0 || have == 3 || !fine && have < 2 {
+            return false;
+        }
+        let (width, height) = (self.cached_width, self.cached_height);
+        let pixels = width.saturating_mul(height);
+        if gray.len() < pixels
+            || budget.is_some_and(|b| !b.can_afford_us(4500 + (pixels / 100) as u64))
+        {
+            return false;
+        }
+        self.harvested_interior = true;
+        let Some(cut) = interior_cut(&gray[..pixels]) else {
+            return false;
+        };
+        let mut plane = core::mem::take(&mut self.shifted_bin);
+        plane.resize(pixels, 255);
+        for (v, &g) in plane.iter_mut().zip(&gray[..pixels]) {
+            *v = if g < cut { 0 } else { 255 };
+        }
+        let prior = self.nodes.clone();
+        self.harvest_binary_plane::<false>(&plane, width, height, 1., 0., 0, true, budget);
+        self.shifted_bin = plane;
+        if count(&self.nodes) <= have || budget.is_some_and(|b| !b.has_time_budget()) {
+            self.nodes = prior;
+            return false;
+        }
+        self.order_nodes();
+        true
+    }
+
     fn push_raw_record(&mut self, rec: &[f64], scale: f64, offset: f64, polarity: u8) {
         let cx = rec[0] * scale + offset;
         let cy = rec[1] * scale + offset;
@@ -1616,7 +1304,61 @@ impl PoseGraphState {
         }
     }
 
-    fn harvest_binary_plane(
+    fn harvest_octaves(
+        &mut self,
+        pyr: &super::arena_pyramid::PyramidArena,
+        budget: Option<&qristal_hal::BudgetTracker<'_>>,
+    ) {
+        // The same gates and offsets for every optical source. Read the
+        // borrowed binary levels directly. No copy and no generation mix.
+        for (plane, w, h, scale, minimum) in [
+            (&pyr.raw_bin_eighth, pyr.eighth_w, pyr.eighth_h, 8., 84),
+            (&pyr.raw_bin_quart, pyr.quart_w, pyr.quart_h, 4., 72),
+            (&pyr.raw_bin_half, pyr.half_w, pyr.half_h, 2., 48),
+        ] {
+            if w >= minimum && h >= minimum && plane.len() == w * h {
+                let run_topo = scale >= 3.5
+                    || w * h <= 360_000
+                    || self.nodes.iter().filter(|n| n.has_quad).take(2).count() < 2;
+                self.harvest_binary_plane::<true>(
+                    plane,
+                    w,
+                    h,
+                    scale,
+                    (scale - 1.) / 2.,
+                    0,
+                    run_topo,
+                    budget,
+                );
+            }
+        }
+    }
+
+    /// A secondary optical plane must not enter the raw-generation cache.
+    pub(crate) fn optical_rings(
+        gray: &[u8],
+        (w, h): (usize, usize),
+        budget: &qristal_hal::BudgetTracker<'_>,
+        native_tile: Option<usize>,
+    ) -> Vec<FinderNode> {
+        let mut graph = Self::default();
+        if let Some(tile) = native_tile {
+            let mut binary = vec![0; gray.len()];
+            super::threshold::ThresholdGrid::default().binary_only(gray, w, tile, &mut binary);
+            if budget.has_time_budget() {
+                graph.harvest_binary_plane::<false>(&binary, w, h, 1., 0., 0, true, Some(budget));
+            }
+        } else {
+            let mut pyramid = super::arena_pyramid::PyramidArena::default();
+            if pyramid.ensure_raw_octaves(gray, w, h, 1) && budget.has_time_budget() {
+                graph.harvest_octaves(&pyramid, Some(budget));
+            }
+        }
+        graph.order_nodes();
+        graph.nodes
+    }
+
+    fn harvest_binary_plane<const SCAN_RUNS: bool>(
         &mut self,
         bin: &[u8],
         w: usize,
@@ -1625,83 +1367,91 @@ impl PoseGraphState {
         offset: f64,
         polarity: u8,
         run_topo: bool,
+        budget: Option<&qristal_hal::BudgetTracker<'_>>,
     ) {
         let prev_nodes = self.nodes.len();
         // 1. Concentric CCL (8-connected dark pixels only — fast on multi-megapixel planes!)
         super::finder_ccl::CCL.with_borrow_mut(|ccl| {
-            let cnt = ccl.detect_on(bin, w, h);
+            let cnt = ccl.detect_partition(bin, w, h, run_topo, budget);
+            if ccl.partition.regions.is_empty() || budget.is_some_and(|b| !b.has_time_budget()) {
+                return;
+            }
             let slice = &ccl.output[..cnt * 12];
             for i in 0..cnt {
                 self.push_raw_record(&slice[i * 12..(i + 1) * 12], scale, offset, polarity);
             }
-        });
 
-        // 2. 4-Way Bit-Packed Scanline Runs
-        super::finder_runs::RUNS.with_borrow_mut(|runs| {
-            let cnt = runs.scan_on(bin, w, h);
-            let ptr = runs.output_ptr();
-            let slice = unsafe { std::slice::from_raw_parts(ptr, cnt * 4) };
-            for i in 0..cnt {
-                let rx = slice[i * 4];
-                let ry = slice[i * 4 + 1];
-                let rw = slice[i * 4 + 2];
-                let hits = slice[i * 4 + 3];
-                if hits < 2.0 && rw >= 14.0 {
-                    continue;
-                }
-                let hr = rw * 0.5;
-                let rec = [
-                    rx,
-                    ry,
-                    rw,
-                    (0.55 + 0.06 * hits).min(0.92),
-                    rx - hr,
-                    ry - hr,
-                    rx + hr,
-                    ry - hr,
-                    rx + hr,
-                    ry + hr,
-                    rx - hr,
-                    ry + hr,
-                ];
-                let cx = rec[0] * scale + offset;
-                let cy = rec[1] * scale + offset;
-                let size = rec[2] * scale;
-                if let Some(ex) = self.nodes.iter_mut().find(|n| {
-                    n.polarity == polarity && (n.cx - cx).hypot(n.cy - cy) < n.size.max(size) * 0.32
-                }) {
-                    ex.score = (ex.score + 0.08).min(1.0);
-                } else if self.nodes.len() < 640 {
-                    self.nodes.push(FinderNode {
-                        cx,
-                        cy,
-                        size,
-                        score: rec[3],
-                        corners: [
-                            (cx - size * 0.5, cy - size * 0.5),
-                            (cx + size * 0.5, cy - size * 0.5),
-                            (cx + size * 0.5, cy + size * 0.5),
-                            (cx - size * 0.5, cy + size * 0.5),
-                        ],
-                        has_quad: false,
-                        polarity,
-                    });
-                }
+            if SCAN_RUNS {
+                // 2. 4-Way Bit-Packed Scanline Runs
+                super::finder_runs::RUNS.with_borrow_mut(|runs| {
+                    let cnt = runs.scan_on_until(bin, w, h, budget);
+                    let slice = &runs.output_slice()[..cnt * 4];
+                    for i in 0..cnt {
+                        let rx = slice[i * 4];
+                        let ry = slice[i * 4 + 1];
+                        let rw = slice[i * 4 + 2];
+                        let hits = slice[i * 4 + 3];
+                        if hits < 2.0 && rw >= 14.0 {
+                            continue;
+                        }
+                        let hr = rw * 0.5;
+                        let rec = [
+                            rx,
+                            ry,
+                            rw,
+                            (0.55 + 0.06 * hits).min(0.92),
+                            rx - hr,
+                            ry - hr,
+                            rx + hr,
+                            ry - hr,
+                            rx + hr,
+                            ry + hr,
+                            rx - hr,
+                            ry + hr,
+                        ];
+                        let cx = rec[0] * scale + offset;
+                        let cy = rec[1] * scale + offset;
+                        let size = rec[2] * scale;
+                        if let Some(ex) = self.nodes.iter_mut().find(|n| {
+                            n.polarity == polarity
+                                && (n.cx - cx).hypot(n.cy - cy) < n.size.max(size) * 0.32
+                        }) {
+                            ex.score = (ex.score + 0.08).min(1.0);
+                        } else if self.nodes.len() < 640 {
+                            self.nodes.push(FinderNode {
+                                cx,
+                                cy,
+                                size,
+                                score: rec[3],
+                                corners: [
+                                    (cx - size * 0.5, cy - size * 0.5),
+                                    (cx + size * 0.5, cy - size * 0.5),
+                                    (cx + size * 0.5, cy + size * 0.5),
+                                    (cx - size * 0.5, cy + size * 0.5),
+                                ],
+                                has_quad: false,
+                                polarity,
+                            });
+                        }
+                    }
+                });
+            }
+
+            // 3. Dual-Polarity `(8, 4)` Jordan Inclusion Tree — invoked ONLY when `run_topo == true`
+            // Full-scale ring completion already has supporting evidence from other octaves.
+            if run_topo
+                && budget.is_none_or(|b| b.can_afford_us(400))
+                && (!SCAN_RUNS || w * h <= 640 * 480 || self.nodes.len() > prev_nodes)
+            {
+                super::topo_finder::TOPO.with_borrow_mut(|topo| {
+                    let cnt = topo.detect_partition(&ccl.partition, w, h, budget);
+                    let slice = &topo.output_slice()[..cnt * 12];
+                    for i in 0..cnt {
+                        self.push_raw_record(&slice[i * 12..(i + 1) * 12], scale, offset, polarity);
+                    }
+                });
             }
         });
-
-        // 3. Dual-Polarity `(8, 4)` Jordan Inclusion Tree — invoked ONLY when `run_topo == true`
-        //    (and on `> 640x480` planes, only if CCL or RUNS saw at least 1 candidate structure on this plane!).
-        if run_topo && (w * h <= 640 * 480 || self.nodes.len() > prev_nodes) {
-            super::topo_finder::TOPO.with_borrow_mut(|topo| {
-                let cnt = topo.detect_topo_on(bin, w, h);
-                let ptr = topo.output_ptr();
-                let slice = unsafe { std::slice::from_raw_parts(ptr, cnt * 12) };
-                for i in 0..cnt {
-                    self.push_raw_record(&slice[i * 12..(i + 1) * 12], scale, offset, polarity);
-                }
-            });
-        }
     }
 
     /// Executes full Stage II unified `k in {3, 2, 1}` clique extraction & Multi-QR packing!
@@ -1754,6 +1504,7 @@ impl PoseGraphState {
             max_cliques,
             single_mode,
             -1,
+            None,
         )
     }
 
@@ -1779,11 +1530,12 @@ impl PoseGraphState {
             max_cliques,
             single_mode,
             tier as i32,
+            None,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn extract_pose_graph_internal(
+    pub(crate) fn extract_pose_graph_internal(
         &mut self,
         gray_1x: &[u8],
         bin_1x: &[u8],
@@ -1794,6 +1546,7 @@ impl PoseGraphState {
         max_cliques: usize,
         single_mode: bool,
         tier: i32,
+        budget: Option<&qristal_hal::BudgetTracker<'_>>,
     ) -> usize {
         self.hypotheses.clear();
         self.clique_finders.clear();
@@ -1818,12 +1571,10 @@ impl PoseGraphState {
             self.cached_height = height;
             self.harvested_tier = -2;
             self.harvested_inv_raw = false;
+            self.harvested_interior = false;
             self.harvested_inv_ret = false;
             self.cached_ret_gray = None;
             self.cached_ret_bin = None;
-            self.cached_half_bin.clear();
-            self.cached_half_w = 0;
-            self.cached_half_h = 0;
             self.nodes.clear();
         }
 
@@ -1835,60 +1586,11 @@ impl PoseGraphState {
 
         // 1A. Coarse octaves (`L3=1/8x, L2=1/4x, L1=1/2x`) — harvested AT MOST ONCE per frame (`< 1.4ms`)!
         if self.harvested_tier < -1 {
-            let mut raw_oct_planes: Vec<(Vec<u8>, usize, usize, f64, f64)> = Vec::new();
             super::arena_pyramid::PYRAMID.with_borrow_mut(|pyr| {
                 if pyr.ensure_raw_octaves(gray_1x, width, height, generation) {
-                    // Gate `L3 (1/8x)` and `L2 (1/4x)` on sufficient pixel dimensions so tiny `40x40`
-                    // postage-stamp octaves never alias interior QR data modules into fake 5px finders!
-                    if pyr.eighth_w >= 84
-                        && pyr.eighth_h >= 84
-                        && pyr.raw_bin_eighth.len() == pyr.eighth_w * pyr.eighth_h
-                    {
-                        raw_oct_planes.push((
-                            pyr.raw_bin_eighth.clone(),
-                            pyr.eighth_w,
-                            pyr.eighth_h,
-                            8.0,
-                            3.5,
-                        ));
-                    }
-                    if pyr.quart_w >= 72
-                        && pyr.quart_h >= 72
-                        && pyr.raw_bin_quart.len() == pyr.quart_w * pyr.quart_h
-                    {
-                        raw_oct_planes.push((
-                            pyr.raw_bin_quart.clone(),
-                            pyr.quart_w,
-                            pyr.quart_h,
-                            4.0,
-                            1.5,
-                        ));
-                    }
-                    if pyr.half_w >= 48
-                        && pyr.half_h >= 48
-                        && pyr.raw_bin_half.len() == pyr.half_w * pyr.half_h
-                    {
-                        self.cached_half_bin.resize(pyr.raw_bin_half.len(), 255);
-                        self.cached_half_bin.copy_from_slice(&pyr.raw_bin_half);
-                        self.cached_half_w = pyr.half_w;
-                        self.cached_half_h = pyr.half_h;
-                        raw_oct_planes.push((
-                            pyr.raw_bin_half.clone(),
-                            pyr.half_w,
-                            pyr.half_h,
-                            2.0,
-                            0.5,
-                        ));
-                    }
+                    self.harvest_octaves(pyr, budget);
                 }
             });
-
-            for &(ref p_bin, pw, ph, sc, off) in &raw_oct_planes {
-                let run_topo = sc >= 3.5
-                    || pw * ph <= 360_000
-                    || self.nodes.iter().filter(|n| n.has_quad).count() < 2;
-                self.harvest_binary_plane(p_bin, pw, ph, sc, off, 0, run_topo);
-            }
             self.harvested_tier = -1;
         }
 
@@ -1896,7 +1598,10 @@ impl PoseGraphState {
         if want_l0_raw && self.harvested_tier < 0 {
             let topo_1x =
                 pixels <= 640 * 480 || self.nodes.iter().filter(|n| n.has_quad).count() < 3;
-            self.harvest_binary_plane(bin_1x, width, height, 1.0, 0.0, 0, topo_1x);
+            self.harvest_binary_plane::<true>(bin_1x, width, height, 1.0, 0.0, 0, topo_1x, budget);
+            if single_mode {
+                self.complete_pair(gray_1x, generation, true, budget);
+            }
             self.harvested_tier = 0;
         }
 
@@ -1906,7 +1611,7 @@ impl PoseGraphState {
             let mut pyr_planes: Vec<(Vec<u8>, usize, usize, f64, f64)> = Vec::new();
             let mut half_for_deblur: Option<(Vec<u8>, usize, usize)> = None;
             super::arena_pyramid::PYRAMID.with_borrow_mut(|pyr| {
-                if pyr.ensure_built(gray_1x, width, height, generation) {
+                if pyr.ensure_built_until(gray_1x, width, height, generation, budget) {
                     self.cached_ret_gray = Some(pyr.ret_1x.clone());
                     self.cached_ret_bin = Some(pyr.ret_bin_1x.clone());
                     if pyr.quart_w >= 24
@@ -1943,7 +1648,12 @@ impl PoseGraphState {
 
             // Fast `< 0.75 ms` `256x256` L1 OTF deblur finder discovery when strong frame blur washes out finders
             if let Some((h_gray, hw, hh)) = half_for_deblur {
-                if hw >= 48 && hh >= 48 {
+                if hw >= 48
+                    && hh >= 48
+                    && budget.is_none_or(|b| {
+                        b.can_afford_us(super::spectral_cepstrum::roi_deblur_us(hw, hh))
+                    })
+                {
                     let deb_half = super::spectral_cepstrum::CEPSTRUM.with_borrow_mut(|cep| {
                         cep.analyze_and_deblur_pose_roi(&h_gray, hw, hh, 0, 0, hw - 1, hh - 1)
                             .map(|(d, dw, dh, _)| (d.to_vec(), dw, dh))
@@ -1963,7 +1673,7 @@ impl PoseGraphState {
                 let run_topo = pw * ph <= 360_000
                     || (self.nodes.iter().filter(|n| n.has_quad).count() < 2
                         && !self.nodes.is_empty());
-                self.harvest_binary_plane(&p_bin, pw, ph, sc, off, 0, run_topo);
+                self.harvest_binary_plane::<true>(&p_bin, pw, ph, sc, off, 0, run_topo, budget);
             }
 
             let norm_quads = self
@@ -1979,7 +1689,9 @@ impl PoseGraphState {
                         self.shifted_bin[i] = if (gray_1x[i] as f32) < cut { 0 } else { 255 };
                     }
                     let sb = self.shifted_bin.clone();
-                    self.harvest_binary_plane(&sb, width, height, 1.0, 0.0, 0, false);
+                    self.harvest_binary_plane::<true>(
+                        &sb, width, height, 1.0, 0.0, 0, false, budget,
+                    );
                 }
             }
             self.harvested_tier = 1;
@@ -2005,7 +1717,7 @@ impl PoseGraphState {
                 }
             });
             if let Some((inv_h, hw, hh)) = inv_half_plane {
-                self.harvest_binary_plane(&inv_h, hw, hh, 2.0, 0.5, 1, true);
+                self.harvest_binary_plane::<true>(&inv_h, hw, hh, 2.0, 0.5, 1, true, budget);
             }
             self.inv_bin.resize(pixels, 0);
             for i in 0..pixels {
@@ -2019,11 +1731,20 @@ impl PoseGraphState {
                     .filter(|n| n.polarity == 1 && n.has_quad)
                     .count()
                     < 3;
-            self.harvest_binary_plane(&inv_1x, width, height, 1.0, 0.0, 1, inv_topo_1x);
+            self.harvest_binary_plane::<true>(
+                &inv_1x,
+                width,
+                height,
+                1.0,
+                0.0,
+                1,
+                inv_topo_1x,
+                budget,
+            );
         }
         if want_inverted && !self.harvested_inv_ret {
             let inv_ret_plane = super::arena_pyramid::PYRAMID.with_borrow(|pyr| {
-                if pyr.ret_bin_1x.len() == pixels {
+                if pyr.ret_ready(generation, true) && pyr.ret_bin_1x.len() == pixels {
                     let mut inv_r = vec![0u8; pixels];
                     for i in 0..pixels {
                         inv_r[i] = pyr.ret_bin_1x[i] ^ 0xff;
@@ -2035,16 +1756,11 @@ impl PoseGraphState {
             });
             if let Some(inv_r) = inv_ret_plane {
                 self.harvested_inv_ret = true;
-                self.harvest_binary_plane(&inv_r, width, height, 1.0, 0.0, 1, true);
+                self.harvest_binary_plane::<true>(&inv_r, width, height, 1.0, 0.0, 1, true, budget);
             }
         }
 
-        // Sort nodes by `(has_quad desc, score desc)`
-        self.nodes.sort_by(|a, b| {
-            b.has_quad
-                .cmp(&a.has_quad)
-                .then_with(|| b.score.total_cmp(&a.score))
-        });
+        self.order_nodes();
 
         let node_count = self.nodes.len();
         let mut claimed = vec![false; node_count];
@@ -2078,6 +1794,9 @@ impl PoseGraphState {
             let max_size_ratio = if m >= 48 { 2.4_f64 } else { 3.8_f64 };
             let mut neighbors: Vec<Vec<usize>> = vec![Vec::new(); m];
             for ia in 0..m {
+                if budget.is_some_and(|b| !b.has_time_budget()) {
+                    return 0;
+                }
                 let na = self.nodes[pol_indices[ia]];
                 let mut cand_nb: Vec<(f64, usize)> = Vec::new();
                 for jb in 0..m {
@@ -2109,6 +1828,9 @@ impl PoseGraphState {
             // hypotenuse `1.414 * L` exceeds `top_k` on 60-QR walls!), then deduplicate packed 24-bit keys in `O(T log T)`.
             let mut tri_keys: Vec<u32> = Vec::with_capacity(m * 64);
             for ia in 0..m {
+                if budget.is_some_and(|b| !b.has_time_budget()) {
+                    return 0;
+                }
                 let nb_list = &neighbors[ia];
                 for pos_b in 0..nb_list.len() {
                     let ib = nb_list[pos_b];
@@ -2123,7 +1845,17 @@ impl PoseGraphState {
             tri_keys.sort_unstable();
             tri_keys.dedup();
 
+            // Sorting the four corners depends on one observation, not on
+            // its neighbors or its role in a triangle. Scope the cache to
+            // this polarity and node order. Refinement may move the axes.
+            let axes: Vec<_> = pol_indices
+                .iter()
+                .map(|&i| node_quad_axes(&self.nodes[i]))
+                .collect();
             for key in tri_keys {
+                if budget.is_some_and(|b| !b.has_time_budget()) {
+                    return 0;
+                }
                 let ia = ((key >> 16) & 0xFF) as usize;
                 let ib = ((key >> 8) & 0xFF) as usize;
                 let ic = (key & 0xFF) as usize;
@@ -2147,10 +1879,10 @@ impl PoseGraphState {
                 let d12 = (nb.cx - nc.cx).hypot(nb.cy - nc.cy);
                 let d02 = (na.cx - nc.cx).hypot(na.cy - nc.cy);
                 let mut pgl_fit = 0.0_f64;
-                let (tl_k, p_k, q_k) = if let (Some(s0), Some(s1), Some(s2)) = (
-                    projective_node_alignment(&na, &nb, &nc),
-                    projective_node_alignment(&nb, &nc, &na),
-                    projective_node_alignment(&nc, &na, &nb),
+                let (tl_k, p_k, q_k) = if let Some([s0, s1, s2]) = projective_alignments(
+                    [&na, &nb, &nc],
+                    [axes[ia], axes[ib], axes[ic]],
+                    [d01, d12, d02],
                 ) {
                     let mut arr = [(s0, 0usize, 1usize, 2usize), (s1, 1, 2, 0), (s2, 2, 0, 1)];
                     arr.sort_by(|x, y| y.0.total_cmp(&x.0));
@@ -2217,88 +1949,79 @@ impl PoseGraphState {
                     continue;
                 }
 
-                // Multi-QR Cross-Symbol Guard + Timing Transition Bonus:
-                // Walk along both timing legs (`3` modules inward from `TL->TR` and `TL->BL`);
-                // reject triples that cross wide blank inter-symbol background gaps!
-                // When `tier == -1` (`CoarseOctavesL3L2L1`, before `L0` binarization), sample `cached_half_bin` (`0.5x`)!
-                let (plane_bin, pb_w, pb_h, pb_sc): (&[u8], usize, usize, f64) = if pol == 0 {
-                    if bin_1x.len() >= pixels {
-                        (bin_1x, width, height, 1.0)
-                    } else if !self.cached_half_bin.is_empty()
-                        && self.cached_half_bin.len() >= self.cached_half_w * self.cached_half_h
-                    {
-                        (
-                            self.cached_half_bin.as_slice(),
-                            self.cached_half_w,
-                            self.cached_half_h,
-                            0.5,
-                        )
-                    } else {
-                        (&[], 0, 0, 1.0)
-                    }
-                } else if self.inv_bin.len() >= pixels {
-                    (self.inv_bin.as_slice(), width, height, 1.0)
-                } else {
-                    (&[], 0, 0, 1.0)
-                };
-                let mut timing_bonus = 0.0_f64;
-                let mut gap_violation = false;
-                if pb_w > 0 && plane_bin.len() >= pb_w * pb_h && mod_px * pb_sc >= 1.1 {
-                    for (dx, dy, len, ix, iy) in [
-                        (ux / u_len, uy / u_len, u_len, vx / v_len, vy / v_len),
-                        (vx / v_len, vy / v_len, v_len, ux / u_len, uy / u_len),
-                    ] {
-                        let t0 = 4.2 * mod_px;
-                        let t1 = len - 4.2 * mod_px;
-                        if t1 <= t0 + 2.0 * mod_px {
-                            continue;
-                        }
-                        let steps = ((t1 - t0).round() as usize).clamp(12, 48);
-                        let mut trans = 0usize;
-                        let mut max_run = 0usize;
-                        let mut cur_run = 0usize;
-                        let mut prev = 127u8;
-                        for s in 0..=steps {
-                            let t = t0 + (t1 - t0) * ((s as f64) / (steps as f64));
-                            let sx =
-                                ((tl.cx + dx * t + ix * 3.0 * mod_px) * pb_sc).round() as isize;
-                            let sy =
-                                ((tl.cy + dy * t + iy * 3.0 * mod_px) * pb_sc).round() as isize;
-                            if sx < 0 || sy < 0 || sx >= pb_w as isize || sy >= pb_h as isize {
-                                break;
+                // Reject cross-symbol legs spanning large gaps and reward
+                // timing transitions on the available plane. Borrow the
+                // current half scale before L0 binarization, without a copy.
+                let timing = |plane_bin: &[u8], pb_w: usize, pb_h: usize, pb_sc: f64| {
+                    let mut timing_bonus = 0.0_f64;
+                    if pb_w > 0 && plane_bin.len() >= pb_w * pb_h && mod_px * pb_sc >= 1.1 {
+                        for (dx, dy, len, ix, iy) in [
+                            (ux / u_len, uy / u_len, u_len, vx / v_len, vy / v_len),
+                            (vx / v_len, vy / v_len, v_len, ux / u_len, uy / u_len),
+                        ] {
+                            let t0 = 4.2 * mod_px;
+                            let t1 = len - 4.2 * mod_px;
+                            if t1 <= t0 + 2.0 * mod_px {
+                                continue;
                             }
-                            let b = plane_bin[(sy as usize) * pb_w + (sx as usize)];
-                            if prev != 127 {
-                                if b != prev {
-                                    trans += 1;
-                                    cur_run = 1;
-                                } else {
-                                    cur_run += 1;
-                                    max_run = max_run.max(cur_run);
+                            let steps = ((t1 - t0).round() as usize).clamp(12, 48);
+                            let mut trans = 0usize;
+                            let mut max_run = 0usize;
+                            let mut cur_run = 0usize;
+                            let mut prev = 127u8;
+                            for s in 0..=steps {
+                                let t = t0 + (t1 - t0) * ((s as f64) / (steps as f64));
+                                let sx =
+                                    ((tl.cx + dx * t + ix * 3.0 * mod_px) * pb_sc).round() as isize;
+                                let sy =
+                                    ((tl.cy + dy * t + iy * 3.0 * mod_px) * pb_sc).round() as isize;
+                                if sx < 0 || sy < 0 || sx >= pb_w as isize || sy >= pb_h as isize {
+                                    break;
                                 }
-                            } else {
-                                cur_run = 1;
+                                let b = plane_bin[(sy as usize) * pb_w + (sx as usize)];
+                                if prev != 127 {
+                                    if b != prev {
+                                        trans += 1;
+                                        cur_run = 1;
+                                    } else {
+                                        cur_run += 1;
+                                        max_run = max_run.max(cur_run);
+                                    }
+                                } else {
+                                    cur_run = 1;
+                                }
+                                prev = b;
                             }
-                            prev = b;
+                            let step_px = (t1 - t0) / (steps as f64);
+                            let max_run_mods = (max_run as f64 * step_px) / mod_px;
+                            if !single_mode && max_run_mods > 7.5 {
+                                return None;
+                            }
+                            let exp_trans = ((t1 - t0) / mod_px).max(4.0);
+                            let ratio = (trans as f64) / exp_trans;
+                            timing_bonus += if (0.42..=1.65).contains(&ratio) {
+                                0.30
+                            } else {
+                                -0.18
+                            };
                         }
-                        let step_px = (t1 - t0) / (steps as f64);
-                        let max_run_mods = (max_run as f64 * step_px) / mod_px;
-                        if !single_mode && max_run_mods > 7.5 {
-                            gap_violation = true;
-                        }
-                        let exp_trans = ((t1 - t0) / mod_px).max(4.0);
-                        let ratio = (trans as f64) / exp_trans;
-                        timing_bonus += if (0.42..=1.65).contains(&ratio) {
-                            0.30
-                        } else {
-                            -0.18
-                        };
                     }
-                }
-                if gap_violation {
-                    continue;
-                }
-
+                    Some(timing_bonus)
+                };
+                let bonus = if pol != 0 {
+                    timing(&self.inv_bin, width, height, 1.)
+                } else if bin_1x.len() >= pixels {
+                    timing(bin_1x, width, height, 1.)
+                } else {
+                    super::arena_pyramid::PYRAMID.with_borrow(|pyr| {
+                        if let Some(plane) = pyr.current_raw_half(generation, width, height) {
+                            timing(plane, pyr.half_w, pyr.half_h, 0.5)
+                        } else {
+                            Some(0.)
+                        }
+                    })
+                };
+                let Some(timing_bonus) = bonus else { continue };
                 let size_pen = (max_s / min_s - 1.0) * 0.35;
                 let aspect_pen = (u_len.max(v_len) / u_len.min(v_len) - 1.0) * 0.25;
                 let quad_bonus = 0.15
@@ -2332,6 +2055,9 @@ impl PoseGraphState {
         let cap = max_cliques.max(1);
         let mut emitted_triangles: Vec<(u8, [(f64, f64); 3], f64)> = Vec::with_capacity(cap);
         for t in &trios {
+            if budget.is_some_and(|b| !b.has_time_budget()) {
+                return emitted;
+            }
             if !skip_k3_cliques && emitted >= cap {
                 break;
             }
@@ -2534,6 +2260,9 @@ impl PoseGraphState {
                             };
 
                             for ver in 1..=max_v {
+                                if budget.is_some_and(|b| !b.has_time_budget()) {
+                                    return emitted;
+                                }
                                 let qr_size = 17 + 4 * ver;
                                 let (ox, oy) = match role_bit {
                                     1 => (0.0, 0.0),
@@ -2691,9 +2420,14 @@ impl PoseGraphState {
                 if !zero_cands.is_empty() {
                     break;
                 }
-                let aln_rings = detect_isolated_alignment_rings(p_bin, width, height);
+                let Some(aln_rings) = alignment::detect(p_bin, width, height, budget) else {
+                    return emitted;
+                };
                 if aln_rings.is_empty() {
                     continue;
+                }
+                if budget.is_some_and(|b| !b.can_afford_us(1200)) {
+                    return emitted;
                 }
                 let cep = super::spectral_cepstrum::CEPSTRUM.with_borrow_mut(|c| {
                     c.analyze_roi(p_gray, width, height, 0, 0, width - 1, height - 1)
@@ -2754,6 +2488,9 @@ impl PoseGraphState {
                     }
 
                     for &(b1, b2) in &bases {
+                        if budget.is_some_and(|b| !b.has_time_budget()) {
+                            return emitted;
+                        }
                         for rot in 0..4usize {
                             let (ux, uy, vx, vy) = match rot {
                                 0 => (b1.0, b1.1, b2.0, b2.1),
@@ -2900,6 +2637,9 @@ impl PoseGraphState {
                                     let rvx = vx * ca - vy * sa;
                                     let rvy = vx * sa + vy * ca;
                                     for gi in -9isize..=9isize {
+                                        if budget.is_some_and(|b| !b.has_time_budget()) {
+                                            return emitted;
+                                        }
                                         let gu = (gi as f64) * 0.0014;
                                         for gj in -9isize..=9isize {
                                             let gv = (gj as f64) * 0.0014;
@@ -3074,6 +2814,137 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cached_axes_preserve_the_incidence_score_for_every_elbow() {
+        let node = |cx, cy, skew| FinderNode {
+            cx,
+            cy,
+            size: 12.,
+            score: 1.,
+            has_quad: true,
+            polarity: 0,
+            corners: [
+                (cx + 6. + skew, cy + 5.),
+                (cx - 6. - skew, cy - 5.),
+                (cx - 6. + skew, cy + 5.),
+                (cx + 6. - skew, cy - 5.),
+            ],
+        };
+        let nodes = [node(9., 10., 0.5), node(54., 17., -1.), node(15., 58., 2.)];
+        let axes = nodes.each_ref().map(node_quad_axes);
+        let length =
+            |a: usize, b: usize| (nodes[a].cx - nodes[b].cx).hypot(nodes[a].cy - nodes[b].cy);
+        let sides = [length(0, 1), length(1, 2), length(0, 2)];
+        let scores = projective_alignments(nodes.each_ref(), axes, sides).unwrap();
+        for (a, score) in scores.into_iter().enumerate() {
+            let (b, c) = ((a + 1) % 3, (a + 2) % 3);
+            // Direct the two rays away from this elbow, including those
+            // whose cached segment was constructed in the reverse order.
+            let fit = |tip: usize, q: usize, axis: usize| {
+                let (x, y) = axes[q].unwrap()[axis];
+                ((nodes[tip].cx - nodes[a].cx) * x + (nodes[tip].cy - nodes[a].cy) * y).abs()
+                    / length(a, tip)
+            };
+            let mut direct = 0.0_f64;
+            for i in 0..2 {
+                for j in 0..2 {
+                    for k in 0..2 {
+                        direct = direct
+                            .max(fit(b, a, i) + fit(c, a, 1 - i) + fit(b, b, j) + fit(c, c, k));
+                    }
+                }
+            }
+            assert!((direct - score).abs() < 1e-12);
+        }
+        assert!(projective_alignments(nodes.each_ref(), axes, [0., 1., 1.]).is_none());
+        let mut partial = axes;
+        partial[1] = None;
+        assert!(projective_alignments(nodes.each_ref(), partial, sides).is_none());
+        let mut flat = node(3., 4., 1.);
+        flat.corners.fill((3., 4.));
+        assert!(node_quad_axes(&flat).is_none());
+        flat.has_quad = false;
+        assert!(node_quad_axes(&flat).is_none());
+    }
+
+    #[test]
+    fn full_scale_level_set_separates_a_mixed_separator() {
+        let (w, h) = (105, 92);
+        let mut gray = vec![240u8; w * h];
+        assert_eq!(interior_cut(&gray), None);
+        for y in 0..56 {
+            for x in 0..28 {
+                let ring = (x / 4usize).abs_diff(3).max((y / 8usize).abs_diff(3));
+                let val = if ring != 2 {
+                    24
+                } else if y == 28 && x < 8 {
+                    110
+                } else {
+                    240
+                };
+                gray[(18 + y) * w + 30 + x] = val;
+            }
+        }
+        let cut = interior_cut(&gray).unwrap();
+        assert_eq!(cut, 96);
+        let mut state = PoseGraphState::default();
+        let bin = |thr| {
+            gray.iter()
+                .map(|&v| if v < thr { 0 } else { 255 })
+                .collect::<Vec<_>>()
+        };
+        state.harvest_binary_plane::<false>(&bin(132), w, h, 1., 0., 0, true, None);
+        assert!(state.nodes.is_empty());
+        state.harvest_binary_plane::<false>(&bin(cut), w, h, 1., 0., 0, true, None);
+        assert_eq!(state.nodes.len(), 1);
+        let ring = &state.nodes[0];
+        assert!(ring.has_quad);
+        assert!((ring.cx - 43.5).abs() < 1. && (ring.cy - 45.5).abs() < 1.);
+        // Different level sets feed the same node even when the ring is seen twice.
+        state.harvest_binary_plane::<false>(&bin(90), w, h, 1., 0., 0, true, None);
+        assert_eq!(state.nodes.len(), 1);
+        // Starting with known quads, the interior pass can add one but
+        // cannot double count one already present. The key includes the
+        // frame generation, and a failed proposal leaves scores alone.
+        let obs = state.nodes[0];
+        let mut pair = PoseGraphState {
+            cached_generation: 11,
+            cached_width: w,
+            cached_height: h,
+            nodes: vec![
+                FinderNode {
+                    cx: 10.,
+                    cy: 10.,
+                    ..obs
+                },
+                FinderNode {
+                    cx: 90.,
+                    cy: 79.,
+                    ..obs
+                },
+            ],
+            ..Default::default()
+        };
+        assert!(!pair.complete_pair(&gray, 12, false, None));
+        assert!(!pair.complete_pair(&gray[..w * h - 1], 11, false, None));
+        assert!(pair.complete_pair(&gray, 11, false, None));
+        assert_eq!(pair.nodes.len(), 3);
+        assert!(!pair.complete_pair(&gray, 11, true, None));
+        pair.nodes = vec![
+            FinderNode { score: 0.7, ..obs },
+            FinderNode {
+                cx: 90.,
+                cy: 79.,
+                ..obs
+            },
+        ];
+        assert!(!pair.complete_pair(&gray, 11, true, None));
+        pair.harvested_interior = false;
+        assert!(!pair.complete_pair(&gray, 11, true, None));
+        assert_eq!(pair.nodes[0].score, 0.7);
+        assert_eq!(gray[46 * w + 35], 110);
+    }
+
+    #[test]
     fn bch15_5_table_recovers_errors_and_erasures_uniquely() {
         let masked_m0 = FORMAT_UNMASKED_WORDS[0b00_000] ^ FORMAT_XOR_MASK;
         let raw_unmasked = masked_m0 ^ FORMAT_XOR_MASK;
@@ -3211,7 +3082,7 @@ mod tests {
             }
         }
 
-        let rings = detect_isolated_alignment_rings(&bin, dim, dim);
+        let rings = alignment::detect(&bin, dim, dim, None).unwrap();
         assert!(
             !rings.is_empty(),
             "Sealed 3x3 white alignment ring should be detected"

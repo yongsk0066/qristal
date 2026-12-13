@@ -15,7 +15,16 @@ internal object QristalNative {
     external fun nativeCreate(): Long
 
     @JvmStatic
+    external fun nativeCreateWithPolicy(policy: Int): Long
+
+    @JvmStatic
     external fun nativeDestroy(handle: Long)
+
+    @JvmStatic
+    external fun nativeShutdown(handle: Long)
+
+    @JvmStatic
+    external fun nativePrepareDecode(handle: Long)
 
     @JvmStatic
     external fun nativeRequestAbort(handle: Long)
@@ -32,7 +41,7 @@ internal object QristalNative {
         format: Int,
         deadlineMs: Int,
         maxSymbols: Int,
-        withTrace: Boolean,
+        traceMode: Int,
         outWireBuf: ByteBuffer?,
     ): Int
 
@@ -47,7 +56,7 @@ internal object QristalNative {
         format: Int,
         deadlineMs: Int,
         maxSymbols: Int,
-        withTrace: Boolean,
+        traceMode: Int,
         outWireBuf: ByteBuffer?,
     ): Int
 
@@ -57,7 +66,7 @@ internal object QristalNative {
         bitmap: Bitmap,
         deadlineMs: Int,
         maxSymbols: Int,
-        withTrace: Boolean,
+        traceMode: Int,
         outWireBuf: ByteBuffer?,
     ): Int
 

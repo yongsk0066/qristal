@@ -3,6 +3,7 @@
 extern crate alloc;
 
 pub mod binary_nullspace;
+pub mod block_evidence;
 pub mod charset;
 pub mod decode;
 #[rustfmt::skip]
@@ -10,15 +11,19 @@ mod eci_sbcs_table;
 #[cfg(feature = "encode")]
 pub mod encode;
 pub mod gf_rs;
+pub mod observability;
 #[rustfmt::skip]
 mod jis_table;
 pub mod quotient_join;
+pub mod syndrome;
 pub mod tables;
+pub mod temporal;
 
 pub use binary_nullspace::{
     decode_coupled_disjoint_basins, decode_coupled_disjoint_basins_certified,
     decode_coupled_disjoint_basins_with_context, evaluate_matrix_geometric_observability,
     try_disjoint_phase_slip_recovery, try_disjoint_phase_slip_recovery_with_context,
+    try_disjoint_phase_slip_with_budget, try_disjoint_phase_slip_with_grid,
     try_rs_binary_nullspace_block, try_rs_binary_nullspace_block_with_holdout,
     try_rs_binary_nullspace_block_with_ledger, try_rs_walsh_quotient_optical_block,
     try_rs_walsh_quotient_optical_block_certified, DisjointBasinCandidate, MaskObservabilityEntry,
@@ -26,9 +31,12 @@ pub use binary_nullspace::{
     MAX_COUPLED_PARITY_ROWS, MIN_BLOCK_CODIMENSION_BITS, MIN_COUPLED_CODIMENSION_BITS,
 };
 pub use decode::{
-    decode_soft_grid, decode_soft_grid_with_context, extract_soft_version_info,
+    decode_anchored_grid_with_budget, decode_ordered_grid_with_budget,
+    decode_punctured_grid_with_budget, decode_reobserved_grid_with_budget, decode_soft_grid,
+    decode_soft_grid_with_budget, decode_soft_grid_with_context, extract_soft_version_info,
     parse_iso18004_bitstream, probe_format_plausibility, rank_soft_format_candidates,
-    DecodedFormat, DecodedQrPayload, SoftGrid, StructuredAppendMeta,
+    DecodedFormat, DecodedQrPayload, FormatSupport, OrderConflict, OrderRevision, OrderedRead,
+    Remeasurement, SoftGrid, StructuredAppendMeta, TailChange,
 };
 #[cfg(feature = "encode")]
 pub use encode::{
@@ -36,8 +44,9 @@ pub use encode::{
     EncodeOptions, EncodedQr,
 };
 pub use quotient_join::{
-    rank_marginal_module_gain, solve_quotient_syndrome_join, DisconnectedIsland, IslandShiftOption,
-    MarginalModuleGain, QuotientJoinStats,
+    rank_marginal_module_gain, search_quotient_join, solve_quotient_syndrome_join,
+    solve_quotient_syndrome_join_with_evidence, DisconnectedIsland, IslandShiftOption, JoinLimits,
+    JoinReport, JoinStatus, MarginalModuleGain, QuotientJoinHit, QuotientJoinStats,
 };
 pub use tables::{BlockGroup, BlockLayout, EcLevel, Version};
 
@@ -302,8 +311,14 @@ mod tests {
         assert_eq!(recovered.text, "https://qristal.dev/axis24-coupled-basin");
 
         // Also verify full automatic `try_disjoint_phase_slip_recovery` without knowing seam or direction!
-        let auto_rec = try_disjoint_phase_slip_recovery(&base_grid)
-            .expect("automatic phase-slip recovery should find direction and seam");
+        let (auto_rec, observed) =
+            try_disjoint_phase_slip_with_grid(&ModuleOpticalContext::plain(&base_grid), &[])
+                .expect("automatic phase-slip recovery should find direction and seam");
+        assert_ne!(observed.llr, base_grid.llr);
+        assert_eq!(
+            decode_soft_grid(&observed, true).unwrap().raw_bytes,
+            auto_rec.raw_bytes
+        );
         assert_eq!(auto_rec.text, "https://qristal.dev/axis24-coupled-basin");
     }
 
@@ -1138,9 +1153,20 @@ mod tests {
 
         let ledger = qristal_hal::VerificationLedger::default();
         let ctx = ModuleOpticalContext::with_ledger(&base_grid, Some(&ledger));
-        let (dec, stats) = solve_quotient_syndrome_join(&ctx, &erasure_mask, &islands)
+        let hit = solve_quotient_syndrome_join_with_evidence(&ctx, &erasure_mask, &islands)
             .expect("MITM quotient syndrome join must recover all 6 shifted islands");
-        assert_eq!(dec.text, msg);
+        assert_eq!(hit.choices, true_choice);
+        assert_eq!(
+            decode_soft_grid(&hit.soft_grid, true).unwrap().raw_bytes,
+            hit.payload.raw_bytes
+        );
+        for (i, &erased) in erasure_mask.iter().enumerate() {
+            if erased != 0 {
+                assert_eq!(hit.soft_grid.llr[i], 0.0);
+            }
+        }
+        assert_eq!(hit.payload.text, msg);
+        let stats = hit.stats;
         assert_eq!(stats.left_states, 125);
         assert_eq!(stats.right_states, 125);
         assert!(stats.quotient_key_bits >= 32);

@@ -8,20 +8,23 @@ repository.workspace = true
 documentation.workspace = true
 keywords.workspace = true
 categories.workspace = true
+readme.workspace = true
 description = "Zero-dependency wasm32-unknown-unknown resident arena and binary wire bridge for qristal"
 
 [lib]
 crate-type = ["cdylib", "rlib"]
 
 [features]
+# Optional research build. Leave the packaged analytic engine unchanged.
+adaptive-lattice = ["qristal-vision/learned-lattice"]
 default = ["std"]
 std = ["qristal-trace/std", "qristal-hal/std", "qristal-codec/std", "qristal-vision/std"]
 
 [dependencies]
-qristal-trace = { path = "../qristal-trace", default-features = false }
-qristal-hal = { path = "../qristal-hal", default-features = false }
-qristal-codec = { path = "../qristal-codec", default-features = false, features = ["decode", "encode"] }
-qristal-vision = { path = "../qristal-vision", default-features = false, features = ["std"] }
+qristal-trace = { path = "../qristal-trace", version = "0.5.0", default-features = false }
+qristal-hal = { path = "../qristal-hal", version = "0.5.0", default-features = false }
+qristal-codec = { path = "../qristal-codec", version = "0.5.0", default-features = false, features = ["decode", "encode"] }
+qristal-vision = { path = "../qristal-vision", version = "0.5.0", default-features = false, features = ["std"] }
 
 [lints]
 workspace = true

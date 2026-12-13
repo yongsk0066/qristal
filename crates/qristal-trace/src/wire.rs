@@ -4,9 +4,12 @@
 //! `dev.qristal:qristal-android`), and C99 FFI hosts so every platform decodes the exact same compact
 //! little-endian byte stream with zero JNI reflection and zero schema drift.
 
+mod recovery;
+pub use recovery::serialize_recovery_wire;
+
 use alloc::vec::Vec;
 
-use crate::{DecodeTraceSnapshot, Point2f, RsBlockTrace, SegmentTrace, TimingsUs};
+use crate::{DecodeTraceSnapshot, Point2f, RsBlockTrace, SearchStatus, SegmentTrace, TimingsUs};
 
 /// Borrowed view of one decoded QR symbol for zero-copy `QRS1` wire serialization.
 pub struct WireSymbolView<'a> {
@@ -133,6 +136,24 @@ pub fn serialize_decode_wire(
     timings: &TimingsUs,
     trace_opt: Option<&DecodeTraceSnapshot>,
 ) {
+    serialize_decode_wire_with_status(
+        out,
+        symbols,
+        hypothesis_evaluations,
+        timings,
+        trace_opt,
+        SearchStatus::Complete,
+    );
+}
+
+pub fn serialize_decode_wire_with_status(
+    out: &mut Vec<u8>,
+    symbols: &[WireSymbolView<'_>],
+    hypothesis_evaluations: usize,
+    timings: &TimingsUs,
+    trace_opt: Option<&DecodeTraceSnapshot>,
+    status: SearchStatus,
+) {
     let mut w = WireWriter::new(out);
     w.buf.extend_from_slice(b"QRS1");
     w.u32(symbols.len() as u32);
@@ -145,9 +166,12 @@ pub fn serialize_decode_wire(
     w.f64(timings.decode_us as f64);
     w.f64(timings.total_us as f64);
     w.u8(u8::from(trace_opt.is_some()));
-    w.u8(0);
-    w.u8(0);
-    w.u8(0);
+    w.u8(status as u8);
+    // Formerly reserved. Revision 0 cannot establish raster provenance.
+    w.u8(1);
+    w.u8(trace_opt
+        .and_then(|s| s.manifold.as_ref())
+        .map_or(0, |m| (m.sampling as u8) | (u8::from(m.transposed) << 7)));
 
     for sym in symbols {
         w.u8(sym.version);
@@ -286,6 +310,31 @@ pub fn serialize_decode_wire(
         }
         w.rs_blocks(&snap.rs_blocks);
         w.segments(&snap.segments);
+        if let Some(mesh) = &snap.manifold {
+            if !mesh.module_centers.is_empty() {
+                w.buf.extend_from_slice(b"QSM1");
+                w.f32_slice(&mesh.module_centers);
+                w.u8(u8::from(mesh.chart.is_some()));
+                if let Some(chart) = &mesh.chart {
+                    for v in [
+                        chart.cycle_rank,
+                        chart.geometry_dof,
+                        chart.observation_rank,
+                        chart.key_bits,
+                        chart.retained_joins,
+                        chart.verified_joins,
+                    ] {
+                        w.u32(v as u32);
+                    }
+                    w.u8(u8::from(chart.coupled_fit));
+                    w.u32(chart.shifts.len() as u32);
+                    for [u, v] in &chart.shifts {
+                        w.u8(*u as u8);
+                        w.u8(*v as u8);
+                    }
+                }
+            }
+        }
     }
 }
 

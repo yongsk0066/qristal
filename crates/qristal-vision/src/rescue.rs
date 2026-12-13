@@ -5,6 +5,16 @@
 //! 4. Overflow-free Q8 Log-Domain Retinex Summed-Area Table binarizer (`log_retinex_threshold`)
 //! 5. Separable (2r+1)x(2r+1) dark morphological closing (`morph_close_dark`)
 
+fn valid_integral_input(w: usize, h: usize, input: usize, output: usize) -> bool {
+    w > 0
+        && h > 0
+        && w.checked_mul(h).is_some_and(|n| n <= input && n <= output)
+        && w.checked_add(1)
+            .zip(h.checked_add(1))
+            .and_then(|(a, b)| a.checked_mul(b))
+            .is_some_and(|n| n <= isize::MAX as usize / 4)
+}
+
 /// `round(256 * ln(g + 8))` for `g in 0..=255`.
 ///
 /// Maximum value is `1422` (`g = 255`), so `1280 * 1280 * 1422 = 2.33e9 < u32::MAX` (100% overflow-free!).
@@ -343,14 +353,32 @@ pub fn compute_scene_signature(
 }
 
 pub fn denoise_3x3(src: &[u8], tmp: &mut Vec<u16>, dst: &mut [u8], width: usize, height: usize) {
-    let pixels = width * height;
-    if width < 3 || height < 3 || src.len() < pixels || dst.len() < pixels {
+    let _ = denoise_3x3_until(src, tmp, dst, width, height, None);
+}
+pub(crate) fn denoise_3x3_until(
+    src: &[u8],
+    tmp: &mut Vec<u16>,
+    dst: &mut [u8],
+    width: usize,
+    height: usize,
+    budget: Option<&qristal_hal::BudgetTracker<'_>>,
+) -> bool {
+    let Some(pixels) = width.checked_mul(height) else {
+        return false;
+    };
+    if src.len() < pixels || dst.len() < pixels {
+        return false;
+    }
+    if width < 3 || height < 3 {
         dst[..pixels].copy_from_slice(&src[..pixels]);
-        return;
+        return true;
     }
     tmp.resize(pixels, 0);
 
     for y in 0..height {
+        if y % 16 == 0 && budget.is_some_and(|b| !b.has_time_budget()) {
+            return false;
+        }
         let off = y * width;
         let srow = &src[off..off + width];
         let trow = &mut tmp[off..off + width];
@@ -366,6 +394,9 @@ pub fn denoise_3x3(src: &[u8], tmp: &mut Vec<u16>, dst: &mut [u8], width: usize,
         use core::arch::wasm32::*;
         let round8 = u16x8_splat(8);
         for y in 0..height {
+            if y % 16 == 0 && budget.is_some_and(|b| !b.has_time_budget()) {
+                return false;
+            }
             let r0 = if y > 0 { (y - 1) * width } else { 0 };
             let r1 = y * width;
             let r2 = (y + 1).min(height - 1) * width;
@@ -393,6 +424,9 @@ pub fn denoise_3x3(src: &[u8], tmp: &mut Vec<u16>, dst: &mut [u8], width: usize,
     #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
     {
         for y in 0..height {
+            if y % 16 == 0 && budget.is_some_and(|b| !b.has_time_budget()) {
+                return false;
+            }
             let r0 = if y > 0 { (y - 1) * width } else { 0 };
             let r1 = y * width;
             let r2 = (y + 1).min(height - 1) * width;
@@ -401,12 +435,11 @@ pub fn denoise_3x3(src: &[u8], tmp: &mut Vec<u16>, dst: &mut [u8], width: usize,
             }
         }
     }
+    true
 }
 
-/// Dual-Scale Halo-Free Edge-Clamped Q8 Log-Retinex SAT binarizer in exact `O(W * H)`.
-/// Clamps coarse illumination `(r_coarse)` against fine local scale `(r_fine)` by `tau_step`
-/// (`log_drop_q8 + 28`) so sharp `0.2x..0.35x` shadow cliffs never erase shadowed white
-/// separator rings while solid dark finder cores remain 100% unhollowed.
+/// Threshold and reflectance share the same log integral. The coarse
+/// windows remain distinct. Fusion only shares *identical* samples.
 pub fn log_retinex_threshold(
     gray: &[u8],
     integral: &mut Vec<u32>,
@@ -417,140 +450,123 @@ pub fn log_retinex_threshold(
     window_radius: usize,
     log_drop_q8: u32,
 ) {
-    let stride = width + 1;
-    let total_sat = stride * (height + 1);
-    integral.resize(total_sat, 0);
-    integral[..stride].fill(0);
-
-    for y in 0..height {
-        let mut row_sum = 0u32;
-        let src_off = y * width;
-        let prev_off = y * stride;
-        let cur_off = (y + 1) * stride;
-        integral[cur_off] = 0;
-        for x in 0..width {
-            row_sum = row_sum.wrapping_add(u32::from(LOG_Q8[usize::from(gray[src_off + x])]));
-            integral[cur_off + x + 1] = integral[prev_off + x + 1].wrapping_add(row_sum);
-        }
-    }
-
-    let r_coarse = window_radius.max(1);
-    let r_fine = (width.min(height) / 48).clamp(4, 10).min(r_coarse);
-    let tau_step = (log_drop_q8 as i32) + 28;
-
-    for y in 0..height {
-        let yc0 = y.saturating_sub(r_coarse);
-        let yc1 = (y + r_coarse + 1).min(height);
-        let rc0 = yc0 * stride;
-        let rc1 = yc1 * stride;
-        let dy_c = (yc1 - yc0) as u32;
-
-        let yf0 = y.saturating_sub(r_fine);
-        let yf1 = (y + r_fine + 1).min(height);
-        let rf0 = yf0 * stride;
-        let rf1 = yf1 * stride;
-        let dy_f = (yf1 - yf0) as u32;
-
-        let out_off = y * width;
-        for x in 0..width {
-            let xc0 = x.saturating_sub(r_coarse);
-            let xc1 = (x + r_coarse + 1).min(width);
-            let area_c = ((xc1 - xc0) as u32) * dy_c;
-            let sum_c = integral[rc1 + xc1]
-                .wrapping_add(integral[rc0 + xc0])
-                .wrapping_sub(integral[rc0 + xc1])
-                .wrapping_sub(integral[rc1 + xc0]);
-            let l_coarse = (sum_c / area_c) as i32;
-
-            let xf0 = x.saturating_sub(r_fine);
-            let xf1 = (x + r_fine + 1).min(width);
-            let area_f = ((xf1 - xf0) as u32) * dy_f;
-            let sum_f = integral[rf1 + xf1]
-                .wrapping_add(integral[rf0 + xf0])
-                .wrapping_sub(integral[rf0 + xf1])
-                .wrapping_sub(integral[rf1 + xf0]);
-            let l_fine = (sum_f / area_f) as i32;
-
-            let local_log_q8 =
-                (l_fine + (l_coarse - l_fine).clamp(-tau_step, tau_step)).max(0) as u32;
-            let cut_q8 = local_log_q8.saturating_sub(log_drop_q8);
-            let pix_q8 = u32::from(LOG_Q8[usize::from(gray[out_off + x])]);
-            binary[out_off + x] = if pix_q8 < cut_q8 { 0 } else { 255 };
-            let lin = ((cut_q8 as f32) * (1.0 / 256.0)).exp() - 8.0;
-            threshold[out_off + x] = lin.clamp(0.0, 255.0);
-        }
-    }
+    let _ = retinex::<false, true>(
+        gray,
+        integral,
+        &mut [],
+        binary,
+        threshold,
+        width,
+        height,
+        window_radius,
+        log_drop_q8,
+        None,
+    );
 }
 
-/// Builds a halo-free illumination-invariant continuous `u8` reflectance plane (`alt_gray`)
-/// via Dual-Scale Edge-Clamped `LOG_Q8` SAT!
 pub fn intrinsic_retinex_gray(
     gray: &[u8],
     integral: &mut Vec<u32>,
-    out_gray: &mut [u8],
+    out: &mut [u8],
     width: usize,
     height: usize,
 ) {
+    let _ = retinex::<true, false>(
+        gray,
+        integral,
+        out,
+        &mut [],
+        &mut [],
+        width,
+        height,
+        1,
+        87,
+        None,
+    );
+}
+
+pub(crate) fn retinex<const REFLECT: bool, const THRESHOLD: bool>(
+    gray: &[u8],
+    integral: &mut Vec<u32>,
+    out: &mut [u8],
+    binary: &mut [u8],
+    threshold: &mut [f32],
+    width: usize,
+    height: usize,
+    window_radius: usize,
+    drop_q8: u32,
+    budget: Option<&qristal_hal::BudgetTracker<'_>>,
+) -> bool {
+    if !valid_integral_input(width, height, gray.len(), gray.len())
+        || (REFLECT && out.len() < width * height)
+        || (THRESHOLD && binary.len().min(threshold.len()) < width * height)
+    {
+        return false;
+    }
     let stride = width + 1;
     integral.resize(stride * (height + 1), 0);
     integral[..stride].fill(0);
     for y in 0..height {
-        let mut row_sum = 0u32;
-        let src_off = y * width;
-        let prev_off = y * stride;
-        let cur_off = (y + 1) * stride;
-        integral[cur_off] = 0;
+        if y % 16 == 0 && budget.is_some_and(|b| !b.has_time_budget()) {
+            return false;
+        }
+        let mut sum = 0u32;
+        let prev = y * stride;
+        integral[prev + stride] = 0;
         for x in 0..width {
-            row_sum = row_sum.wrapping_add(u32::from(LOG_Q8[usize::from(gray[src_off + x])]));
-            integral[cur_off + x + 1] = integral[prev_off + x + 1].wrapping_add(row_sum);
+            sum = sum.wrapping_add(u32::from(LOG_Q8[usize::from(gray[y * width + x])]));
+            integral[prev + stride + x + 1] = integral[prev + x + 1].wrapping_add(sum);
         }
     }
-
-    let r_coarse = (width.min(height) / 9).clamp(14, 64);
-    let r_fine = (width.min(height) / 48).clamp(4, 10).min(r_coarse);
-    let tau_step = 115i32;
-
+    static LINEAR: std::sync::OnceLock<[f32; 1536]> = std::sync::OnceLock::new();
+    let linear = LINEAR.get_or_init(|| {
+        core::array::from_fn(|i| ((i as f32 * (1. / 256.)).exp() - 8.).clamp(0., 255.))
+    });
+    let rc = (width.min(height) / 9).clamp(14, 64);
+    let rt = window_radius.clamp(1, width.max(height));
+    let rf = (width.min(height) / 48).clamp(4, 10);
+    let tau = drop_q8.min(1536) as i32 + 28;
     for y in 0..height {
-        let yc0 = y.saturating_sub(r_coarse);
-        let yc1 = (y + r_coarse + 1).min(height);
-        let rc0 = yc0 * stride;
-        let rc1 = yc1 * stride;
-        let dy_c = (yc1 - yc0) as u32;
-
-        let yf0 = y.saturating_sub(r_fine);
-        let yf1 = (y + r_fine + 1).min(height);
-        let rf0 = yf0 * stride;
-        let rf1 = yf1 * stride;
-        let dy_f = (yf1 - yf0) as u32;
-
-        let out_off = y * width;
+        if y % 8 == 0 && budget.is_some_and(|b| !b.has_time_budget()) {
+            return false;
+        }
+        let rows = |r: usize| {
+            let lo = y.saturating_sub(r);
+            let hi = (y + r + 1).min(height);
+            (lo * stride, hi * stride, (hi - lo) as u32, r)
+        };
+        let fine = rows(rf.min(rc));
+        let coarse = rows(rc);
+        let tight = rows(rf.min(rt));
+        let threshold_rows = rows(rt);
         for x in 0..width {
-            let xc0 = x.saturating_sub(r_coarse);
-            let xc1 = (x + r_coarse + 1).min(width);
-            let area_c = ((xc1 - xc0) as u32) * dy_c;
-            let sum_c = integral[rc1 + xc1]
-                .wrapping_add(integral[rc0 + xc0])
-                .wrapping_sub(integral[rc0 + xc1])
-                .wrapping_sub(integral[rc1 + xc0]);
-            let l_coarse = (sum_c / area_c) as i32;
-
-            let xf0 = x.saturating_sub(r_fine);
-            let xf1 = (x + r_fine + 1).min(width);
-            let area_f = ((xf1 - xf0) as u32) * dy_f;
-            let sum_f = integral[rf1 + xf1]
-                .wrapping_add(integral[rf0 + xf0])
-                .wrapping_sub(integral[rf0 + xf1])
-                .wrapping_sub(integral[rf1 + xf0]);
-            let l_fine = (sum_f / area_f) as i32;
-
-            let local_log_q8 = l_fine + (l_coarse - l_fine).clamp(-tau_step, tau_step);
-            let pix_q8 = i32::from(LOG_Q8[usize::from(gray[out_off + x])]);
-            let mapped = 185 + (((pix_q8 - local_log_q8) * 180) >> 8);
-            out_gray[out_off + x] = mapped.clamp(0, 255) as u8;
+            let mean = |(lo, hi, h, r): (usize, usize, u32, usize)| {
+                let a = x.saturating_sub(r);
+                let b = (x + r + 1).min(width);
+                let sum = integral[hi + b]
+                    .wrapping_add(integral[lo + a])
+                    .wrapping_sub(integral[lo + b])
+                    .wrapping_sub(integral[hi + a]);
+                (sum / ((b - a) as u32 * h)) as i32
+            };
+            let i = y * width + x;
+            let pix = i32::from(LOG_Q8[usize::from(gray[i])]);
+            let f = mean(fine);
+            if REFLECT {
+                let local = f + (mean(coarse) - f).clamp(-115, 115);
+                out[i] = (185 + (((pix - local) * 180) >> 8)).clamp(0, 255) as u8;
+            }
+            if THRESHOLD {
+                let small = if tight.3 == fine.3 { f } else { mean(tight) };
+                let local = small + (mean(threshold_rows) - small).clamp(-tau, tau);
+                let cut = (local.max(0) as u32).saturating_sub(drop_q8);
+                binary[i] = if pix < cut as i32 { 0 } else { 255 };
+                threshold[i] = linear[(cut as usize).min(linear.len() - 1)];
+            }
         }
     }
+    true
 }
-
 /// Dual-Slope Sigmoidal HDR Intrinsic Operator (`bright_spots`, `brightness`, `glare`):
 /// Simultaneously stretches spotlight-saturated highlight bloom (`local_mean > 170`, subtracting local
 /// halation pedestal) and de-quantizes deep shadow bands (`local_mean < 70` via `GAMMA_045`) in one SAT pass!
@@ -561,10 +577,26 @@ pub fn dual_tone_hdr_gray(
     width: usize,
     height: usize,
 ) {
+    let _ = dual_tone_hdr_gray_until(gray, integral, out_gray, width, height, None);
+}
+pub(crate) fn dual_tone_hdr_gray_until(
+    gray: &[u8],
+    integral: &mut Vec<u32>,
+    out_gray: &mut [u8],
+    width: usize,
+    height: usize,
+    budget: Option<&qristal_hal::BudgetTracker<'_>>,
+) -> bool {
+    if !valid_integral_input(width, height, gray.len(), out_gray.len()) {
+        return false;
+    }
     let stride = width + 1;
     integral.resize(stride * (height + 1), 0);
     integral[..stride].fill(0);
     for y in 0..height {
+        if y % 16 == 0 && budget.is_some_and(|b| !b.has_time_budget()) {
+            return false;
+        }
         let mut row_sum = 0u32;
         let src_off = y * width;
         let prev_off = y * stride;
@@ -578,6 +610,9 @@ pub fn dual_tone_hdr_gray(
 
     let r_loc = (width.min(height) / 18).clamp(8, 36);
     for y in 0..height {
+        if y % 16 == 0 && budget.is_some_and(|b| !b.has_time_budget()) {
+            return false;
+        }
         let y0 = y.saturating_sub(r_loc);
         let y1 = (y + r_loc + 1).min(height);
         let r0 = y0 * stride;
@@ -611,6 +646,7 @@ pub fn dual_tone_hdr_gray(
             out_gray[off + x] = out_val.clamp(0, 255) as u8;
         }
     }
+    true
 }
 
 fn morph_pass_dark(
@@ -715,7 +751,12 @@ pub fn morph_close_dark(
     height: usize,
     radius: usize,
 ) {
-    let pixels = width * height;
+    let Some(pixels) = width.checked_mul(height) else {
+        return;
+    };
+    if src.len() < pixels || dst.len() < pixels || radius > width.max(height) {
+        return;
+    }
     if radius == 0 || width < 5 || height < 5 {
         dst[..pixels].copy_from_slice(&src[..pixels]);
         return;
@@ -743,6 +784,28 @@ mod tests {
             );
         }
         assert!(u64::from(LOG_Q8[255]) * (1280 * 1280) < u64::from(u32::MAX));
+    }
+
+    #[test]
+    fn malformed_dimensions_never_copy_partial_frames() {
+        for (w, h) in [(0, 3), (1, 4), (8, 8), (usize::MAX, 9)] {
+            let mut dst = [22; 4];
+            denoise_3x3(&[1; 3], &mut Vec::new(), &mut dst, w, h);
+            morph_close_dark(&[1; 3], &mut Vec::new(), &mut Vec::new(), &mut dst, w, h, 1);
+            log_retinex_threshold(
+                &[1; 3],
+                &mut Vec::new(),
+                &mut dst,
+                &mut [0.; 4],
+                w,
+                h,
+                4,
+                15,
+            );
+            dual_tone_hdr_gray(&[1; 3], &mut Vec::new(), &mut dst, w, h);
+            intrinsic_retinex_gray(&[1; 3], &mut Vec::new(), &mut dst, w, h);
+            assert_eq!(dst, [22; 4]);
+        }
     }
 
     #[test]

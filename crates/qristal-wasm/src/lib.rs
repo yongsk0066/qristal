@@ -8,7 +8,7 @@ use qristal_hal::MonotonicClock;
 use qristal_hal::StdClock;
 use qristal_hal::{BudgetPolicy, ImageView, SequentialPool};
 use qristal_trace::wire::{
-    serialize_decode_wire as trace_serialize_decode_wire,
+    serialize_decode_wire_with_status as trace_serialize_decode_wire,
     serialize_encode_wire as trace_serialize_encode_wire, WireEncodeView, WireSymbolView,
 };
 use qristal_trace::{DecodeTraceSnapshot, NullTraceSink, RecordingTraceSink};
@@ -32,6 +32,13 @@ impl MonotonicClock for WasmHostClock {
     }
 }
 
+/// Reports the policy actually compiled into this module. Older modules
+/// do not have this export. It does not change the decode wire format.
+#[no_mangle]
+pub extern "C" fn qristal_observation_policy() -> u32 {
+    u32::from(cfg!(feature = "adaptive-lattice"))
+}
+
 struct WasmArena {
     engine: VisionEngine,
     rgba_buf: Vec<u8>,
@@ -46,7 +53,10 @@ struct WasmArena {
 impl Default for WasmArena {
     fn default() -> Self {
         Self {
+            #[cfg(not(feature = "adaptive-lattice"))]
             engine: VisionEngine::new(),
+            #[cfg(feature = "adaptive-lattice")]
+            engine: VisionEngine::with_lattice_policy(qristal_vision::LatticePolicy::Adaptive),
             rgba_buf: Vec::new(),
             gray_buf: Vec::new(),
             input_buf: Vec::new(),
@@ -119,6 +129,7 @@ pub fn serialize_decode_wire(
         res.hypothesis_evaluations,
         &res.timings,
         trace_opt,
+        res.status,
     );
 }
 
@@ -166,22 +177,19 @@ pub extern "C" fn qristal_prepare_gray(width: usize, height: usize) -> *mut u8 {
     })
 }
 
-/// Executes the complete Stage I..V vision + codec pipeline in ONE Wasm call!
-///
-/// - `deadline_ms == 0`: exhaustive offline mode
-/// - `deadline_ms > 0`: sub-millisecond preempted realtime budget (`e.g. 42` for `42ms` camera budget)
-/// - `max_symbols`: `1` for single-symbol fast path, `64..128` for dense multi-QR scenes
-/// - `with_trace`: `0` for `NullTraceSink` (`0.00ms` overhead), `1` for full `DecodeTraceSnapshot`
-///
-/// Returns byte length of serialized `QRS1` wire buffer at `qristal_result_ptr()`.
 static WASM_ABORT: AtomicBool = AtomicBool::new(false);
 
-/// Cooperatively preempts any in-flight `qristal_decode` call at the next sub-millisecond rung checkpoint.
+/// Signal cancellation at a cooperative checkpoint. A new decode clears the flag.
 #[no_mangle]
 pub extern "C" fn qristal_request_abort() {
     WASM_ABORT.store(true, Ordering::Relaxed);
 }
 
+/// Decode a prepared frame and return the QRS1 length at `qristal_result_ptr()`.
+///
+/// A zero deadline selects bounded offline search. Positive deadlines are
+/// cooperative targets in milliseconds. The symbol limit is clamped to
+/// 1..=256. A nonzero trace flag requests a full diagnostic snapshot.
 #[no_mangle]
 pub extern "C" fn qristal_decode(deadline_ms: u32, max_symbols: u32, with_trace: u32) -> usize {
     WASM_ABORT.store(false, Ordering::Relaxed);

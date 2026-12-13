@@ -72,18 +72,45 @@ pub fn rs_encode_parity(data: &[u8], ec_count: usize) -> Vec<u8> {
     rem
 }
 
+// Simultaneous Horner evaluations at the generator roots. These tables
+// hold y -> y*alpha^i, so zero remains zero. Grouping independent roots
+// avoids a long serial chain of dependent field lookups.
+const ROOTS: usize = 32;
+const fn build_root_products() -> [[u8; 256]; ROOTS] {
+    let (exp, log) = build_gf256_tables();
+    let mut t = [[0; 256]; ROOTS];
+    let mut i = 0;
+    while i < ROOTS {
+        let mut y = 1;
+        while y < 256 {
+            t[i][y] = exp[log[y] as usize + i];
+            y += 1;
+        }
+        i += 1;
+    }
+    t
+}
+static ROOT_PRODUCTS: [[u8; 256]; ROOTS] = build_root_products();
 pub fn compute_syndromes(block: &[u8], ec_count: usize, out: &mut [u8]) -> bool {
     let mut all_zero = true;
-    for (j, slot) in out[..ec_count].iter_mut().enumerate() {
-        let root = gf_exp(j);
-        let mut acc = 0u8;
+    const GROUP: usize = 16;
+    let common = ROOTS.min(ec_count);
+    let out = &mut out[..ec_count];
+    for (i, chunk) in out[..common].chunks_mut(GROUP).enumerate() {
+        let mut y = [0_u8; GROUP];
+        let table = &ROOT_PRODUCTS[i * GROUP..(i + 1) * GROUP];
         for &byte in block {
-            acc = gf_mul(acc, root) ^ byte;
+            for j in 0..GROUP {
+                y[j] = table[j][y[j] as usize] ^ byte;
+            }
         }
-        *slot = acc;
-        if acc != 0 {
-            all_zero = false;
-        }
+        chunk.copy_from_slice(&y[..chunk.len()]);
+        all_zero &= chunk.iter().all(|&s| s == 0);
+    }
+    for (j, slot) in out[common..].iter_mut().enumerate() {
+        let root = gf_exp(j + common);
+        *slot = block.iter().fold(0, |acc, &byte| gf_mul(acc, root) ^ byte);
+        all_zero &= *slot == 0;
     }
     all_zero
 }
@@ -97,6 +124,9 @@ fn berlekamp_massey(syndromes: &[u8], lambda: &mut [u8; 68]) -> usize {
     let mut l = 0usize;
     let mut m = 1usize;
     let mut bb = 1u8;
+    // The backup polynomial is a snapshot of c with degree at most
+    // the previous linear complexity. Its trailing slots are all zero.
+    let mut backup_degree = 0usize;
 
     for step in 0..n {
         let mut d = syndromes[step];
@@ -108,18 +138,19 @@ fn berlekamp_massey(syndromes: &[u8], lambda: &mut [u8; 68]) -> usize {
         } else if 2 * l <= step {
             let t = c;
             let coef = gf_div(d, bb);
-            for i in 0..(68 - m) {
+            for i in 0..(backup_degree + 1).min(68 - m) {
                 if b[i] != 0 {
                     c[i + m] ^= gf_mul(coef, b[i]);
                 }
             }
+            backup_degree = l;
             l = step + 1 - l;
             b = t;
             bb = d;
             m = 1;
         } else {
             let coef = gf_div(d, bb);
-            for i in 0..(68 - m) {
+            for i in 0..(backup_degree + 1).min(68 - m) {
                 if b[i] != 0 {
                     c[i + m] ^= gf_mul(coef, b[i]);
                 }
@@ -131,41 +162,14 @@ fn berlekamp_massey(syndromes: &[u8], lambda: &mut [u8; 68]) -> usize {
     l
 }
 
-fn chien_search(
-    lambda: &[u8; 68],
-    deg: usize,
-    block_len: usize,
-    positions: &mut [usize; 68],
-) -> usize {
-    let mut count = 0usize;
-    for pos in 0..block_len {
-        let x_inv = if pos == 0 {
-            1
-        } else {
-            gf_exp(255 - (pos % 255))
-        };
-        let mut acc = 1u8;
-        let mut x_pow = 1u8;
-        for &coef in &lambda[1..=deg] {
-            x_pow = gf_mul(x_pow, x_inv);
-            acc ^= gf_mul(coef, x_pow);
-        }
-        if acc == 0 {
-            positions[count] = pos;
-            count += 1;
-            if count > deg {
-                break;
-            }
-        }
-    }
-    count
-}
+mod packed_roots;
+use packed_roots::chien_search;
 
 fn forney_correct_and_verify(
     base_block: &[u8],
     full_syndromes: &[u8],
     ec_count: usize,
-    psi: &[u8; 68],
+    psi: &[u8],
     deg: usize,
     positions: &[usize],
     corrected: &mut [u8],
@@ -215,7 +219,12 @@ fn forney_correct_and_verify(
     compute_syndromes(&corrected[..block_len], ec_count, &mut verify_syn)
 }
 
-fn try_error_only(block: &[u8], syndromes: &[u8], ec_count: usize, corrected: &mut [u8]) -> bool {
+pub(crate) fn try_error_only(
+    block: &[u8],
+    syndromes: &[u8],
+    ec_count: usize,
+    corrected: &mut [u8],
+) -> bool {
     let max_e = ec_count / 2;
     let mut lambda = [0u8; 68];
     let deg = berlekamp_massey(&syndromes[..ec_count], &mut lambda);
@@ -231,7 +240,7 @@ fn try_error_only(block: &[u8], syndromes: &[u8], ec_count: usize, corrected: &m
     )
 }
 
-fn try_error_and_erasure(
+pub(crate) fn try_error_and_erasure(
     block: &[u8],
     syndromes: &[u8],
     ec_count: usize,
@@ -241,10 +250,18 @@ fn try_error_and_erasure(
 ) -> bool {
     let s = erasures_rs_pos.len();
     let effective_budget = ec_count.saturating_sub(min_unused);
-    if s == 0 || s > effective_budget {
+    if s == 0
+        || s > effective_budget
+        || ec_count > 68
+        || syndromes.len() < ec_count
+        || corrected.len() < block.len()
+        || block.len() > 255
+        || erasures_rs_pos.iter().any(|&i| i >= block.len())
+    {
         return false;
     }
-    let mut gamma = [0u8; 68];
+    // Degree 68 needs 69 coefficients, including the constant term.
+    let mut gamma = [0u8; 69];
     gamma[0] = 1;
     let mut g_deg = 0usize;
     for &pos in erasures_rs_pos {
@@ -286,7 +303,7 @@ fn try_error_and_erasure(
         }
     }
 
-    let mut psi = [0u8; 68];
+    let mut psi = [0u8; 69];
     let total_deg = e_deg + g_deg;
     for i in 0..=e_deg {
         for j in 0..=g_deg {
@@ -309,17 +326,18 @@ fn try_binary_image_osd2_inner(
     asc_order: &[usize],
     abs_perm: &[f32],
     hard_perm: &[u8],
-    rows: &[[u64; 32]],
-    pivot_cols: &[usize],
-    base_piv: &[u8],
-    mismatch_mask: &[u64; 9],
-    mrb_weak: &[usize],
-    col_piv_masks: &[[u64; 9]],
+    info: &crate::syndrome::ordered::OrderedBasis,
     med_abs: f32,
     holdout_rv_bits: usize,
     ledger: Option<&qristal_hal::VerificationLedger>,
     corrected: &mut [u8],
 ) -> bool {
+    let crate::syndrome::ordered::OrderedBasis {
+        pivots: pivot_cols,
+        mismatch: mismatch_mask,
+        weak: mrb_weak,
+        flips: col_piv_masks,
+    } = info;
     let block_len = block.len();
     let m_rows = ec_count * 8;
     let piv_words = m_rows.div_ceil(64);
@@ -345,7 +363,7 @@ fn try_binary_image_osd2_inner(
     let mut best_mrb_pair: (Option<usize>, Option<usize>) = (None, None);
     for r in 0..m_rows {
         let pcol = pivot_cols[r];
-        if base_piv[r] != hard_perm[pcol] {
+        if (mismatch_mask[r >> 6] >> (r & 63)) & 1 != 0 {
             best_cost += abs_perm[pcol];
             best_flips += 1;
         }
@@ -374,7 +392,7 @@ fn try_binary_image_osd2_inner(
         if cost < best_cost {
             best_cost = cost;
             best_flips = flips;
-            best_mrb_pair = (Some(q_col), None);
+            best_mrb_pair = (Some(idx1), None);
         }
     }
 
@@ -415,7 +433,7 @@ fn try_binary_image_osd2_inner(
             if cost < best_cost {
                 best_cost = cost;
                 best_flips = pop;
-                best_mrb_pair = (Some(c1), Some(c2));
+                best_mrb_pair = (Some(i), Some(j));
             }
         }
     }
@@ -429,16 +447,15 @@ fn try_binary_image_osd2_inner(
     }
 
     let mut final_perm = hard_perm.to_vec();
-    for r in 0..m_rows {
-        final_perm[pivot_cols[r]] = base_piv[r];
-    }
-    for q_col in [best_mrb_pair.0, best_mrb_pair.1].into_iter().flatten() {
-        final_perm[q_col] ^= 1;
-        let qw = q_col >> 6;
-        let qb = 1u64 << (q_col & 63);
-        for r in 0..m_rows {
-            final_perm[pivot_cols[r]] ^= u8::from((rows[r][qw] & qb) != 0);
+    let mut correction = *mismatch_mask;
+    for idx in [best_mrb_pair.0, best_mrb_pair.1].into_iter().flatten() {
+        final_perm[mrb_weak[idx]] ^= 1;
+        for (w, x) in correction.iter_mut().zip(col_piv_masks[idx]) {
+            *w ^= x;
         }
+    }
+    for (r, &p) in pivot_cols.iter().enumerate() {
+        final_perm[p] ^= ((correction[r >> 6] >> (r & 63)) & 1) as u8;
     }
 
     corrected[..block_len].fill(0);
@@ -476,6 +493,7 @@ pub fn try_binary_image_osd2_with_ledger(
     let m_rows = ec_count * 8;
     if !(7..=34).contains(&ec_count)
         || block_len > 140
+        || corrected.len() < block_len
         || n_bits <= m_rows
         || bit_llrs.len() < n_bits
         || m_rows > 272
@@ -498,11 +516,6 @@ pub fn try_binary_image_osd2_with_ledger(
         return false;
     }
 
-    let words = n_bits.div_ceil(64);
-    if words > 32 {
-        return false;
-    }
-
     let mut asc_order: Vec<usize> = (0..n_bits).collect();
     asc_order.sort_by(|&a, &b| bit_llrs[a].abs().total_cmp(&bit_llrs[b].abs()));
 
@@ -519,102 +532,16 @@ pub fn try_binary_image_osd2_with_ledger(
         hard_perm[col] = u8::from(l < 0.0);
     }
 
-    let mut rows = vec![[0u64; 32]; m_rows];
-    for (col, &orig_b) in asc_order.iter().enumerate() {
-        let sym_idx = orig_b >> 3;
-        let bit_mask = 1u8 << (7 - (orig_b & 7));
-        let rs_pos = block_len - 1 - sym_idx;
-        let w_idx = col >> 6;
-        let w_bit = 1u64 << (col & 63);
-        for j in 0..ec_count {
-            let syn_byte = gf_mul(bit_mask, gf_exp(j * rs_pos));
-            if syn_byte != 0 {
-                let r_base = j * 8;
-                for rb in 0..8 {
-                    if ((syn_byte >> rb) & 1) != 0 {
-                        rows[r_base + rb][w_idx] |= w_bit;
-                    }
-                }
-            }
-        }
-    }
-
-    let mut piv_row = 0usize;
-    let mut is_pivot = vec![false; n_bits];
-    let mut pivot_cols: Vec<usize> = Vec::with_capacity(m_rows);
-    for col in 0..n_bits {
-        if piv_row >= m_rows {
-            break;
-        }
-        let w_idx = col >> 6;
-        let w_bit = 1u64 << (col & 63);
-        let Some(found) = (piv_row..m_rows).find(|&r| (rows[r][w_idx] & w_bit) != 0) else {
-            continue;
-        };
-        if found != piv_row {
-            rows.swap(piv_row, found);
-        }
-        let prow = rows[piv_row];
-        for r in 0..m_rows {
-            if r != piv_row && (rows[r][w_idx] & w_bit) != 0 {
-                for w in w_idx..words {
-                    rows[r][w] ^= prow[w];
-                }
-            }
-        }
-        is_pivot[col] = true;
-        pivot_cols.push(col);
-        piv_row += 1;
-    }
-    if piv_row < m_rows {
+    let Some(info) = crate::syndrome::ordered::factor(ec_count, bit_llrs, &asc_order) else {
         return false;
-    }
-
-    let mut mrb_words = [0u64; 32];
-    for col in 0..n_bits {
-        if !is_pivot[col] && hard_perm[col] != 0 {
-            mrb_words[col >> 6] |= 1u64 << (col & 63);
-        }
-    }
-    let mut base_piv = vec![0u8; m_rows];
-    let mut mismatch_mask = [0u64; 9];
-    for r in 0..m_rows {
-        let mut par = 0u32;
-        for w in 0..words {
-            par ^= (rows[r][w] & mrb_words[w]).count_ones();
-        }
-        let b = (par & 1) as u8;
-        base_piv[r] = b;
-        if b != hard_perm[pivot_cols[r]] {
-            mismatch_mask[r >> 6] |= 1u64 << (r & 63);
-        }
-    }
-    let mrb_weak: Vec<usize> = (0..n_bits).filter(|&c| !is_pivot[c]).take(64).collect();
-    let mut col_piv_masks: Vec<[u64; 9]> = Vec::with_capacity(mrb_weak.len());
-    for &q_col in &mrb_weak {
-        let qw = q_col >> 6;
-        let qb = 1u64 << (q_col & 63);
-        let mut mask = [0u64; 9];
-        for r in 0..m_rows {
-            if (rows[r][qw] & qb) != 0 {
-                mask[r >> 6] |= 1u64 << (r & 63);
-            }
-        }
-        col_piv_masks.push(mask);
-    }
-
+    };
     try_binary_image_osd2_inner(
         block,
         ec_count,
         &asc_order,
         &abs_perm,
         &hard_perm,
-        &rows,
-        &pivot_cols,
-        &base_piv,
-        &mismatch_mask,
-        &mrb_weak,
-        &col_piv_masks,
+        &info,
         med_abs,
         holdout_rv_bits,
         ledger,
@@ -1051,4 +978,101 @@ pub fn decode_rs_block_adaptive_rescue_with_holdout(
     }
 
     None
+}
+
+#[cfg(test)]
+mod algebraic_radius {
+    use super::*;
+    #[test]
+    fn mixed_and_full_erasure_radius_includes_maximum_degree() {
+        for (n, ec) in [(26, 7), (44, 16), (134, 30), (255, 68)] {
+            let mut original: Vec<u8> = (0..n - ec).map(|i| (i * 193 + 9) as u8).collect();
+            original.extend(rs_encode_parity(&original, ec));
+            for s in 1..=ec {
+                let mut rx = original.clone();
+                let positions: Vec<usize> = (0..s).map(|i| n - 1 - i).collect();
+                for (i, v) in rx.iter_mut().take(s + (ec - s) / 2).enumerate() {
+                    *v ^= (i + 1) as u8;
+                }
+                let mut syn = [0; 68];
+                assert!(!compute_syndromes(&rx, ec, &mut syn));
+                let mut out = vec![0; n];
+                assert!(
+                    try_error_and_erasure(&rx, &syn, ec, &positions, 0, &mut out),
+                    "ec={ec} s={s}"
+                );
+                assert_eq!(out, original);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod polynomial_equivalence {
+    use super::*;
+
+    // The untrimmed recurrence, with room even for the degree-68
+    // discrepancy that can occur for an uncorrectable syndrome.
+    fn full_bm(s: &[u8]) -> (usize, [u8; 69]) {
+        let mut poly = [0u8; 69];
+        poly[0] = 1;
+        let mut prior = poly;
+        let (mut l, mut previous, mut gap) = (0, 1, 1);
+        for step in 0..s.len() {
+            let d = (0..=l).fold(0, |acc, i| acc ^ gf_mul(poly[i], s[step - i]));
+            if d != 0 {
+                let old = poly;
+                for (dst, coef) in poly[gap..].iter_mut().zip(prior) {
+                    *dst ^= gf_mul(gf_div(d, previous), coef);
+                }
+                if 2 * l <= step {
+                    prior = old;
+                    l = step + 1 - l;
+                    previous = d;
+                    gap = 0;
+                }
+            }
+            gap += 1;
+        }
+        (l, poly)
+    }
+    #[test]
+    fn bounded_backup_matches_full_recurrence() {
+        let mut seed = 0x5caa33d6u32;
+        for n in 1..=68 {
+            for first in 0..=n {
+                let mut s = [0u8; 68];
+                for v in &mut s[first..n] {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    *v = (seed >> 24) as u8;
+                }
+                let mut lambda = [0; 68];
+                let (degree, full) = full_bm(&s[..n]);
+                assert_eq!(berlekamp_massey(&s[..n], &mut lambda), degree);
+                assert_eq!(&lambda[..], &full[..68]);
+            }
+        }
+    }
+    #[test]
+    fn simultaneous_horner_including_non_qr_lengths() {
+        let bytes: Vec<u8> = (0..255u16).map(|x| x.wrapping_mul(119) as u8).collect();
+        for n in [0, 1, 26, 77, 153, 255] {
+            for ec in 0..=68 {
+                let mut y = [0x53; 69];
+                let zero = compute_syndromes(&bytes[..n], ec, &mut y);
+                assert_eq!(zero, y[..ec].iter().all(|&v| v == 0));
+                assert_eq!(y[ec], 0x53);
+                for (i, &v) in y[..ec].iter().enumerate() {
+                    assert_eq!(
+                        v,
+                        bytes[..n]
+                            .iter()
+                            .rev()
+                            .enumerate()
+                            .fold(0, |s, (j, &b)| s ^ gf_mul(b, gf_exp(i * j)))
+                    );
+                }
+            }
+        }
+    }
 }

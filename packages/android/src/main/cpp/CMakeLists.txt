@@ -36,8 +36,7 @@ target_include_directories(qristal_jni PRIVATE "${QRISTAL_REPO_ROOT}/crates/qris
 target_compile_options(qristal_jni PRIVATE -O3 -Wall -Wextra -Werror -fvisibility=hidden)
 
 # Android 15+ (API 35) mandatory 16 KB ELF page-size segment alignment
-target_link_options(qristal_jni PRIVATE -Wl,-z,max-page-size=16384 -Wl,--gc-sections)
+target_link_options(qristal_jni PRIVATE -Wl,-z,max-page-size=16384 -Wl,--gc-sections -Wl,--exclude-libs,ALL)
 
 find_library(JNIGRAPHICS_LIB jnigraphics)
-find_library(LOG_LIB log)
-target_link_libraries(qristal_jni PRIVATE qristal_ffi ${JNIGRAPHICS_LIB} ${LOG_LIB} m dl)
+target_link_libraries(qristal_jni PRIVATE qristal_ffi ${JNIGRAPHICS_LIB} m dl)

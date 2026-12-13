@@ -359,6 +359,7 @@ pub struct PyramidArena {
     built_generation: u64,
     deblur_generation: u64,
     l2_deblur_generation: u64,
+    l2_deblur_fft: usize,
     pub width: usize,
     pub height: usize,
     pub half_w: usize,
@@ -438,9 +439,11 @@ impl PyramidArena {
             return true;
         }
         self.raw_octaves_generation = generation;
+        // Keep capacity, but invalidate every derived plane before any
+        // interruptible write, including same-size frames and generation 0.
+        self.l1_built_generation = !generation;
+        self.built_generation = !generation;
         if self.width != width || self.height != height {
-            self.l1_built_generation = 0;
-            self.built_generation = 0;
             self.deblur_generation = 0;
             self.l2_deblur_generation = 0;
         }
@@ -563,7 +566,19 @@ impl PyramidArena {
         height: usize,
         generation: u64,
     ) -> bool {
-        if !self.ensure_raw_octaves(gray_1x, width, height, generation) {
+        self.ensure_built_l1_until(gray_1x, width, height, generation, None)
+    }
+    pub(crate) fn ensure_built_l1_until(
+        &mut self,
+        gray_1x: &[u8],
+        width: usize,
+        height: usize,
+        generation: u64,
+        budget: Option<&qristal_hal::BudgetTracker<'_>>,
+    ) -> bool {
+        if budget.is_some_and(|b| !b.has_time_budget())
+            || !self.ensure_raw_octaves(gray_1x, width, height, generation)
+        {
             return false;
         }
         if self.half_w < 24 || self.half_h < 24 {
@@ -577,7 +592,7 @@ impl PyramidArena {
         {
             return true;
         }
-        self.l1_built_generation = generation;
+
         let hw = self.half_w;
         let hh = self.half_h;
         let hpix = hw * hh;
@@ -585,43 +600,48 @@ impl PyramidArena {
         self.ret_half.resize(hpix, 0);
         self.ret_bin_half.resize(hpix, 255);
         self.ret_thr_half.resize(hpix, 128.0);
-        super::rescue::intrinsic_retinex_gray(
+        let win_r = (hw.min(hh) / 18).max(6);
+        if !super::rescue::retinex::<true, true>(
             &self.raw_half,
             &mut self.integral_u32,
             &mut self.ret_half,
-            hw,
-            hh,
-        );
-        let win_r = (hw.min(hh) / 18).max(6);
-        super::rescue::log_retinex_threshold(
-            &self.raw_half,
-            &mut self.integral_u32,
             &mut self.ret_bin_half,
             &mut self.ret_thr_half,
             hw,
             hh,
             win_r,
             87,
-        );
-
+            budget,
+        ) {
+            return false;
+        }
         self.hdr_half.resize(hpix, 0);
         self.hdr_bin_half.resize(hpix, 255);
         self.hdr_thr_half.resize(hpix, 128.0);
-        super::rescue::dual_tone_hdr_gray(
+        if !super::rescue::dual_tone_hdr_gray_until(
             &self.raw_half,
             &mut self.integral_u32,
             &mut self.hdr_half,
             hw,
             hh,
-        );
+            budget,
+        ) {
+            return false;
+        }
         let htile = if hw.min(hh) < 360 { 8 } else { 16 };
-        self.grid.apply(
+        if budget.is_some_and(|b| !b.has_time_budget()) {
+            return false;
+        }
+        if !self.grid.apply_until(
             &self.hdr_half,
             hw,
             htile,
             &mut self.hdr_bin_half,
             &mut self.hdr_thr_half,
-        );
+            budget,
+        ) {
+            return false;
+        }
 
         if self.quart_w >= 24 && self.quart_h >= 24 {
             let qpix = self.quart_w * self.quart_h;
@@ -634,14 +654,24 @@ impl PyramidArena {
             self.ret_bin_quart.resize(qpix, 255);
             self.ret_thr_quart.resize(qpix, 128.0);
             downsample_2x2_box(&self.ret_half, &mut self.ret_quart, hw, hh);
-            self.grid.apply(
+            if budget.is_some_and(|b| !b.has_time_budget()) {
+                return false;
+            }
+            if !self.grid.apply_until(
                 &self.ret_quart,
                 self.quart_w,
                 qtile,
                 &mut self.ret_bin_quart,
                 &mut self.ret_thr_quart,
-            );
+                budget,
+            ) {
+                return false;
+            }
         }
+        if budget.is_some_and(|b| !b.has_time_budget()) {
+            return false;
+        }
+        self.l1_built_generation = generation;
         true
     }
 
@@ -656,6 +686,50 @@ impl PyramidArena {
         height: usize,
         generation: u64,
     ) -> bool {
+        self.ensure_deblurred_l2_with_budget(gray_1x, width, height, generation, None)
+    }
+
+    pub(crate) fn ret_ready(&self, generation: u64, full: bool) -> bool {
+        self.raw_octaves_generation == generation
+            && (if full {
+                self.built_generation
+            } else {
+                self.l1_built_generation
+            }) == generation
+    }
+
+    pub(crate) fn current_raw_half(
+        &self,
+        generation: u64,
+        width: usize,
+        height: usize,
+    ) -> Option<&[u8]> {
+        (self.raw_octaves_generation == generation
+            && self.width == width
+            && self.height == height
+            && self.half_w >= 48
+            && self.half_h >= 48
+            && self.raw_bin_half.len() == self.half_w * self.half_h)
+            .then_some(self.raw_bin_half.as_slice())
+    }
+
+    pub(crate) fn current_ret_quart(&self, generation: u64) -> Option<&[u8]> {
+        (self.raw_octaves_generation == generation
+            && self.l1_built_generation == generation
+            && self.quart_w >= 24
+            && self.quart_h >= 24
+            && self.ret_quart.len() == self.quart_w * self.quart_h)
+            .then_some(&self.ret_quart)
+    }
+
+    pub(crate) fn ensure_deblurred_l2_with_budget(
+        &mut self,
+        gray_1x: &[u8],
+        width: usize,
+        height: usize,
+        generation: u64,
+        budget: Option<&qristal_hal::BudgetTracker<'_>>,
+    ) -> bool {
         if !self.ensure_raw_octaves(gray_1x, width, height, generation) {
             return false;
         }
@@ -665,7 +739,11 @@ impl PyramidArena {
         if qw < 32 || qh < 32 || self.raw_quart.len() < qpix {
             return false;
         }
-        if self.l2_deblur_generation == generation && self.l2_deblur.len() == qpix {
+        let limit = qw.max(qh).next_power_of_two().clamp(64, 512);
+        if self.l2_deblur_generation == generation
+            && self.l2_deblur.len() == qpix
+            && self.l2_deblur_fft >= limit
+        {
             return true;
         }
 
@@ -681,12 +759,25 @@ impl PyramidArena {
             return false;
         }
 
-        self.l2_deblur_generation = generation;
+        // Price the actual padded power of two. Preserve the output
+        // plane's coordinates even when the spectral grid is smaller.
+        let Some(cap) = [512, 256, 128, 64].into_iter().find(|&k| {
+            k <= limit
+                && budget.is_none_or(|b| {
+                    b.can_afford_us(
+                        super::spectral_cepstrum::transform_us(k) + 1500 + qpix as u64 / 60,
+                    )
+                })
+        }) else {
+            return false;
+        };
+        // Cancellation must not publish an incomplete binary pyramid.
+        self.l2_deblur_generation = generation.wrapping_sub(1);
         self.l2_deblur.resize(qpix, 0);
         self.l2_deblur_bin.resize(qpix, 255);
         self.l2_deblur_thr.resize(qpix, 128.0);
         super::spectral_cepstrum::CEPSTRUM.with_borrow_mut(|cep| {
-            let deb = cep.wiener_deblur_unified(
+            let deb = cep.wiener_deblur_capped(
                 &self.raw_quart,
                 qw,
                 qh,
@@ -694,17 +785,23 @@ impl PyramidArena {
                 mang,
                 defoc.max(0.0),
                 0.032,
+                cap,
             );
             self.l2_deblur.copy_from_slice(&deb[..qpix]);
         });
         let qtile = if qw.min(qh) >= 160 { 16 } else { 8 };
-        self.grid.apply(
+        if !self.grid.apply_until(
             &self.l2_deblur,
             qw,
             qtile,
             &mut self.l2_deblur_bin,
             &mut self.l2_deblur_thr,
-        );
+            budget,
+        ) {
+            return false;
+        }
+        self.l2_deblur_generation = generation;
+        self.l2_deblur_fft = cap;
         true
     }
 
@@ -716,7 +813,19 @@ impl PyramidArena {
         height: usize,
         generation: u64,
     ) -> bool {
-        if !self.ensure_raw_octaves(gray_1x, width, height, generation) {
+        self.ensure_built_until(gray_1x, width, height, generation, None)
+    }
+    pub(crate) fn ensure_built_until(
+        &mut self,
+        gray_1x: &[u8],
+        width: usize,
+        height: usize,
+        generation: u64,
+        budget: Option<&qristal_hal::BudgetTracker<'_>>,
+    ) -> bool {
+        if budget.is_some_and(|b| !b.has_time_budget())
+            || !self.ensure_raw_octaves(gray_1x, width, height, generation)
+        {
             return false;
         }
         let pixels = width * height;
@@ -729,50 +838,49 @@ impl PyramidArena {
             return true;
         }
 
-        self.built_generation = generation;
-
         // 1. 1x Denoised + Halo-Free Intrinsic Retinex reflectance & adaptive binarization
         self.scratch_u8.resize(pixels, 0);
         self.ret_1x.resize(pixels, 0);
         self.ret_bin_1x.resize(pixels, 255);
         self.ret_thr_1x.resize(pixels, 128.0);
-        super::rescue::denoise_3x3(
+        if !super::rescue::denoise_3x3_until(
             gray_1x,
             &mut self.scratch_u16,
             &mut self.scratch_u8,
             width,
             height,
-        );
-        super::rescue::intrinsic_retinex_gray(
+            budget,
+        ) {
+            return false;
+        }
+        let win_r = (width.min(height) / 18).max(8);
+        if !super::rescue::retinex::<true, true>(
             &self.scratch_u8,
             &mut self.integral_u32,
             &mut self.ret_1x,
-            width,
-            height,
-        );
-        let win_r = (width.min(height) / 18).max(8);
-        super::rescue::log_retinex_threshold(
-            &self.scratch_u8,
-            &mut self.integral_u32,
             &mut self.ret_bin_1x,
             &mut self.ret_thr_1x,
             width,
             height,
             win_r,
-            87, // round(0.34 * 256)
-        );
-
-        // 1B. Dual-Slope Sigmoidal HDR plane (`bright_spots`, `brightness`, `glare` halation & deep shadow)
+            87,
+            budget,
+        ) {
+            return false;
+        }
         self.hdr_1x.resize(pixels, 0);
         self.hdr_bin_1x.resize(pixels, 255);
         self.hdr_thr_1x.resize(pixels, 128.0);
-        super::rescue::dual_tone_hdr_gray(
+        if !super::rescue::dual_tone_hdr_gray_until(
             &self.scratch_u8,
             &mut self.integral_u32,
             &mut self.hdr_1x,
             width,
             height,
-        );
+            budget,
+        ) {
+            return false;
+        }
         let side_1x = width.min(height);
         let tile_1x = if side_1x < 360 {
             8
@@ -781,14 +889,22 @@ impl PyramidArena {
         } else {
             32
         };
-        self.grid.apply(
+        if budget.is_some_and(|b| !b.has_time_budget()) {
+            return false;
+        }
+        if !self.grid.apply_until(
             &self.hdr_1x,
             width,
             tile_1x,
             &mut self.hdr_bin_1x,
             &mut self.hdr_thr_1x,
-        );
+            budget,
+        ) {
+            return false;
+        }
 
+        // Once downsampling starts the old half plane is no longer valid.
+        self.l1_built_generation = generation.wrapping_sub(1);
         // 2. 0.5x & 0.25x Retinex scale-space pyramids for spotlight/extreme-exposure camera photos
         if self.half_w >= 16 && self.half_h >= 16 {
             let hpix = self.half_w * self.half_h;
@@ -802,33 +918,47 @@ impl PyramidArena {
             self.ret_bin_half.resize(hpix, 255);
             self.ret_thr_half.resize(hpix, 128.0);
             downsample_2x2_box(&self.ret_1x, &mut self.scratch_u8, width, height);
-            super::rescue::denoise_3x3(
+            if !super::rescue::denoise_3x3_until(
                 &self.scratch_u8,
                 &mut self.scratch_u16,
                 &mut self.ret_half,
                 self.half_w,
                 self.half_h,
-            );
-            self.grid.apply(
+                budget,
+            ) {
+                return false;
+            }
+            if budget.is_some_and(|b| !b.has_time_budget()) {
+                return false;
+            }
+            if !self.grid.apply_until(
                 &self.ret_half,
                 self.half_w,
                 htile,
                 &mut self.ret_bin_half,
                 &mut self.ret_thr_half,
-            );
+                budget,
+            ) {
+                return false;
+            }
 
             self.hdr_half.resize(hpix, 0);
             self.hdr_bin_half.resize(hpix, 255);
             self.hdr_thr_half.resize(hpix, 128.0);
             downsample_2x2_box(&self.hdr_1x, &mut self.hdr_half, width, height);
-            self.grid.apply(
+            if budget.is_some_and(|b| !b.has_time_budget()) {
+                return false;
+            }
+            if !self.grid.apply_until(
                 &self.hdr_half,
                 self.half_w,
                 htile,
                 &mut self.hdr_bin_half,
                 &mut self.hdr_thr_half,
-            );
-            self.l1_built_generation = generation;
+                budget,
+            ) {
+                return false;
+            }
 
             if self.quart_w >= 24 && self.quart_h >= 24 {
                 let qpix = self.quart_w * self.quart_h;
@@ -846,16 +976,27 @@ impl PyramidArena {
                     self.half_w,
                     self.half_h,
                 );
-                self.grid.apply(
+                if budget.is_some_and(|b| !b.has_time_budget()) {
+                    return false;
+                }
+                if !self.grid.apply_until(
                     &self.ret_quart,
                     self.quart_w,
                     qtile,
                     &mut self.ret_bin_quart,
                     &mut self.ret_thr_quart,
-                );
+                    budget,
+                ) {
+                    return false;
+                }
             }
         }
 
+        if budget.is_some_and(|b| !b.has_time_budget()) {
+            return false;
+        }
+        self.built_generation = generation;
+        self.l1_built_generation = generation;
         true
     }
 
@@ -889,6 +1030,7 @@ impl PyramidArena {
         if pixels == 0 || gray_1x.len() < pixels {
             return false;
         }
+        let use_retinex = use_retinex && self.ret_ready(generation, true);
         if self.deblur_generation == generation
             && self.deblur_used_retinex == use_retinex
             && self.deblur_1x.len() == pixels
@@ -960,8 +1102,7 @@ impl PyramidArena {
         )
     }
 
-    /// Zero-weight analytical Multi-Scale Isotropic Periodicity + Concentric-Ring Saliency Filterbank.
-    /// Locates tiny far-field QR symbols (`fillRatio = 0.05..0.15`) inside cluttered 1080p/4K frames in `< 0.7ms`!
+    /// Rank small regions by isotropic periodicity and concentric-ring response.
     pub fn propose_saliency_rois(
         &mut self,
         gray_1x: &[u8],
@@ -969,9 +1110,21 @@ impl PyramidArena {
         height: usize,
         max_rois: usize,
     ) -> usize {
+        self.propose_saliency_rois_until(gray_1x, width, height, max_rois, None)
+    }
+
+    pub(crate) fn propose_saliency_rois_until(
+        &mut self,
+        gray_1x: &[u8],
+        width: usize,
+        height: usize,
+        max_rois: usize,
+        budget: Option<&qristal_hal::BudgetTracker<'_>>,
+    ) -> usize {
+        let stopped = || budget.is_some_and(|b| !b.has_time_budget());
         self.saliency_rois.clear();
         let pixels = width.saturating_mul(height);
-        if width < 128 || height < 128 || gray_1x.len() < pixels {
+        if stopped() || width < 128 || height < 128 || gray_1x.len() < pixels {
             return 0;
         }
 
@@ -992,6 +1145,9 @@ impl PyramidArena {
         self.saliency_cells.fill(0.0);
 
         for cy in 0..ch {
+            if stopped() {
+                return 0;
+            }
             let y0 = (cy * CELL).max(6);
             let y1 = ((cy + 1) * CELL).min(hh.saturating_sub(6));
             for cx in 0..cw {
@@ -1059,6 +1215,9 @@ impl PyramidArena {
         // Smooth with 3x3 box window (`~96x96` native receptive field = typical tiny QR footprint!)
         let mut smoothed = vec![0.0_f32; cw * ch];
         for cy in 0..ch {
+            if stopped() {
+                return 0;
+            }
             for cx in 0..cw {
                 let mut acc = 0.0_f32;
                 for dy in -1isize..=1 {
@@ -1077,6 +1236,10 @@ impl PyramidArena {
         let mut chosen: Vec<(usize, usize, f32)> = Vec::new();
         let crop_half = (width.min(height) / 5).clamp(160, 260);
         for _ in 0..max_rois {
+            if stopped() {
+                self.saliency_rois.clear();
+                return 0;
+            }
             let mut best_sc = 120.0_f32;
             let mut best_xy = None;
             for cy in 0..ch {
@@ -1121,9 +1284,134 @@ thread_local! {
     pub(crate) static PYRAMID: RefCell<PyramidArena> = RefCell::new(PyramidArena::default());
 }
 
+/// Downsample a local support window without a full-resolution copy.
+/// All consumers use the same half-pixel origin and round-to-nearest
+/// kernel as the image pyramid. Batch rows to preserve preemption.
+pub(crate) fn half_window(
+    src: &[u8],
+    stride: usize,
+    [x, y, w, h]: [usize; 4],
+    budget: &qristal_hal::BudgetTracker<'_>,
+) -> Option<Vec<u8>> {
+    if w < 2
+        || h < 2
+        || x.checked_add(w)? > stride
+        || y.checked_add(h)?.checked_mul(stride)? > src.len()
+    {
+        return None;
+    }
+    let mut dst = vec![0; w / 2 * (h / 2)];
+    for r in (0..h / 2).step_by(32) {
+        if !budget.has_time_budget() {
+            return None;
+        }
+        let rows = (h / 2 - r).min(32);
+        let begin = (y + 2 * r) * stride + x;
+        qristal_hal::downsample_2x2_box_strided(
+            &src[begin..],
+            &mut dst[r * (w / 2)..],
+            w,
+            2 * rows,
+            stride,
+        );
+    }
+    Some(dst)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raw_half_is_borrowed_only_from_the_current_full_resolution_frame() {
+        let mut pyr = PyramidArena::default();
+        let plane: Vec<_> = (0..193 * 145).map(|i| (i % 255) as u8).collect();
+        assert!(pyr.ensure_raw_octaves(&plane, 193, 145, 0));
+        let half = pyr.current_raw_half(0, 193, 145).unwrap();
+        assert_eq!(half.len(), 96 * 72);
+        assert_eq!(half.as_ptr(), pyr.raw_bin_half.as_ptr());
+        // Odd and even sources may share the same half-plane dimensions.
+        assert!(pyr.current_raw_half(0, 192, 144).is_none());
+        assert!(pyr.current_raw_half(1, 193, 145).is_none());
+        assert!(pyr.ensure_raw_octaves(&plane, 193, 145, 1));
+        assert!(pyr.current_raw_half(0, 193, 145).is_none());
+        assert!(pyr.ensure_raw_octaves(&plane, 64, 64, 2));
+        assert!(pyr.current_raw_half(2, 64, 64).is_none());
+    }
+
+    #[test]
+    fn retinex_requires_current_generation_even_for_equal_dimensions() {
+        let mut pyr = PyramidArena::default();
+        let plane: Vec<_> = (0..192 * 144).map(|i| (i % 255) as u8).collect();
+        assert!(pyr.ensure_built_l1(&plane, 192, 144, 7));
+        assert!(pyr.current_ret_quart(7).is_some());
+        assert!(pyr.ensure_raw_octaves(&plane, 192, 144, 8));
+        assert!(pyr.current_ret_quart(8).is_none());
+        assert!(pyr.current_ret_quart(7).is_none());
+        assert!(pyr.ensure_built_l1(&plane, 192, 144, 8));
+        assert!(pyr.current_ret_quart(8).is_some());
+    }
+
+    use core::sync::atomic::{AtomicU64, Ordering};
+    use qristal_hal::{BudgetPolicy, BudgetTracker, MonotonicClock};
+    struct Step(AtomicU64);
+    impl MonotonicClock for Step {
+        fn now_us(&self) -> u64 {
+            self.0.fetch_add(1, Ordering::Relaxed)
+        }
+    }
+
+    #[test]
+    fn saliency_cancellation_clears_candidates_before_retry() {
+        let mut seed = 0xb134_6f65u32;
+        let gray: Vec<_> = (0..480 * 384)
+            .map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                (seed >> 24) as u8
+            })
+            .collect();
+        let mut pyr = PyramidArena::default();
+        let count = pyr.propose_saliency_rois(&gray, 480, 384, 3);
+        assert!(count > 0);
+        let reference = pyr.saliency_rois.clone();
+        for limit in [1, 4, 16, 26, 27] {
+            let clock = Step(AtomicU64::new(0));
+            let mut policy = BudgetPolicy::realtime_42ms();
+            policy.deadline_us = limit;
+            let tracker = BudgetTracker::new(&clock, policy);
+            assert_eq!(
+                pyr.propose_saliency_rois_until(&gray, 480, 384, 3, Some(&tracker)),
+                0
+            );
+            assert!(pyr.saliency_rois.is_empty());
+            assert_eq!(pyr.propose_saliency_rois(&gray, 480, 384, 3), count);
+            assert_eq!(pyr.saliency_rois, reference);
+        }
+    }
+
+    #[test]
+    fn interrupted_pyramid_never_publishes_partial_pixels() {
+        let mut pyr = PyramidArena::default();
+        let a = vec![37; 197 * 155];
+        let b: Vec<_> = (0..197 * 155).map(|i| (i % 251) as u8).collect();
+        assert!(pyr.ensure_built(&a, 197, 155, 1));
+        for i in 2..22 {
+            let tick = Step(AtomicU64::new(0));
+            let mut policy = BudgetPolicy::realtime_42ms();
+            policy.deadline_us = i;
+            let budget = BudgetTracker::new(&tick, policy);
+            assert!(!pyr.ensure_built_until(&b, 197, 155, i, Some(&budget)));
+            assert!(!pyr.ret_ready(i, true));
+            assert!(pyr.current_ret_quart(i).is_none());
+        }
+        assert!(pyr.ensure_built(&b, 197, 155, 21));
+        let mut other = PyramidArena::default();
+        assert!(other.ensure_built(&b, 197, 155, 21));
+        assert_eq!(pyr.ret_1x, other.ret_1x);
+        assert_eq!(pyr.ret_bin_half, other.ret_bin_half);
+        assert_eq!(pyr.hdr_1x, other.hdr_1x);
+        assert_eq!(pyr.ret_thr_1x, other.ret_thr_1x);
+    }
 
     #[test]
     fn coarse_finder_refines_to_exact_subpixel_l0_quad() {

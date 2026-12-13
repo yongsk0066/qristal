@@ -3,16 +3,8 @@ use std::cell::RefCell;
 const MAX_CANDIDATES: usize = 256;
 pub const RECORD_STRIDE: usize = 12;
 
-#[derive(Clone, Copy)]
-struct Component {
-    area: u32,
-    sum_x: f64,
-    sum_y: f64,
-    min_x: u32,
-    min_y: u32,
-    max_x: u32,
-    max_y: u32,
-}
+pub(crate) mod components;
+use components::Partition;
 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) struct Pt {
@@ -25,8 +17,7 @@ pub struct CclDetector {
     width: usize,
     height: usize,
     binary: Vec<u8>,
-    labels: Vec<u32>,
-    parent: Vec<u32>,
+    pub(crate) partition: Partition,
     pub(crate) output: Vec<f64>,
 }
 
@@ -146,120 +137,26 @@ impl CclDetector {
     }
 
     pub fn detect_on(&mut self, binary: &[u8], width: usize, height: usize) -> usize {
-        let pixels = width * height;
-        if width < 7 || height < 7 || binary.len() < pixels {
-            self.output.clear();
+        self.detect_partition(binary, width, height, false, None)
+    }
+
+    pub(crate) fn detect_partition(
+        &mut self,
+        binary: &[u8],
+        width: usize,
+        height: usize,
+        dual: bool,
+        budget: Option<&qristal_hal::BudgetTracker<'_>>,
+    ) -> usize {
+        self.output.clear();
+        if !self.partition.build(binary, width, height, dual, budget) {
             return 0;
         }
-        self.labels.resize(pixels, 0);
-        self.labels.fill(0);
-        self.parent.clear();
-        self.parent.push(0);
-
-        // Pass 1: 8-connected labeling of dark (0) pixels.
-        for y in 0..height {
-            let row = y * width;
-            for x in 0..width {
-                let idx = row + x;
-                if binary[idx] != 0 {
-                    continue;
-                }
-                let mut best = 0u32;
-                let mut merge = |neighbor: u32, parent: &mut Vec<u32>| {
-                    if neighbor == 0 {
-                        return;
-                    }
-                    let root = find_root(parent, neighbor);
-                    if best == 0 {
-                        best = root;
-                    } else if best != root {
-                        best = union_roots(parent, best, root);
-                    }
-                };
-                if y > 0 {
-                    let prev_row = row - width;
-                    if x > 0 {
-                        merge(self.labels[prev_row + x - 1], &mut self.parent);
-                    }
-                    merge(self.labels[prev_row + x], &mut self.parent);
-                    if x + 1 < width {
-                        merge(self.labels[prev_row + x + 1], &mut self.parent);
-                    }
-                }
-                if x > 0 {
-                    merge(self.labels[idx - 1], &mut self.parent);
-                }
-                if best == 0 {
-                    let next = self.parent.len() as u32;
-                    self.parent.push(next);
-                    self.labels[idx] = next;
-                } else {
-                    self.labels[idx] = best;
-                }
-            }
-        }
-
-        // Compact canonical labels 1..=comp_count.
-        let mut remap = vec![0u32; self.parent.len()];
-        let mut comp_count = 0usize;
-        for i in 1..self.parent.len() {
-            let root = find_root(&mut self.parent, i as u32) as usize;
-            if remap[root] == 0 {
-                comp_count += 1;
-                remap[root] = comp_count as u32;
-            }
-            remap[i] = remap[root];
-        }
-
+        let labels = &self.partition.labels;
+        let comps = &self.partition.regions;
+        let comp_count = comps.len() - 1;
         if comp_count < 2 {
-            self.output.clear();
             return 0;
-        }
-
-        let mut comps = vec![
-            Component {
-                area: 0,
-                sum_x: 0.0,
-                sum_y: 0.0,
-                min_x: u32::MAX,
-                min_y: u32::MAX,
-                max_x: 0,
-                max_y: 0,
-            };
-            comp_count + 1
-        ];
-
-        // Pass 2: relabel + accumulate Paper §3.2 raw moments M00, M10, M01 and bbox.
-        for y in 0..height {
-            let row = y * width;
-            let yf = y as f64;
-            let yu = y as u32;
-            for x in 0..width {
-                let idx = row + x;
-                let raw = self.labels[idx];
-                if raw == 0 {
-                    continue;
-                }
-                let id = remap[raw as usize];
-                self.labels[idx] = id;
-                let c = &mut comps[id as usize];
-                let xu = x as u32;
-                c.area += 1;
-                c.sum_x += x as f64;
-                c.sum_y += yf;
-                if xu < c.min_x {
-                    c.min_x = xu;
-                }
-                if xu > c.max_x {
-                    c.max_x = xu;
-                }
-                if yu < c.min_y {
-                    c.min_y = yu;
-                }
-                if yu > c.max_y {
-                    c.max_y = yu;
-                }
-            }
         }
 
         // Paper §3.2 Eq. (4): find concentric dark core R_A inside dark outer frame R_C
@@ -270,7 +167,7 @@ impl CclDetector {
 
         for core_id in 1..=comp_count {
             let a = comps[core_id];
-            if a.area < 4 {
+            if !a.dark || a.area < 4 {
                 continue;
             }
             let a_bw = (a.max_x - a.min_x + 1) as f64;
@@ -287,7 +184,7 @@ impl CclDetector {
             let acy = a.sum_y / f64::from(a.area);
             let sx = acx.round().clamp(0.0, (width - 1) as f64) as isize;
             let sy = acy.round().clamp(0.0, (height - 1) as f64) as isize;
-            if self.labels[sy as usize * width + sx as usize] != core_id as u32 {
+            if labels[sy as usize * width + sx as usize] != core_id as u32 {
                 continue;
             }
 
@@ -303,7 +200,8 @@ impl CclDetector {
                     if nx < 0 || ny < 0 || nx >= width as isize || ny >= height as isize {
                         break;
                     }
-                    let lbl = self.labels[ny as usize * width + nx as usize];
+                    let idx = ny as usize * width + nx as usize;
+                    let lbl = if binary[idx] == 0 { labels[idx] } else { 0 };
                     if !left_core {
                         if lbl != core_id as u32 {
                             left_core = true;
@@ -412,17 +310,17 @@ impl CclDetector {
                 let row = y * width;
                 for x in min_x..=max_x {
                     let idx = row + x;
-                    if self.labels[idx] != outer_label {
+                    if labels[idx] != outer_label {
                         continue;
                     }
                     let on_edge = x == min_x
                         || x == max_x
                         || y == min_y
                         || y == max_y
-                        || self.labels[idx - 1] != outer_label
-                        || self.labels[idx + 1] != outer_label
-                        || self.labels[idx - width] != outer_label
-                        || self.labels[idx + width] != outer_label;
+                        || labels[idx - 1] != outer_label
+                        || labels[idx + 1] != outer_label
+                        || labels[idx - width] != outer_label
+                        || labels[idx + width] != outer_label;
                     if on_edge {
                         boundary.push(Pt {
                             x: x as f64,

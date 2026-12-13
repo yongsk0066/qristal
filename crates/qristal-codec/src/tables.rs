@@ -288,13 +288,16 @@ const fn build_version_words() -> [u32; 34] {
     out
 }
 
+// Constant evaluation on the minimum toolchain cannot read a static.
+const FORMAT_TABLE: [u16; 32] = build_format_words();
+
 /// Unmasked 15-bit BCH(15,5) format codewords (`index = (ec_bits << 3) | mask`).
-pub static FORMAT_WORDS: [u16; 32] = build_format_words();
+pub static FORMAT_WORDS: [u16; 32] = FORMAT_TABLE;
 
 /// Masked 15-bit BCH(15,5) format codewords as placed in the QR matrix (`FORMAT_WORDS[i] ^ 0x5412`).
 pub const fn masked_format_word(ec: EcLevel, mask: u8) -> u16 {
     let data = ((ec.to_format_bits() as usize) << 3) | ((mask & 7) as usize);
-    FORMAT_WORDS[data] ^ FORMAT_INFO_MASK
+    FORMAT_TABLE[data] ^ FORMAT_INFO_MASK
 }
 
 /// 18-bit Golay(18,6) version codewords for `V7..=V40` (`index = version - 7`).
@@ -352,19 +355,36 @@ pub fn is_function_module(version: Version, row: usize, col: usize) -> bool {
         return true;
     }
     // 5. Annex E `5x5` alignment patterns (excluding the 3 finder corners)
+    alignment_radius(version, row, col).is_some()
+}
+
+// A cell can belong to an alignment square only inside a 5-row strip.
+// Keep reserved-cell and expected-bit tests on exactly the same footprint.
+// On V40 most cells now inspect seven row distances instead of 49 pairs.
+#[inline]
+fn alignment_radius(version: Version, row: usize, col: usize) -> Option<usize> {
+    let size = version.matrix_size();
     let centers = version.alignment_centers();
-    for &cy_u8 in centers {
-        let cy = usize::from(cy_u8);
-        for &cx_u8 in centers {
-            let cx = usize::from(cx_u8);
+    for &cy in centers {
+        let cy = usize::from(cy);
+        let dy = row.abs_diff(cy);
+        if dy > 2 {
+            continue;
+        }
+        for &cx in centers {
+            let cx = usize::from(cx);
+            let dx = col.abs_diff(cx);
+            if dx > 2 {
+                continue;
+            }
             let overlaps_finder =
                 (cy <= 8 && cx <= 8) || (cy <= 8 && cx + 9 >= size) || (cy + 9 >= size && cx <= 8);
-            if !overlaps_finder && row.abs_diff(cy) <= 2 && col.abs_diff(cx) <= 2 {
-                return true;
+            if !overlaps_finder {
+                return Some(dx.max(dy));
             }
         }
     }
-    false
+    None
 }
 
 /// Evaluates known ground-truth bit (`Some(1)` = dark, `Some(0)` = light, `None` = data/format)
@@ -412,18 +432,8 @@ pub fn fixed_function_bit(version: Version, row: usize, col: usize) -> Option<u8
         return Some(1);
     }
     // Alignment patterns (check BEFORE timing because center=6 alignment overlaps timing identically!)
-    let centers = version.alignment_centers();
-    for &cy_u8 in centers {
-        let cy = usize::from(cy_u8);
-        for &cx_u8 in centers {
-            let cx = usize::from(cx_u8);
-            let overlaps_finder =
-                (cy <= 8 && cx <= 8) || (cy <= 8 && cx + 9 >= size) || (cy + 9 >= size && cx <= 8);
-            if !overlaps_finder && row.abs_diff(cy) <= 2 && col.abs_diff(cx) <= 2 {
-                let d = row.abs_diff(cy).max(col.abs_diff(cx));
-                return Some(u8::from(d == 0 || d == 2));
-            }
-        }
+    if let Some(d) = alignment_radius(version, row, col) {
+        return Some(u8::from(d == 0 || d == 2));
     }
     // Timing strips
     if row == 6 && (8..(size - 8)).contains(&col) {

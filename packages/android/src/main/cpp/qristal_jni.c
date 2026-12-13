@@ -23,11 +23,34 @@ static QristalEngine* handle_to_engine(jlong handle) {
     return (QristalEngine*)(uintptr_t)handle;
 }
 
+/* Calculate in 64 bits even on armeabi-v7a before narrowing to size_t. */
+static int plane_layout(jint width, jint height, jint row_stride, jint pixel_stride,
+                        jint format, uint64_t capacity, size_t* row, size_t* pixel) {
+    if (width <= 0 || height <= 0 || row_stride < 0 || pixel_stride < 0 || format < 0 || format > 2) return 0;
+    uint64_t bpp = format == 0 ? 1u : 4u;
+    uint64_t step = format == 0 && pixel_stride > 0 ? (uint64_t)pixel_stride : bpp;
+    uint64_t span = (uint64_t)(width - 1) * step + bpp;
+    uint64_t stride = row_stride ? (uint64_t)row_stride : span;
+    if (stride < span || span > capacity || capacity > SIZE_MAX ||
+        (uint64_t)(height - 1) > (capacity - span) / stride) return 0;
+    *row = (size_t)stride;
+    *pixel = (size_t)step;
+    return 1;
+}
+
 JNIEXPORT jlong JNICALL
 Java_dev_qristal_android_internal_QristalNative_nativeCreate(JNIEnv* env, jclass clazz) {
     (void)env;
     (void)clazz;
     return (jlong)(uintptr_t)qristal_engine_create();
+}
+
+JNIEXPORT jlong JNICALL
+Java_dev_qristal_android_internal_QristalNative_nativeCreateWithPolicy(JNIEnv* env, jclass clazz, jint policy) {
+    (void)env;
+    (void)clazz;
+    if (policy < 0 || policy > UINT8_MAX) return 0;
+    return (jlong)(uintptr_t)qristal_engine_create_with_policy((uint8_t)policy);
 }
 
 JNIEXPORT void JNICALL
@@ -52,6 +75,20 @@ Java_dev_qristal_android_internal_QristalNative_nativeRequestAbort(
     qristal_engine_request_abort(handle_to_engine(handle));
 }
 
+JNIEXPORT void JNICALL
+Java_dev_qristal_android_internal_QristalNative_nativeShutdown(JNIEnv* env, jclass clazz, jlong handle) {
+    (void)env;
+    (void)clazz;
+    qristal_engine_shutdown(handle_to_engine(handle));
+}
+
+JNIEXPORT void JNICALL
+Java_dev_qristal_android_internal_QristalNative_nativePrepareDecode(JNIEnv* env, jclass clazz, jlong handle) {
+    (void)env;
+    (void)clazz;
+    qristal_engine_prepare_decode(handle_to_engine(handle));
+}
+
 JNIEXPORT jint JNICALL
 Java_dev_qristal_android_internal_QristalNative_nativeDecodeDirectPlane(
     JNIEnv* env,
@@ -66,7 +103,7 @@ Java_dev_qristal_android_internal_QristalNative_nativeDecodeDirectPlane(
     jint format,
     jint deadline_ms,
     jint max_symbols,
-    jboolean with_trace,
+    jint trace_mode,
     jobject out_wire_buf
 ) {
     (void)clazz;
@@ -81,19 +118,9 @@ Java_dev_qristal_android_internal_QristalNative_nativeDecodeDirectPlane(
         return 0;
     }
 
-    size_t p_stride = pixel_stride > 0 ? (size_t)pixel_stride : 1u;
-    size_t bpp = (format == 0) ? 1u : 4u;
-    size_t min_span = (format == 0 && p_stride > 1u)
-        ? ((size_t)(width - 1) * p_stride + 1u)
-        : ((size_t)width * bpp);
-    size_t r_stride = row_stride > 0 ? (size_t)row_stride : min_span;
-    if (r_stride < min_span) {
-        return 0;
-    }
-    size_t needed = r_stride * (size_t)(height - 1) + min_span;
-    if ((size_t)(base_cap - (jlong)plane_offset_bytes) < needed) {
-        return 0;
-    }
+    size_t r_stride, p_stride;
+    if (!plane_layout(width, height, row_stride, pixel_stride, format,
+                      (uint64_t)(base_cap - plane_offset_bytes), &r_stride, &p_stride)) return 0;
 
     uint8_t* out_ptr = NULL;
     size_t out_cap = 0;
@@ -115,11 +142,11 @@ Java_dev_qristal_android_internal_QristalNative_nativeDecodeDirectPlane(
         (QristalPixelFormat)format,
         (uint32_t)(deadline_ms > 0 ? deadline_ms : 0),
         (uint32_t)(max_symbols > 0 ? max_symbols : 1),
-        with_trace ? 1u : 0u,
+        (uint8_t)trace_mode,
         out_ptr,
         out_cap
     );
-    return (jint)written;
+    return written == 0 && qristal_engine_failed(eng) ? -2 : (jint)written;
 }
 
 JNIEXPORT jint JNICALL
@@ -135,7 +162,7 @@ Java_dev_qristal_android_internal_QristalNative_nativeDecodeByteArray(
     jint format,
     jint deadline_ms,
     jint max_symbols,
-    jboolean with_trace,
+    jint trace_mode,
     jobject out_wire_buf
 ) {
     (void)clazz;
@@ -145,18 +172,11 @@ Java_dev_qristal_android_internal_QristalNative_nativeDecodeByteArray(
     }
 
     jsize arr_len = (*env)->GetArrayLength(env, pixels_arr);
+    size_t r_stride, p_stride;
+    if (!plane_layout(width, height, row_stride, pixel_stride, format, (uint64_t)arr_len,
+                      &r_stride, &p_stride)) return 0;
     jbyte* elems = (*env)->GetByteArrayElements(env, pixels_arr, NULL);
-    if (!elems || arr_len <= 0) {
-        return 0;
-    }
-
-    size_t p_stride = pixel_stride > 0 ? (size_t)pixel_stride : 1u;
-    size_t bpp = (format == 0) ? 1u : 4u;
-    size_t min_span = (format == 0 && p_stride > 1u)
-        ? ((size_t)(width - 1) * p_stride + 1u)
-        : ((size_t)width * bpp);
-    size_t r_stride = row_stride > 0 ? (size_t)row_stride : min_span;
-    size_t needed = (r_stride >= min_span) ? (r_stride * (size_t)(height - 1) + min_span) : 0u;
+    if (!elems) return 0;
 
     uint8_t* out_ptr = NULL;
     size_t out_cap = 0;
@@ -168,9 +188,7 @@ Java_dev_qristal_android_internal_QristalNative_nativeDecodeByteArray(
         }
     }
 
-    size_t written = 0;
-    if (needed > 0 && (size_t)arr_len >= needed) {
-        written = qristal_decode_planar_wire(
+    size_t written = qristal_decode_planar_wire(
             eng,
             (const uint8_t*)elems,
             (size_t)width,
@@ -180,14 +198,13 @@ Java_dev_qristal_android_internal_QristalNative_nativeDecodeByteArray(
             (QristalPixelFormat)format,
             (uint32_t)(deadline_ms > 0 ? deadline_ms : 0),
             (uint32_t)(max_symbols > 0 ? max_symbols : 1),
-            with_trace ? 1u : 0u,
+            (uint8_t)trace_mode,
             out_ptr,
             out_cap
         );
-    }
 
     (*env)->ReleaseByteArrayElements(env, pixels_arr, elems, JNI_ABORT);
-    return (jint)written;
+    return written == 0 && qristal_engine_failed(eng) ? -2 : (jint)written;
 }
 
 #ifdef __ANDROID__
@@ -199,7 +216,7 @@ Java_dev_qristal_android_internal_QristalNative_nativeDecodeBitmap(
     jobject bitmap,
     jint deadline_ms,
     jint max_symbols,
-    jboolean with_trace,
+    jint trace_mode,
     jobject out_wire_buf
 ) {
     (void)clazz;
@@ -246,13 +263,13 @@ Java_dev_qristal_android_internal_QristalNative_nativeDecodeBitmap(
         fmt,
         (uint32_t)(deadline_ms > 0 ? deadline_ms : 0),
         (uint32_t)(max_symbols > 0 ? max_symbols : 1),
-        with_trace ? 1u : 0u,
+        (uint8_t)trace_mode,
         out_ptr,
         out_cap
     );
 
     AndroidBitmap_unlockPixels(env, bitmap);
-    return (jint)written;
+    return written == 0 && qristal_engine_failed(eng) ? -2 : (jint)written;
 }
 #endif
 
@@ -304,7 +321,7 @@ Java_dev_qristal_android_internal_QristalNative_nativeEncode(
     if (elems) {
         (*env)->ReleaseByteArrayElements(env, payload_arr, elems, JNI_ABORT);
     }
-    return (jint)written;
+    return written == 0 && qristal_engine_failed(eng) ? -2 : (jint)written;
 }
 
 JNIEXPORT jint JNICALL

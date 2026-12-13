@@ -44,6 +44,16 @@ impl NonRigidWarp {
         height: usize,
         side: usize,
     ) -> *const u8 {
+        self.warp_grid_on_until(gray, width, height, side, None)
+    }
+    fn warp_grid_on_until(
+        &mut self,
+        gray: &[u8],
+        width: usize,
+        height: usize,
+        side: usize,
+        budget: Option<&qristal_hal::BudgetTracker<'_>>,
+    ) -> *const u8 {
         if !(2..=MAX_GRID_N).contains(&self.grid_n)
             || !(1..=MAX_SIDE).contains(&side)
             || width < 2
@@ -60,6 +70,9 @@ impl NonRigidWarp {
         let h_max = (height - 1) as f32;
 
         for y in 0..side {
+            if y % 8 == 0 && budget.is_some_and(|b| !b.has_time_budget()) {
+                return std::ptr::null();
+            }
             let fy_full = (y as f32) * scale;
             let gy = (fy_full.floor() as usize).min(gn - 2);
             let ty = fy_full - (gy as f32);
@@ -115,6 +128,18 @@ impl NonRigidWarp {
         height: usize,
         inv: &[f64; 9],
         side: usize,
+    ) -> *const u8 {
+        self.warp_bicubic_with_budget(gray, width, height, inv, side, None)
+    }
+
+    fn warp_bicubic_with_budget(
+        &mut self,
+        gray: &[u8],
+        width: usize,
+        height: usize,
+        inv: &[f64; 9],
+        side: usize,
+        budget: Option<&qristal_hal::BudgetTracker<'_>>,
     ) -> *const u8 {
         if !(1..=MAX_SIDE).contains(&side) || width < 2 || height < 2 || gray.len() < width * height
         {
@@ -182,6 +207,9 @@ impl NonRigidWarp {
         let lut = &self.lanczos3_lut;
 
         for y in 0..side {
+            if y % 8 == 0 && budget.is_some_and(|b| !b.can_afford_us(200)) {
+                return std::ptr::null();
+            }
             let yf = y as f64;
             let ax = inv[1] * yf + inv[2];
             let ay = inv[4] * yf + inv[5];
@@ -273,16 +301,17 @@ impl NonRigidWarp {
 
 thread_local! { pub(super) static NONRIGID: RefCell<NonRigidWarp> = RefCell::new(NonRigidWarp::default()); }
 
-pub(crate) fn warp_bicubic_into(
+pub(crate) fn warp_bicubic_into_budgeted(
     gray: &[u8],
     width: usize,
     height: usize,
     inv: &[f64; 9],
     side: usize,
     out: &mut Vec<u8>,
+    budget: Option<&qristal_hal::BudgetTracker<'_>>,
 ) -> bool {
     NONRIGID.with_borrow_mut(|w| {
-        let ptr = w.warp_bicubic_on(gray, width, height, inv, side);
+        let ptr = w.warp_bicubic_with_budget(gray, width, height, inv, side, budget);
         if ptr.is_null() {
             false
         } else {
@@ -301,6 +330,7 @@ pub(crate) fn warp_grid_into(
     coords: &[f32],
     side: usize,
     out: &mut Vec<u8>,
+    budget: &qristal_hal::BudgetTracker<'_>,
 ) -> bool {
     if coords.len() < grid_n * grid_n * 2 {
         return false;
@@ -310,7 +340,7 @@ pub(crate) fn warp_grid_into(
             return false;
         }
         w.grid_coords[..grid_n * grid_n * 2].copy_from_slice(&coords[..grid_n * grid_n * 2]);
-        let ptr = w.warp_grid_on(gray, width, height, side);
+        let ptr = w.warp_grid_on_until(gray, width, height, side, Some(budget));
         if ptr.is_null() {
             false
         } else {
