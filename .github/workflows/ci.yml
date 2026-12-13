@@ -196,9 +196,19 @@ jobs:
           test -x "$tools/avdmanager"
           echo "$tools" >> "$GITHUB_PATH"
           echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+          echo "ANDROID_AVD_HOME=$RUNNER_TEMP/avd" >> "$GITHUB_ENV"
+      - name: Prepare and verify the Android virtual device
+        shell: bash
+        run: |
+          image='system-images;android-35;google_apis;x86_64'
+          sdkmanager 'platforms;android-35' 'build-tools;35.0.0' 'cmake;3.22.1' 'ndk;27.0.12077973' "$image" emulator
+          mkdir -p "$ANDROID_AVD_HOME"
+          avdmanager create avd -n qristal -k "$image" --device pixel -p "$ANDROID_AVD_HOME/qristal.avd" <<< no
+          avdmanager list avd
+          test -s "$ANDROID_AVD_HOME/qristal.avd/config.ini"
+          "$ANDROID_HOME/emulator/emulator" -list-avds | grep -Fx qristal
       - name: Build the AAR and its consumer
         run: |
-          sdkmanager 'platforms;android-35' 'build-tools;35.0.0' 'cmake;3.22.1' 'ndk;27.0.12077973' 'system-images;android-35;google_apis;x86_64' emulator
           bash apps/field-android/build.sh
           apps/field-android/gradlew -p packages/android testDebugUnitTest
           apps/field-android/gradlew -p apps/field-android testDebugUnitTest assembleDebugAndroidTest
@@ -206,12 +216,13 @@ jobs:
         shell: bash
         run: |
           sudo chmod a+rw /dev/kvm
-          echo no | avdmanager create avd -n qristal -k 'system-images;android-35;google_apis;x86_64'
           "$ANDROID_HOME/emulator/emulator" -avd qristal -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect > "$RUNNER_TEMP/emulator.log" 2>&1 &
+          emulator_pid=$!
           trap 'tail -n 60 "$RUNNER_TEMP/emulator.log"' ERR
-          timeout 120 adb wait-for-device
+          adb start-server
           for i in $(seq 1 120); do
-            if [ "$(adb shell getprop sys.boot_completed | tr -d '\r')" = 1 ]; then break; fi
+            kill -0 "$emulator_pid"
+            if [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ]; then break; fi
             sleep 2
           done
           test "$(adb shell getprop sys.boot_completed | tr -d '\r')" = 1
