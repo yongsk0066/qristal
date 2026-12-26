@@ -362,13 +362,13 @@ pub(crate) fn bent_finder_axis(a: &FinderObs, b: &FinderObs) -> bool {
     }
 }
 
-// Two paths TL→TR and TL→BL. Compare each secant with the two local
-// oriented tangents at its endpoints. Treat missing or degenerate quads
-// as unknown, since three favorable votes can mask an opposing fourth.
+// Check both tangents on TL→TR and TL→BL. Leave support unknown for missing
+// or degenerate quads, since three good tangents can hide an opposing fourth.
 fn role_support(p: &ThreeFinderPose) -> Option<f64> {
     let unit = |(x, y): (f64, f64)| {
         let n = x.hypot(y);
-        (n.is_finite() && n > 1e-6).then(|| (x / n, y / n))
+        let n = (n.is_finite() && n > 1e-6).then_some(n)?;
+        Some((x / n, y / n))
     };
     let u = unit((p.tr.cx - p.tl.cx, p.tr.cy - p.tl.cy))?;
     let v = unit((p.bl.cx - p.tl.cx, p.bl.cy - p.tl.cy))?;

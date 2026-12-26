@@ -44,8 +44,7 @@ fn boundary(
     axis: usize,
     direction: f32,
 ) -> Option<f64> {
-    // First moment of the signed edge in a 1.2-module strip. The two
-    // adjacent edges lie outside the strip for a well-initialised pose.
+    // A 1.2-module strip isolates the signed edge for a well-initialised pose.
     let pos = p.map(|x| geom.content_offset + geom.module_pitch * x);
     let sample = |t: f64| {
         let mut s = pos;
@@ -61,7 +60,8 @@ fn boundary(
         moment += weight * (f64::from(k) - 0.5) * 0.1;
         prev = v;
     }
-    (sum > 40.).then(|| moment / sum)
+    let sum = (sum > 40.).then_some(sum)?;
+    Some(moment / sum)
 }
 
 pub(super) fn estimate(

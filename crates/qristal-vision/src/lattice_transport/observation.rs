@@ -325,6 +325,54 @@ pub(super) fn round_field(
     }
 }
 
+/// The image has been measured once. A plan ranks relative addresses
+/// before any payload is inspected. A second prior is optional and pays
+/// for its own solve. The codec's admission and verification ledger are
+/// unchanged.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Plan {
+    pub tree: bool,
+    pub first: LatticePolicy,
+    pub second: Option<LatticePolicy>,
+    // A deterministic sibling plan must not consult learned peer selection.
+    #[cfg(feature = "learned-lattice")]
+    pub may_revisit: bool,
+    pub name: &'static str,
+}
+
+pub(crate) const VIEWS: [View; 5] = [
+    View::Native,
+    View::Compact,
+    View::Refined,
+    View::Medium,
+    View::Detail,
+];
+impl View {
+    pub(crate) fn index(self) -> usize {
+        match self {
+            Self::Native => 0,
+            Self::Compact => 1,
+            Self::Refined => 2,
+            Self::Medium => 3,
+            Self::Detail => 4,
+        }
+    }
+    pub(crate) fn name(self) -> &'static str {
+        ["native", "compact", "refined", "medium", "detail"][self.index()]
+    }
+}
+impl ObservedScales {
+    pub(crate) fn begin(&mut self) {
+        self.duplicate = false;
+    }
+    pub(crate) fn duplicate(&self) -> bool {
+        self.duplicate
+    }
+}
+
+#[cfg(feature = "learned-lattice")]
+pub(crate) mod decision;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -409,51 +457,3 @@ mod tests {
         assert_eq!(phases.claim(0.5, 18., 13.), Some(0.5));
     }
 }
-
-/// The image has been measured once. A plan ranks relative addresses
-/// before any payload is inspected. A second prior is optional and pays
-/// for its own solve. The codec's admission and verification ledger are
-/// unchanged.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Plan {
-    pub tree: bool,
-    pub first: LatticePolicy,
-    pub second: Option<LatticePolicy>,
-    // A deterministic sibling plan must not consult learned peer selection.
-    #[cfg(feature = "learned-lattice")]
-    pub may_revisit: bool,
-    pub name: &'static str,
-}
-
-pub(crate) const VIEWS: [View; 5] = [
-    View::Native,
-    View::Compact,
-    View::Refined,
-    View::Medium,
-    View::Detail,
-];
-impl View {
-    pub(crate) fn index(self) -> usize {
-        match self {
-            Self::Native => 0,
-            Self::Compact => 1,
-            Self::Refined => 2,
-            Self::Medium => 3,
-            Self::Detail => 4,
-        }
-    }
-    pub(crate) fn name(self) -> &'static str {
-        ["native", "compact", "refined", "medium", "detail"][self.index()]
-    }
-}
-impl ObservedScales {
-    pub(crate) fn begin(&mut self) {
-        self.duplicate = false;
-    }
-    pub(crate) fn duplicate(&self) -> bool {
-        self.duplicate
-    }
-}
-
-#[cfg(feature = "learned-lattice")]
-pub(crate) mod decision;

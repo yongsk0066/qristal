@@ -132,9 +132,9 @@ impl Map {
             }
         }
         let [x, y, w] = h;
-        (w >= 0.09 && x.is_finite() && y.is_finite() && w.is_finite()).then(|| ([x / w, y / w], w))
+        let w = (w >= 0.09 && x.is_finite() && y.is_finite() && w.is_finite()).then_some(w)?;
+        Some(([x / w, y / w], w))
     }
-    #[inline]
     pub fn point(&self, p: Point) -> Option<(Point, f64)> {
         let (v, w) = self.eval(&self.basis(self.local(p)))?;
         Some((self.sensor(v), w))
