@@ -137,15 +137,59 @@ fn border(seed: &Map) -> Option<Vec<[Ray; 3]>> {
     Some(rays)
 }
 
+// All slopes in the search are positive. For rays whose componentwise
+// minimum distance from the far corner projects to >= 1, the new hinge
+// has exactly zero support. Each such triplet needs one optical read per
+// exposure, regardless of how many candidate jumps share its support.
+// Keep the raster sum order, including omissions at the image boundary.
+struct PhaseTriplet {
+    rays: [Ray; 3],
+    lower: Point,
+    base: Option<f32>,
+}
+
+impl PhaseTriplet {
+    #[inline]
+    fn score(samples: [Option<f32>; 3]) -> Option<f32> {
+        let [Some(a), Some(b), Some(d)] = samples else {
+            return None;
+        };
+        Some((d - b).abs() - (b - a).abs())
+    }
+
+    fn new(rays: [Ray; 3], img: Raster<'_>) -> Self {
+        let lower = [0, 1].map(|i| rays[0].away[i].min(rays[1].away[i]).min(rays[2].away[i]));
+        let base = Self::score(rays.map(|r| {
+            let v = img.value(r.base);
+            (v >= 0.).then_some(255. - v)
+        }));
+        Self { rays, lower, base }
+    }
+
+    #[inline]
+    fn evaluate(&self, img: Raster<'_>, slopes: Point, h: Jump) -> Option<f32> {
+        debug_assert!(slopes[0] > 0. && slopes[1] > 0.);
+        if super::fit::dot(self.lower, slopes) >= 1. {
+            self.base
+        } else {
+            Self::score(self.rays.map(|r| Probe::new(&r, slopes).dark(img, h)))
+        }
+    }
+}
+
 /// Sum of inter-cell variations minus intra-cell variations. A gradient
 /// parallel to the readout cancels to first order. Positions are shared by
 /// all shortlisted maps through their homogeneous base coordinates.
-fn edges(seed: &Map) -> Option<Vec<[Ray; 3]>> {
+fn edges(seed: &Map, img: Raster<'_>, budget: &Tracker<'_>) -> Option<Vec<PhaseTriplet>> {
     let mut rays = Vec::new();
     let n = seed.n as f64;
     let stride = (seed.n * seed.n).div_ceil(1350);
     let mut tick = 0;
+    rays.reserve((2 * seed.n * seed.n).div_ceil(stride));
     for i in 0..seed.n {
+        if i % 8 == 0 && !budget.has_time_budget() {
+            return None;
+        }
         for j in 0..seed.n {
             let x = i as f64 + 0.5;
             let y = j as f64 + 0.5;
@@ -158,7 +202,10 @@ fn edges(seed: &Map) -> Option<Vec<[Ray; 3]>> {
                     continue;
                 }
                 let sample = |d| Ray::new(seed, if a == 0 { [x + d, y] } else { [x, y + d] });
-                rays.push([sample(-0.25)?, sample(0.25)?, sample(0.75)?]);
+                rays.push(PhaseTriplet::new(
+                    [sample(-0.25)?, sample(0.25)?, sample(0.75)?],
+                    img,
+                ));
             }
         }
     }
@@ -268,20 +315,20 @@ pub(super) fn propose(seed: &Map, img: Raster<'_>, budget: &Tracker<'_>) -> Opti
         c.rank = c.target + 0.35 * bw * bc;
     }
     retain(&mut rows, 32);
-    let field = edges(seed)?;
+    let field = edges(seed, img, budget)?;
     let stride = (seed.n * seed.n).div_ceil(1350) as f32;
-    for (i, c) in rows.iter_mut().enumerate() {
-        if i % 8 == 0 && !budget.can_afford_us(400) {
-            return None;
-        }
+    for c in &mut rows {
         let h = pixels(seed, c.jump);
         let mut sc = 0.;
-        for group in &field {
-            let [Some(a), Some(b), Some(d)] = group.map(|r| Probe::new(&r, c.slopes).dark(img, h))
-            else {
-                continue;
-            };
-            sc += (d - b).abs() - (b - a).abs();
+        for chunk in field.chunks(512) {
+            if !budget.can_afford_us(400) {
+                return None;
+            }
+            for group in chunk {
+                if let Some(delta) = group.evaluate(img, c.slopes, h) {
+                    sc += delta;
+                }
+            }
         }
         let bc = (c.rank - c.target) / 0.35;
         c.rank = 2.5 * c.target + 1.3 * bc + sc * stride;
@@ -292,4 +339,45 @@ pub(super) fn propose(seed: &Map, img: Raster<'_>, budget: &Tracker<'_>) -> Opti
         markers,
         trials,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn support_cache_preserves_every_score_including_mixed_and_missing_rays() {
+        let pixels: Vec<_> = (0..37 * 43).map(|i| (i * 37 + i / 27) as u8).collect();
+        let img = Raster {
+            gray: &pixels,
+            w: 37,
+            h: 43,
+        };
+        let mut counts = [0; 3];
+        for i in 0..37 {
+            for j in 0..43 {
+                let rays = [-0.25, 0.25, 0.75].map(|t| {
+                    let x = i as f64 + t;
+                    let y = j as f64;
+                    Ray {
+                        base: [x, y],
+                        away: [1. - x / 37., 1. - y / 43.],
+                        inv: 0.9,
+                    }
+                });
+                let group = PhaseTriplet::new(rays, img);
+                for slopes in [[1., 1.], [0.75, 2.5], [2.25, 0.83]] {
+                    let h = [-4., 3., 0.14];
+                    let expected =
+                        PhaseTriplet::score(rays.map(|r| Probe::new(&r, slopes).dark(img, h)));
+                    assert_eq!(
+                        group.evaluate(img, slopes, h).map(f32::to_bits),
+                        expected.map(f32::to_bits)
+                    );
+                    let active = rays.iter().filter(|r| r.weight(slopes) > 0.).count();
+                    counts[if active == 3 { 2 } else { active.min(1) }] += 1;
+                }
+            }
+        }
+        assert!(counts.iter().all(|&x| x > 0));
+    }
 }

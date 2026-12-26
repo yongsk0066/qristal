@@ -518,6 +518,73 @@ theorem observation_gain {X Y Z W : Type} {A : Bits X → Bits Y}
     exact congrFun eq (Sum.inl z)
   exact ⟨ref, by omega⟩
 
+/-- Forecast for revealing a subset of unknown bits. S selects the bits
+    being read, A checks the old unknowns, and restricting A to ker S
+    leaves exactly the columns still unknown. The chart on A x = y needs
+    a feasible parent. With c independent selected coordinates, k bits
+    resolve ambiguity and the other r - r' bits become consistency checks. -/
+theorem released_rank_split {X Y Z : Type} {A : Bits X → Bits Y}
+    {S : Bits X → Bits Z} {y : Bits Y} {r r' c k : Nat}
+    (lin : Linear A) (sel : Linear S)
+    (prior : Chart All A r) (selected : Chart All S c)
+    (remaining : Chart (fun x => S x = zero) A r')
+    (possible : Chart (fun x => A x = y) S k) :
+    r' ≤ r ∧ k ≤ c ∧ c = k + (r - r') ∧
+      ∀ n : Nat, c + r' ≤ n → n - r = k + (n - c - r') := by
+  let rev := split_chart selected remaining sel lin
+  let forward : Chart All (join A S) (c + r') := {
+    index := rev.index
+    rep := rev.rep
+    valid := rev.valid
+    back := rev.back
+    classes := by
+      intro x z hx hz
+      rw [rev.classes x z hx hz]
+      simp only [join, Prod.mk.injEq]
+      exact and_comm
+  }
+  have eq := same_chart_size (split_chart prior possible lin sel) forward
+  have le := chart_refinement prior remaining (fun _ _ => trivial)
+  refine ⟨le, by omega, by omega, ?_⟩
+  intro n bound
+  omega
+
+/-- To admit a measured value S t, test the translated syndrome against
+    the remaining columns. The dimension forecast alone cannot do this. -/
+theorem released_residual {X Y Z : Type} {A : Bits X → Bits Y}
+    {S : Bits X → Bits Z} (lin : Linear A) (sel : Linear S)
+    (y : Bits Y) (t : Bits X) :
+    (∃ x, A x = y ∧ S x = S t) ↔ (∃ z, S z = zero ∧ A z = y ⊹ A t) := by
+  constructor
+  · rintro ⟨x, hx, hs⟩
+    exact ⟨x ⊹ t, by rw [sel, hs, plus_self], by rw [lin, hx]⟩
+  · rintro ⟨z, hs, hz⟩
+    exact ⟨z ⊹ t, by rw [lin, hz, plus_cancel], by rw [sel, hs, zero_plus]⟩
+
+/-- One wrong known sign can make the old syndrome infeasible even when
+    all unknown columns are independent. Correcting that sign changes the
+    right-hand side while the column set and its rank stay fixed. -/
+theorem independent_columns_infeasible :
+    let A : Bits Unit → Bits Bool := fun x i => if i then false else x ()
+    Linear A ∧ (∀ x z, A x = A z → x = z) ∧
+      (¬ ∃ x, A x = (fun i => i)) ∧ (∃ x, A x = zero) := by
+  intro A
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · intro u v
+    funext i
+    cases i <;> rfl
+  · intro x z h
+    funext i
+    cases i
+    exact congrFun h false
+  · rintro ⟨x, h⟩
+    have absurd := congrFun h true
+    change false = true at absurd
+    cases absurd
+  · refine ⟨zero, ?_⟩
+    funext i
+    cases i <;> rfl
+
 /-- Two observations can each have zero marginal information despite
     eliminating the ambiguity together. -/
 theorem complementarity :
@@ -1080,5 +1147,66 @@ theorem support_exchange_necessary {U S J : Type} {E : Bits U → Bits S} {s : B
   rw [w.add, w.add, w.annihilates, w.one, w.annihilates, Bool.false_xor] at hit
   exact row_hits_action w col added hit
 
+
+/-- Fixed supported taps outside a patch and its local neighborhood.
+    Bias uses common integer units, 9 * (20 * tap - 13 * localMean).
+    Before rounding, the two reliable signs at unit magnitude are
+    separated by 40 * halfRange on both sides of 63 * midpoint. -/
+def agreesAtLevel {I : Type} (keep : Bits I) (bias : I → Int)
+    (mid half : Int) (physical : Bits I) : Prop :=
+  ∀ i, keep i = true →
+    (bias i - 63 * mid ≤ -(40 * half) → physical i = true) ∧
+    (40 * half ≤ bias i - 63 * mid → physical i = false)
+
+/-- For a common interval of midpoints and an upper bound on half-range,
+    retain only signs that are forced throughout the interval. -/
+def levelKnown {I : Type} (keep : Bits I) (bias : I → Int)
+    (lo hi radius : Int) : Bits I :=
+  fun i => keep i && decide (bias i - 63 * lo ≤ -(40 * radius) ∨
+                               40 * radius ≤ bias i - 63 * hi)
+
+def levelBase {I : Type} (bias : I → Int) (lo radius : Int) : Bits I :=
+  fun i => decide (bias i - 63 * lo ≤ -(40 * radius))
+
+def outsideKnown {I : Type} (known update : Bits I) : Bits I :=
+  fun i => if known i then false else update i
+
+theorem level_envelope {I : Type} {keep : Bits I} {bias : I → Int}
+    {lo mid hi half radius : Int} {c : Bits I}
+    (left : lo ≤ mid) (right : mid ≤ hi) (width : half ≤ radius)
+    (ok : agreesAtLevel keep bias mid half c) :
+    outsideKnown (levelKnown keep bias lo hi radius) (c ⊹ levelBase bias lo radius)
+      = c ⊹ levelBase bias lo radius := by
+  funext i
+  unfold outsideKnown
+  split
+  · rename_i h
+    simp only [levelKnown, Bool.and_eq_true, decide_eq_true_eq] at h
+    obtain ⟨dark, light⟩ := ok i h.1
+    by_cases low : bias i - 63 * lo ≤ -(40 * radius)
+    · have placement := dark (by omega)
+      simp [plus, levelBase, placement, low]
+    · have high := h.2.resolve_left low
+      have placement := light (by omega)
+      simp [plus, levelBase, placement, low]
+  · rfl
+
+/-- H operates on physical signs with the fixed mask folded into target.
+    Each interval may have a different separating row. A witness for every
+    interval suffices, even without a common witness for their union.
+    This only covers the specified erasure model and trusted signs. -/
+theorem level_cover_exclusion {I S J : Type} {H : Bits I → Bits S} (linear : Linear H)
+    (target : Bits S) (keep : Bits I) (bias : I → Int) (lo hi radius : J → Int)
+    (eligible : Int → Int → Prop)
+    (cover : ∀ m h, eligible m h → ∃ j, lo j ≤ m ∧ m ≤ hi j ∧ h ≤ radius j)
+    (w : ∀ j, Witness
+      (fun x => H (outsideKnown (levelKnown keep bias (lo j) (hi j) (radius j)) x))
+      (target ⊹ H (levelBase bias (lo j) (radius j)))) :
+    ¬ ∃ m h c, eligible m h ∧ agreesAtLevel keep bias m h c ∧ H c = target := by
+  rintro ⟨m, h, c, member, ok, code⟩
+  obtain ⟨j, left, right, width⟩ := cover m h member
+  apply conflict_witness_sound (w j)
+  refine ⟨c ⊹ levelBase bias (lo j) (radius j), ?_⟩
+  rw [level_envelope left right width ok, linear, code]
 
 end Qristal.Recovery

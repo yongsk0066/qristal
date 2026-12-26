@@ -21,6 +21,7 @@ pub(super) struct Candidate {
 
 impl Candidate {
     pub(super) fn new(cost: f64, i: usize, j: usize, dx: i32, dy: i32, weight: i64) -> Self {
+        debug_assert!(cost.is_finite() && cost.is_sign_positive());
         debug_assert!(i < MAX_SITES && j < MAX_SITES);
         debug_assert!(dx.unsigned_abs().max(dy.unsigned_abs()) <= 18);
         debug_assert!((1..=100).contains(&weight));
@@ -79,9 +80,100 @@ pub(super) struct Integrated {
     pub tree_conflicts: usize,
 }
 
-pub(super) fn integrate(n: usize, mut candidates: Vec<Candidate>) -> Integrated {
-    // Stable ties matter. An equally cheap edge can encode a different jump.
-    candidates.sort_by(|a, b| a.cost.total_cmp(&b.cost));
+// Stable sorting of a large observation graph can otherwise run past
+// cancellation without a single poll. Positive finite costs have unsigned
+// bit order. Split on the highest differing bits, preserving the raster
+// order of equal keys. Even a dense tie bucket either terminates or loses
+// eight significant bits at each level. Only short runs use a comparison
+// sort, so no affinity or weight is rounded to obtain the checkpoints.
+const CHUNK: usize = 512;
+fn order(edges: &mut [Candidate], tmp: &mut [Candidate], live: &impl Fn() -> bool) -> Option<()> {
+    if edges.len() <= CHUNK {
+        edges.sort_by(|a, b| a.cost.total_cmp(&b.cost));
+        return Some(());
+    }
+    let first = edges[0].cost.to_bits();
+    let mut varying = 0;
+    for run in edges.chunks(CHUNK) {
+        if !live() {
+            return None;
+        }
+        for e in run {
+            varying |= first ^ e.cost.to_bits();
+        }
+    }
+    if varying == 0 {
+        return Some(());
+    }
+    let shift = 56u32.saturating_sub(varying.leading_zeros());
+    let bin = |e: &Candidate| ((e.cost.to_bits() >> shift) as u8) as usize;
+    let mut ends = [0usize; 256];
+    for run in edges.chunks(CHUNK) {
+        if !live() {
+            return None;
+        }
+        for e in run {
+            ends[bin(e)] += 1;
+        }
+    }
+    let mut p = 0;
+    for cursor in &mut ends {
+        let n = *cursor;
+        *cursor = p;
+        p += n;
+    }
+    for run in edges.chunks(CHUNK) {
+        if !live() {
+            return None;
+        }
+        for e in run {
+            let cursor = &mut ends[bin(e)];
+            tmp[*cursor] = *e;
+            *cursor += 1;
+        }
+    }
+    let (mut start, mut polled) = (0, 0);
+    for end in ends {
+        if end == start {
+            continue;
+        }
+        if end - polled >= CHUNK {
+            if !live() {
+                return None;
+            }
+            polled = end;
+        }
+        if end > start + 1 {
+            order(&mut tmp[start..end], &mut edges[start..end], live)?;
+        }
+        for (a, b) in edges[start..end]
+            .chunks_mut(CHUNK)
+            .zip(tmp[start..end].chunks(CHUNK))
+        {
+            if end - start > CHUNK && !live() {
+                return None;
+            }
+            a.copy_from_slice(b);
+        }
+        start = end;
+    }
+    Some(())
+}
+
+pub(super) fn integrate(
+    n: usize,
+    mut candidates: Vec<Candidate>,
+    live: impl Fn() -> bool,
+) -> Option<Integrated> {
+    if !live() {
+        return None;
+    }
+    if candidates.len() > CHUNK {
+        let mut tmp = vec![candidates[0]; candidates.len()];
+        order(&mut candidates, &mut tmp, &live)?;
+    } else {
+        order(&mut candidates, &mut [], &live)?;
+    }
     let mut links: Vec<_> = (0..n)
         .map(|parent| Link {
             parent,
@@ -90,7 +182,10 @@ pub(super) fn integrate(n: usize, mut candidates: Vec<Candidate>) -> Integrated 
         .collect();
     let mut edges = Vec::with_capacity(candidates.len());
     let mut tree_conflicts = 0;
-    for e in candidates {
+    for (k, e) in candidates.into_iter().enumerate() {
+        if k % CHUNK == 0 && !live() {
+            return None;
+        }
         let (i, j, du, dv, w) = e.unpack();
         let (a, x) = root(&mut links, i);
         let (b, y) = root(&mut links, j);
@@ -112,19 +207,62 @@ pub(super) fn integrate(n: usize, mut candidates: Vec<Candidate>) -> Integrated 
     let mut component = vec![0; n];
     let mut tree_addresses = vec![[0; 2]; n];
     for i in 0..n {
+        if i % CHUNK == 0 && !live() {
+            return None;
+        }
         (component[i], tree_addresses[i]) = root(&mut links, i);
     }
-    Integrated {
+    live().then_some(Integrated {
         edges,
         tree_addresses,
         component,
         tree_conflicts,
-    }
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn dense_costs_keep_all_low_bits_and_interrupt_before_publication() {
+        use core::cell::Cell;
+        let mut state = 41u32;
+        let mut uniform = || {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            state
+        };
+        let costs: Vec<_> = (0..16000)
+            .map(|i| {
+                let cost = match i % 5 {
+                    0 => 0.2,
+                    1 => f64::from_bits(0.2f64.to_bits() + u64::from(uniform() % 10)),
+                    2 => 0.31 + f64::from(uniform()) * 1e-16,
+                    _ => 0.024 + 0.41 * f64::from(uniform()) / f64::from(u32::MAX),
+                };
+                Candidate::new(cost, i % 1024, (i / 1024) + 1024, 0, 1, 5)
+            })
+            .collect();
+        let mut sorted = costs.clone();
+        sorted.sort_by(|a, b| a.cost.total_cmp(&b.cost));
+        let got = integrate(1040, costs.clone(), || true).unwrap();
+        assert_eq!(
+            got.edges,
+            sorted
+                .into_iter()
+                .map(Candidate::unpack)
+                .collect::<Vec<_>>()
+        );
+        for limit in [1, 35, 68, 98, 120] {
+            let calls = Cell::new(0);
+            let aborted = integrate(1040, costs.clone(), || {
+                calls.set(calls.get() + 1);
+                calls.get() < limit
+            });
+            assert!(aborted.is_none());
+            assert_eq!(calls.get(), limit);
+        }
+    }
+
     #[test]
     fn exact_order_component_gauge_and_conflicts_include_ties_and_isolates() {
         assert_eq!(core::mem::size_of::<Candidate>(), 16);
@@ -156,7 +294,9 @@ mod tests {
                 raw.iter()
                     .map(|&(s, i, j, u, v, w)| Candidate::new(s as f64 / 20., i, j, u, v, w))
                     .collect(),
-            );
+                || true,
+            )
+            .unwrap();
             raw.sort_by_key(|e| e.0);
             let mut z = vec![[0; 2]; n];
             let mut part: Vec<_> = (0..n).collect();

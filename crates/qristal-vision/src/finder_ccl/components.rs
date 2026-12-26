@@ -84,8 +84,9 @@ impl Partition {
         self.parent.clear();
         self.parent.push(0);
         self.prev.clear();
+        let mut rows = crate::scan::ScanBatch::linear(width);
         for y in 0..height {
-            if y % 16 == 0 && budget.is_some_and(|b| !b.can_afford_us(200)) {
+            if rows.starts_stripe() && budget.is_some_and(|b| !b.can_afford_us(200)) {
                 return false;
             }
             self.row.clear();
@@ -152,10 +153,16 @@ impl Partition {
         // Union always attaches the greater root to the smaller. Resolve
         // all provisional IDs first, then reuse parent as a compact remap.
         for i in 1..self.parent.len() {
+            if i % 8192 == 0 && budget.is_some_and(|b| !b.can_afford_us(200)) {
+                return false;
+            }
             self.parent[i] = find_root(&mut self.parent, i as u32);
         }
         let mut count = 0usize;
         for i in 1..self.parent.len() {
+            if i % 8192 == 0 && budget.is_some_and(|b| !b.can_afford_us(200)) {
+                return false;
+            }
             let root = self.parent[i] as usize;
             self.parent[i] = if root == i {
                 count += 1;
@@ -165,8 +172,9 @@ impl Partition {
             };
         }
         self.regions.resize(count + 1, Component::default());
+        let mut rows = crate::scan::ScanBatch::linear(width);
         for (y, row) in self.labels.chunks_exact_mut(width).enumerate() {
-            if y % 16 == 0 && budget.is_some_and(|b| !b.can_afford_us(200)) {
+            if rows.starts_stripe() && budget.is_some_and(|b| !b.can_afford_us(200)) {
                 self.regions.clear();
                 return false;
             }

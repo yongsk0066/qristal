@@ -251,6 +251,21 @@ impl BlockLayout {
             (0, 0)
         }
     }
+    /// Interleaved symbol offsets, in the block's own data/parity order.
+    /// All blocks occupy the short data columns. Only long blocks have
+    /// the last, compacted column. Parity restarts at full width.
+    pub(crate) fn stream_indices(&self, block: usize) -> impl ExactSizeIterator<Item = usize> + '_ {
+        let (data, total) = self.block_spec(block);
+        (0..total).map(move |col| {
+            if col < self.group1.data_count {
+                col * self.total_blocks + block
+            } else if col < data {
+                col * self.total_blocks + (block - self.group1.blocks)
+            } else {
+                self.total_data_codewords + (col - data) * self.total_blocks + block
+            }
+        })
+    }
 }
 
 const fn bch_codeword(data: u32, parity_bits: u32, poly: u32) -> u32 {
@@ -377,9 +392,7 @@ fn alignment_radius(version: Version, row: usize, col: usize) -> Option<usize> {
             if dx > 2 {
                 continue;
             }
-            let overlaps_finder =
-                (cy <= 8 && cx <= 8) || (cy <= 8 && cx + 9 >= size) || (cy + 9 >= size && cx <= 8);
-            if !overlaps_finder {
+            if !overlaps_finder(size, cy, cx) {
                 return Some(dx.max(dy));
             }
         }
@@ -387,45 +400,87 @@ fn alignment_radius(version: Version, row: usize, col: usize) -> Option<usize> {
     None
 }
 
+// Coordinates are reflected around the outermost module at each corner.
+// A 7 × 7 bullseye and its white separator share this one template.
+#[inline]
+fn finder_bit(r: usize, c: usize) -> u8 {
+    u8::from(matches!(r.abs_diff(3).max(c.abs_diff(3)), 0 | 1 | 3))
+}
+
+pub(crate) fn visit_finders(n: usize, mut visit: impl FnMut(usize, usize, u8)) {
+    for r in 0..8 {
+        for c in 0..8 {
+            let bit = finder_bit(r, c);
+            visit(r, c, bit);
+            visit(r, n - 1 - c, bit);
+            visit(n - 1 - r, c, bit);
+        }
+    }
+}
+
+/// Visit each module with a value fixed by the version exactly once, in
+/// pattern order. The format, variable data, and remainder bits are excluded.
+/// Consumers that accumulate floating point scores in raster order should
+/// keep using [`fixed_function_bit`] in their original order.
+pub fn visit_fixed_function_bits(version: Version, mut visit: impl FnMut(usize, usize, u8)) {
+    let n = version.matrix_size();
+    visit_finders(n, &mut visit);
+    visit(n - 8, 8, 1);
+    for i in 8..n - 8 {
+        let bit = u8::from(i % 2 == 0);
+        visit(6, i, bit);
+        visit(i, 6, bit);
+    }
+    let centers = version.alignment_centers();
+    for &cy in centers {
+        let y = usize::from(cy);
+        for &cx in centers {
+            let x = usize::from(cx);
+            if overlaps_finder(n, y, x) {
+                continue;
+            }
+            // Centers are even. Along either timing line a 5×5 pattern
+            // agrees exactly with the alternating bits already emitted.
+            for r in y - 2..=y + 2 {
+                for c in x - 2..=x + 2 {
+                    if r != 6 && c != 6 {
+                        visit(r, c, u8::from(r.abs_diff(y).max(c.abs_diff(x)) != 1));
+                    }
+                }
+            }
+        }
+    }
+    if version.0 >= 7 {
+        let word = VERSION_WORDS[usize::from(version.0) - 7];
+        for i in 0..18 {
+            let (r, c) = (i / 3, n - 11 + i % 3);
+            let bit = ((word >> i) & 1) as u8;
+            visit(r, c, bit);
+            visit(c, r, bit);
+        }
+    }
+}
+
+#[inline]
+fn overlaps_finder(size: usize, cy: usize, cx: usize) -> bool {
+    (cy <= 8 && cx <= 8) || (cy <= 8 && cx + 9 >= size) || (cy + 9 >= size && cx <= 8)
+}
+
 /// Evaluates known ground-truth bit (`Some(1)` = dark, `Some(0)` = light, `None` = data/format)
 /// for fixed geometric function patterns (`finders`, `separators`, `timing`, `dark module`, `alignment`).
 pub fn fixed_function_bit(version: Version, row: usize, col: usize) -> Option<u8> {
     let size = version.matrix_size();
-    // Finders + separators
+    if row >= size || col >= size {
+        return None;
+    }
     if row < 8 && col < 8 {
-        if row == 7 || col == 7 {
-            return Some(0);
-        }
-        let dark = row == 0
-            || row == 6
-            || col == 0
-            || col == 6
-            || ((2..=4).contains(&row) && (2..=4).contains(&col));
-        return Some(u8::from(dark));
+        return Some(finder_bit(row, col));
     }
     if row < 8 && col + 8 >= size {
-        if row == 7 || col + 8 == size {
-            return Some(0);
-        }
-        let lc = col - (size - 7);
-        let dark = row == 0
-            || row == 6
-            || lc == 0
-            || lc == 6
-            || ((2..=4).contains(&row) && (2..=4).contains(&lc));
-        return Some(u8::from(dark));
+        return Some(finder_bit(row, size - 1 - col));
     }
     if row + 8 >= size && col < 8 {
-        if row + 8 == size || col == 7 {
-            return Some(0);
-        }
-        let lr = row - (size - 7);
-        let dark = lr == 0
-            || lr == 6
-            || col == 0
-            || col == 6
-            || ((2..=4).contains(&lr) && (2..=4).contains(&col));
-        return Some(u8::from(dark));
+        return Some(finder_bit(size - 1 - row, col));
     }
     // Dark module
     if row == size - 8 && col == 8 {
@@ -522,5 +577,44 @@ pub const fn character_count_bits(mode_nibble: u8, version: Version) -> usize {
         0b0100 => [8, 16, 16][tier],          // Byte
         0b1000 | 0b1101 => [8, 10, 12][tier], // Kanji / Hanzi
         _ => 0,
+    }
+}
+
+#[cfg(test)]
+mod fixed_pattern_tests {
+    use super::*;
+    use crate::decode::SoftGrid;
+
+    #[test]
+    fn sparse_support_is_the_scalar_predicate_once_for_every_version() {
+        for id in 1..=40 {
+            let v = Version::new(id).unwrap();
+            let n = v.matrix_size();
+            let mut got = alloc::vec![None; n*n];
+            visit_fixed_function_bits(v, |r, c, bit| {
+                assert!(r < n && c < n);
+                assert!(
+                    got[r * n + c].replace(bit).is_none(),
+                    "duplicate V{id} {r},{c}"
+                );
+            });
+            let mut count = (0, 0);
+            let llr = (0..n * n)
+                .map(|i| {
+                    let expected = fixed_function_bit(v, i / n, i % n);
+                    assert_eq!(got[i], expected, "V{id} offset {i}");
+                    let l: f32 = [-1., 1., 0., 0.2, -0.2, f32::NAN][i % 6];
+                    if let Some(bit) = expected {
+                        count.0 += usize::from(l.abs() > 0.2 && u8::from(l < 0.) == bit);
+                        count.1 += 1;
+                    }
+                    l
+                })
+                .collect();
+            assert_eq!(
+                SoftGrid::new(n, llr).unwrap().structure_match_ratio(0.2),
+                count
+            );
+        }
     }
 }

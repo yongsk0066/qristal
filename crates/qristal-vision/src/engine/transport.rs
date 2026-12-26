@@ -195,7 +195,7 @@ pub(super) fn offer(
     coverage: super::observation::Coverage,
     attempts: u8,
     dimensions: (usize, usize),
-    pose: &crate::geometry::ThreeFinderPose,
+    anchors: &[(u8, crate::geometry::FinderObs)],
 ) {
     if !progress.pattern_refinement {
         return;
@@ -205,12 +205,7 @@ pub(super) fn offer(
         route.offer = "primary";
         return;
     }
-    match coverage.independent_detail(
-        attempts,
-        dimensions,
-        [pose.tl, pose.tr, pose.bl],
-        View::Compact,
-    ) {
+    match coverage.independent_detail(attempts, dimensions, anchors, View::Compact) {
         Err(reason) => route.offer = reason,
         Ok(peer) => {
             progress.peer = Some(peer);
@@ -375,7 +370,7 @@ pub(super) fn fallback(
 pub(super) fn resume_phase(
     staged: &mut crate::lattice_transport::PhaseObservation,
     view: View,
-    pose: &crate::geometry::ThreeFinderPose,
+    pose: Option<&crate::geometry::ThreeFinderPose>,
     size: (usize, usize),
     budget: &BudgetTracker<'_>,
     pool: &impl ParallelPool,
@@ -412,8 +407,10 @@ pub(super) fn resume_phase(
         mut progress,
     } = use_metric(other, progress, metric, "phase", true, row);
     describe(&state, row);
-    let mut policy = History::new(pose, size.0, size.1);
-    progress.plan = policy.addresses(view, budget.remaining_us(), &state, row);
+    if let Some(pose) = pose {
+        let mut policy = History::new(pose, size.0, size.1);
+        progress.plan = policy.addresses(view, budget.remaining_us(), &state, row);
+    }
     progress.record = core::mem::take(row);
     crate::chart_atlas::prepare_probe(&state, &mut progress, view);
     Ok(GraphCheckpoint { state, progress })

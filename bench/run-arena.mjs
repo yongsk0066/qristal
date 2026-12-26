@@ -8,7 +8,7 @@
  * 2. Bit-Identical Canonical `RGBA8` Input Parity: every image is decoded ONCE with EXIF orientation
  *    into a `SharedArrayBuffer` (`RGBA8`), then evaluated by BOTH `@qristal/web` Wasm SIMD128 and
  *    `qristal` Native (`ImageView::rgba8`) over the exact same pixels.
- * 3. Zero-Copy Multi-Worker Wasm Pool + Zero-Temp-File In-Memory `QRB2` Native Pipe: eliminates
+ * 3. Shared-Input Multi-Worker Wasm Pool + Zero-Temp-File In-Memory `QRB2` Native Pipe: eliminates
  *    single-threaded Node main-thread bottlenecks and temporary `.qrb` disk I/O.
  * 4. Scenario-Derived Observation Completeness & Bipartite 4-Corner Polygon Grading via `qristal-bench grade`.
  */
@@ -22,6 +22,9 @@ import { basename, dirname, extname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { Worker } from 'node:worker_threads';
+
+import { deadlineReport } from './deadline.mjs';
+import { observationPlan } from './observation-plan.mjs';
 
 const BENCH_DIR = resolve(dirname(fileURLToPath(import.meta.url)));
 const BENCH_VERSION = JSON.parse(readFileSync(join(BENCH_DIR, 'package.json'), 'utf8')).version;
@@ -38,6 +41,7 @@ function parseArgs(argv) {
   }
   const opts = {
     adaptive: false,
+    rail: false,
     wasmFile: null,
     cacheDir: process.env.QRISTAL_BENCH_CACHE || null,
     outPath: join(BENCH_DIR, '.cache', 'reports', `v${BENCH_VERSION}-benchmark.json`),
@@ -52,6 +56,7 @@ function parseArgs(argv) {
       i += 1; // handled above ('regression' continues here)
     } else if (a === '--cache-dir') opts.cacheDir = resolve(argv[++i]);
     else if (a === '--adaptive-lattice') opts.adaptive = true;
+    else if (a === '--rail-observation') opts.rail = true;
     else if (a === '--wasm-file') opts.wasmFile = resolve(argv[++i]);
     else if (a === '--out') opts.outPath = resolve(argv[++i]);
     else if (a === '--workers') opts.workers = Math.max(1, Number(argv[++i]));
@@ -665,12 +670,12 @@ async function main() {
     'release',
     process.platform === 'win32' ? 'qristal-bench.exe' : 'qristal-bench',
   );
-  execFileSync('cargo', ['build', '--locked', '--manifest-path', join(BENCH_DIR, 'Cargo.toml'), '--release', ...(opts.adaptive ? ['--features', 'qristal-bench/adaptive-lattice'] : [])], {
+  execFileSync('cargo', ['build', '--locked', '--manifest-path', join(BENCH_DIR, 'Cargo.toml'), '--release', ...observationPlan(opts).cargo], {
     stdio: 'inherit',
   });
 
   const observationPolicy = execFileSync(benchBin, ['observation-policy'], { encoding: 'utf8' }).trim().toLowerCase();
-  if (observationPolicy !== (opts.adaptive ? 'adaptive' : 'analytic')) {
+  if (observationPolicy !== observationPlan(opts).expected) {
     throw new Error('Requested policy differs from qristal-bench. Rebuild with matching features.');
   }
   const lock = JSON.parse(readFileSync(join(BENCH_DIR, 'datasets.lock.json'), 'utf8'));
@@ -708,7 +713,8 @@ async function main() {
   );
 
   // Start `N`-worker `@qristal/web` Wasm SIMD128 pool & `N`-worker sharded `qristal-bench stream-rgba` daemon pools
-  const wasmPool = new WasmWorkerPool(opts.workers, { file: opts.wasmFile, expected: observationPolicy });
+  const file = opts.wasmFile ?? (opts.rail ? join(BENCH_DIR, 'target/rail-observation.wasm') : null);
+  const wasmPool = new WasmWorkerPool(opts.workers, { file, expected: observationPolicy });
   await wasmPool.readyPromise;
   const nativeOff = new NativeStreamDaemonPool(benchBin, 0, opts.workers);
   const native42 = new NativeStreamDaemonPool(benchBin, 42, opts.workers);
@@ -789,7 +795,7 @@ async function main() {
       frames.push(...decoded);
     }
 
-    // Phase 1 (Contention-Free): N-worker `@qristal/web` Wasm SIMD128 evaluation over zero-copy SharedArrayBuffer
+    // Phase 1 uses the same shared RGBA pixels. Each worker stages a copy in Wasm.
     const wasmResults = await Promise.all(frames.map((f) => wasmPool.decodeSharedFrame(f)));
     for (const wr of wasmResults) {
       engineObs['qristal-wasm-offline'].push({
@@ -801,6 +807,7 @@ async function main() {
       engineObs['qristal-wasm-42ms'].push({
         id: wr.id,
         ms: wr.rt42.ms,
+        callMs: wr.rt42.callMs,
         isolatedMs: null,
         symbols: wr.rt42.symbols,
       });
@@ -831,6 +838,7 @@ async function main() {
   const tmpId = `${process.pid}-${Date.now()}`;
   const tmpManifestPath = join(tmpdir(), `qristal-manifest-${tmpId}.json`);
   const tmpInputsPath = join(tmpdir(), `qristal-inputs-${tmpId}.json`);
+  const timePaths = { inputs: tmpInputsPath + '.timed', out: tmpInputsPath + '.timed-grade' };
   const tmpGradeOutPath = join(tmpdir(), `qristal-grade-${tmpId}.json`);
   const tmpAblationPath = join(tmpdir(), `qristal-ablation-${tmpId}.json`);
 
@@ -865,6 +873,13 @@ async function main() {
 
     const graded = JSON.parse(readFileSync(tmpGradeOutPath, 'utf8'));
     const ablation = JSON.parse(readFileSync(tmpAblationPath, 'utf8'));
+    const deadline = deadlineReport(engineObs, (engines) => {
+      writeFileSync(timePaths.inputs, JSON.stringify({ engines }));
+      execFileSync(benchBin, [
+        'grade', '--manifest', tmpManifestPath, '--inputs', timePaths.inputs, '--out', timePaths.out,
+      ]);
+      return JSON.parse(readFileSync(timePaths.out, 'utf8'));
+    });
     const wallSeconds = Math.round(((performance.now() - t0) / 1000) * 100) / 100;
 
     const finalReport = {
@@ -880,6 +895,7 @@ async function main() {
       ratchetPassed: graded.ratchetPassed,
       ablation: ablation.profiles,
       factorizedPdeAblation: ablation.factorizedPdeAblation,
+      deadline,
       engines: graded.engines,
     };
 
@@ -904,7 +920,7 @@ async function main() {
       );
     }
   } finally {
-    for (const p of [tmpManifestPath, tmpInputsPath, tmpGradeOutPath, tmpAblationPath]) {
+    for (const p of [tmpManifestPath, tmpInputsPath, tmpGradeOutPath, tmpAblationPath, timePaths.inputs, timePaths.out]) {
       if (existsSync(p)) unlinkSync(p);
     }
   }

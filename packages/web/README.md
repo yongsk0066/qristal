@@ -1,6 +1,8 @@
 # @qristal/web
 
-The 0.5.0 Web SDK runs the five-stage QR engine in a SIMD128 WebAssembly module. The ESM package includes TypeScript declarations and a default Analytic binary. No runtime npm dependencies are required. Use a SIMD-capable browser or Node.js 18 or later. The source tests use Node.js 24.
+The 0.6.0 Web SDK runs the five-stage QR engine in a SIMD128 WebAssembly module. The ESM package includes TypeScript declarations and a default Analytic binary. No runtime npm dependencies are required. Use a SIMD-capable browser or Node.js 18 or later. The source tests use Node.js 24.
+
+Download `qristal-v0.6.0-web.tgz` from the [GitHub release](https://github.com/yongsk0066/qristal/releases/tag/v0.6.0), check the corresponding entry in `SHA256SUMS.txt` and run `npm install ./qristal-v0.6.0-web.tgz`. Use the separate `qristal-v0.6.0-web-adaptive.wasm` asset with a custom loader to opt into the fitted policy.
 
 ## Round trip
 
@@ -36,6 +38,7 @@ console.log(engine.observationPolicy, result.searchStatus, result.symbols[0]?.te
 Use `decodeRgba(imageData.data, imageData.width, imageData.height, options)` for packed RGBA8. `decodeGray` expects one byte per pixel with no row padding. `encode` accepts a string or `Uint8Array`. An optional `QristalWebGpuPreprocessor` is exported by `@qristal/web/webgpu` for luma conversion.
 
 - `deadlineMs` defaults to 0, a bounded offline search. Use 16 or 42 to request a cooperative camera budget. The call is synchronous and may overrun. Run camera decoding in a worker to keep the UI responsive. `requestAbort()` sets a cooperative flag that the next decode clears. A callback on the same event loop cannot interrupt the active call.
+- With the bundled module, a positive deadline charges input preparation and the pixel copy once. `result.timings.totalUs` covers the core only. Use `performance.now()` around the call to include the copy and parsing of results. The wrapper falls back to the original decode-only clock if a custom module lacks `qristal_decode_staged`. Applications calling `qristal_decode` directly retain that original behavior.
 - `maxSymbols` defaults to 1. `result.searchStatus` is `complete`, `budgetLimited`, `deadlineReached` or `cancelled`. Check `symbols` independently. A normal return can include an early success.
 - `withTrace` defaults to false. Inspect `result.trace?.sampling` and `transposed` for the winning sampler. The optional `moduleCenters` data pairs unrotated x/y pixels with `softLlr` in decoder order. A missing center array has length zero. Direct sampling can skip the rectified image. A non-null `chart` reports ranks, shifts and retained and verified join counts.
 - The [Web reader](src/wire.ts) accepts QRS1 revisions 0 and 1. Native QRT2 recovery records require the Android or native API. Preserve raw bytes when text conversion might change payload semantics.

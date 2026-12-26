@@ -14,7 +14,21 @@ class SamplingTest {
         assertEquals(RasterUse.DIRECT, rasterUse("GLOBAL", "roi", true))
     }
 
+    @Test fun thresholdSourceDoesNotIdentifyTheSamplingMode() {
+        assertEquals("파인더 3점 보완 · 낮은 밝기 임계값", observationTitle("pose-graph-interior"))
+        assertEquals("파인더 3점 보완 · 높은 밝기 임계값", observationTitle("pose-graph-envelope"))
+        for (channel in listOf("pose-graph-interior", "pose-graph-envelope")) {
+            assertEquals(RasterUse.UNKNOWN, rasterUse("", channel, false))
+            assertEquals(RasterUse.DIRECT, rasterUse("DIRECT", channel, false))
+            assertEquals(RasterUse.INPUT, rasterUse("RECTIFIED", channel, false))
+        }
+    }
+
     @Test fun distinguishDetectorTargetFromActualSamplerInput() {
+        assertEquals("정류 좌표계 표본", samplerTitle("RECTIFIED"))
+        assertEquals("전체 영상 미기록", rectifiedTitle(0))
+        assertEquals("전체 영상 미기록", rectifiedTitle(8193))
+        assertEquals("246 × 246 px", rectifiedTitle(246))
         assertEquals("관측 목표 13 px/모듈 · 학습 신뢰도 · 불확실한 점 제외",
             observationTitle("lattice-learned-medium-sparse"))
         assertEquals("원본 파인더 재측정 · 트리 주소", observationTitle("lattice-refined-tree"))

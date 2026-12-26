@@ -7,9 +7,12 @@ import android.os.Process
 import androidx.test.platform.app.InstrumentationRegistry
 import dev.qristal.android.DecodeOptions
 import dev.qristal.android.QristalEngine
+import dev.qristal.android.RecoveryTrace
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assume.assumeTrue
 import org.junit.Test
+import java.io.BufferedWriter
 import java.io.File
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
@@ -67,6 +70,8 @@ class RecoveryReplayTest {
         fun create(): QristalEngine = factory?.newInstance(128 * 1024, choice) ?: QristalEngine()
         val rows = checked(args.getString("set", "all") + ".tsv").readLines().map { it.split('\t') }
         require(rows.any { it.getOrNull(5) != "?" })
+        val logActions = args.getString("recoveryEvents") == "1"
+        require(!logActions || recovery)
         val paced = args.getString("paced") == "1"
         val direct = args.getString("direct") == "1"
         val padding = args.getString("padding", "0").toInt()
@@ -86,7 +91,11 @@ class RecoveryReplayTest {
         var engine: QristalEngine? = null
         var last = ""
         var frame = byteArrayOf()
+        var actions: BufferedWriter? = null
         try {
+            // Keep the same QRT2 fields as live capture, including misses.
+            // Logging between calls affects load. Run timing comparisons separately.
+            if (logActions) actions = File(root, "actions.jsonl").bufferedWriter()
             File(root, "result.tsv").bufferedWriter().use { out ->
                 out.appendLine("key\thit\twrong\tchannel\telapsed_us\tqr\tllr_crc\tcenter_crc\tengine_us\tstatus\tcpu_us\tprocess_ms\tthermal\tenergy_nwh\tcurrent_ua\twire\tpopulation\tpace_delta_us\tinput\tstride\toffset")
                 for (row in rows) {
@@ -161,6 +170,13 @@ class RecoveryReplayTest {
                         require(requireNotNull(snap).wireRevision == 2)
                         val receipt = requireNotNull(snap.javaClass.getMethod("getRecovery").invoke(snap))
                         receipt.javaClass.getMethod("validate").invoke(receipt)
+                        actions?.appendLine(
+                            JSONObject().put("key", row[0]).put("deadlineMs", duration)
+                                .put("sdkWallUs", wall).put("engineUs", result.timings.totalUs)
+                                .put("status", result.searchStatus.toString())
+                                .put("hit", result.symbols.size).put("wrong", bad)
+                                .put("recovery", (receipt as RecoveryTrace).metrics()).toString()
+                        )
                     }
                     val thermal = if (android.os.Build.VERSION.SDK_INT >= 29) pm.currentThermalStatus else -1
                     out.appendLine(listOf(
@@ -176,6 +192,7 @@ class RecoveryReplayTest {
         } finally {
             engine?.close()
             data.values.forEach { it.close() }
+            actions?.close()
         }
         assertEquals(0, wrong)
     }

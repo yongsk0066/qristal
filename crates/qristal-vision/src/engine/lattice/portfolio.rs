@@ -2,31 +2,41 @@
 //! in this call. After a yield only registered geometry and decisions
 //! survive. The verifier reads from the current optical plane.
 use super::*;
-/// Two camera scales already competed. A third pass with just a change of
-/// anchors at native scale is correlated with the retained native graph.
-/// Give integer repair its turn when that graph has a supported read and
-/// its edge conflicts are below the metric-remeasurement threshold.
-/// Do not mark an unacquired view as visited.
-fn repair_before_reanchoring(
-    incumbent: Option<(View, u64)>,
+
+fn choice_us(detail: RungContext<'_>, elapsed: u64, remaining: u64) -> u64 {
+    detail.dispatch.map_or(remaining, |d| {
+        d.offer.choice_us(elapsed, remaining, d.preparation_us)
+    })
+}
+
+/// After two independent acquisition attempts, price the next
+/// speculative pass together with repair on the retained graph. A
+/// transferred reservation and a displaced first view take precedence.
+/// Skipping the acquisition claims neither a scale nor a failed read.
+fn repair_before_acquisition(
+    incumbent_us: Option<u64>,
     candidate: View,
     remaining_us: u64,
 ) -> bool {
-    let Some((previous, probe_us)) = incumbent else {
+    let Some(probe_us) = incumbent_us else {
         return false;
     };
-    if !matches!(
-        (previous, candidate),
-        (View::Refined, View::Native) | (View::Native, View::Refined)
-    ) {
-        return false;
-    }
-    // Price the alternative anchor and the continuation on the measured
-    // graph. Use one observed probe per remaining family (address repair,
-    // surface fit, optical read and verification together). This is an
-    // admission estimate, never a hard upper bound.
+    // As for a same-scale reanchor, one probe per remaining family
+    // (integer address repair, surface fit, optical read + verification).
+    // A soft estimate, not a verifier grant or deadline guarantee.
     let reserve = probe_us.saturating_mul(3);
     remaining_us < reserve.saturating_add(candidate.admission_us().max(probe_us))
+}
+
+fn supported_repair(r: &qristal_trace::DecisionRecord) -> Option<u64> {
+    // Use the same dispute boundary as metric remeasurement. A high
+    // agreement alone cannot support an unfinished or unobserved read.
+    (r.status == qristal_trace::DecisionStatus::NoResult
+        && r.reads > 0
+        && r.edges > 0
+        && r.support.is_some_and(|v| v >= 0.70)
+        && u64::from(r.disagreements) * 6 <= u64::from(r.edges))
+    .then_some(r.elapsed_us)
 }
 
 /// Try complementary measurements before spending the remaining budget on
@@ -36,9 +46,10 @@ pub(super) fn observe_lattice_views<P: ParallelPool>(
     gray: &[u8],
     width: usize,
     height: usize,
-    pose: &ThreeFinderPose,
+    measured: anchors::Anchors,
+    triple: Option<&ThreeFinderPose>,
     policy: LatticePolicy,
-    detail: TraceDetail,
+    detail: RungContext<'_>,
     budget: &BudgetTracker<'_>,
     pool: &P,
     checkpoint: &mut Option<LatticeCheckpoint>,
@@ -51,30 +62,38 @@ pub(super) fn observe_lattice_views<P: ParallelPool>(
         Some(LatticeCheckpoint::Observe(saved)) => *saved,
         _ => observation::Coverage::default(),
     };
+    #[cfg(feature = "observation-study")]
+    if triple.is_none() {
+        if let Some(s) = detail.study {
+            coverage.scales.window = s.settings.pair_window;
+        }
+    }
     let continuing = coverage.can_continue();
     #[cfg(feature = "learned-lattice")]
     let mut due: Option<observation::Peer> = None;
     let mut graphs = transport::Frontier::default();
-    graphs.bind(detail.dispatch);
-    let issued = detail.dispatch.filter(|_| sink.is_some());
+    graphs.bind(detail.dispatch.copied());
+    let issued = detail.dispatch.copied().filter(|_| sink.is_some());
     let capture = sink.as_deref().is_some_and(|t| t.wants_geometry());
     let metric_detail = sink.as_deref().is_some_and(|t| t.wants_metric_detail());
     let initial = budget.remaining_us();
-    let reference = observation::order(pose, initial);
+    let reference = measured.order(triple, initial);
     #[cfg(feature = "learned-lattice")]
-    let mut policy_state = policy
-        .adaptive()
-        .then(|| observation::decision::History::new(pose, width, height));
+    let mut policy_state = triple
+        .filter(|_| policy.adaptive())
+        .map(|p| observation::decision::History::new(p, width, height));
 
     let mut attempts = 0;
     let mut count = 0;
-    let mut supported_native = None;
+    let mut repair_us = None;
     let mut conflict: Option<f32> = None;
     let mut origin: Option<f32> = None;
     let mut support: Option<f32> = None;
+    let mut original: Option<View> = None;
     while attempts < 3 && graphs.capacity() && budget.has_time_budget() {
         let remaining = budget.remaining_us();
         let started = budget.elapsed_us();
+        let choice = choice_us(detail, started, remaining);
         let mut record = DecisionRecord {
             step: graphs.start(issued, budget, "detector"),
             phase: "probe",
@@ -89,13 +108,15 @@ pub(super) fn observe_lattice_views<P: ParallelPool>(
             ..Default::default()
         };
         #[cfg(feature = "learned-lattice")]
-        let priority = policy_state
+        let selection = policy_state
             .as_mut()
-            .and_then(|h| h.acquisition(remaining, &mut record));
+            .and_then(|h| h.acquisition(choice, &mut record));
+        #[cfg(feature = "learned-lattice")]
+        let priority = selection.as_ref().map(|s| s.view);
         #[cfg(not(feature = "learned-lattice"))]
         let priority: Option<View> = None;
         let ranked = if policy.adaptive() {
-            observation::order(pose, remaining)
+            measured.order(triple, choice)
         } else {
             reference
         };
@@ -111,20 +132,26 @@ pub(super) fn observe_lattice_views<P: ParallelPool>(
         let requested_peer = due.take();
         #[cfg(feature = "learned-lattice")]
         let priority = requested_peer.map(|p| p.view).or(priority);
+        let restored = original.take();
+        let priority = restored.or(priority);
         let mut options = priority
             .into_iter()
             .chain(ranked)
             .chain(observation::VIEWS.into_iter().filter(|_| policy.adaptive()));
+        let contest = restored.is_none() && graphs.has_work() && policy.adaptive();
+        #[cfg(feature = "learned-lattice")]
+        let contest = contest && requested_peer.is_none();
         let Some(view) = options.find(|v| {
             !coverage.includes(*v)
+                && (!contest || choice >= v.admission_us())
                 && (coverage.views == 0 || budget.can_afford_us(v.admission_us()))
         }) else {
             break;
         };
         if attempts >= 2
             && count > 1
-            && policy.adaptive()
-            && repair_before_reanchoring(supported_native, view, remaining)
+            && contest
+            && repair_before_acquisition(repair_us, view, choice)
         {
             break;
         }
@@ -144,12 +171,9 @@ pub(super) fn observe_lattice_views<P: ParallelPool>(
                 route.transfer = "expired";
             }
         }
-        let mut anchors = [(0, pose.tl), (1, pose.tr), (2, pose.bl)];
+        let mut anchors = measured;
         if view == View::Refined {
-            for (_, finder) in &mut anchors {
-                *finder =
-                    crate::arena_pyramid::refine_coarse_finder_on_l0(*finder, gray, width, height);
-            }
+            anchors.refine(gray, width, height);
         }
         let before = coverage;
         coverage.begin(view);
@@ -158,14 +182,14 @@ pub(super) fn observe_lattice_views<P: ParallelPool>(
             gray,
             width,
             height,
-            &anchors,
+            anchors.measured(),
             budget,
             view.target(),
             &mut coverage.scales,
         );
         budget.completed("prepare", view.name(), 0);
         record.prepare_us = budget.elapsed_us().saturating_sub(started);
-        let mut done = |status: Status, mut r: DecisionRecord| {
+        let mut done = |budget: &BudgetTracker<'_>, status: Status, mut r: DecisionRecord| {
             r.status = if !budget.can_afford_us(350)
                 && matches!(status, Status::NoResult | Status::Unavailable)
             {
@@ -187,6 +211,7 @@ pub(super) fn observe_lattice_views<P: ParallelPool>(
         let Some(filtered) = filtered else {
             let duplicate = coverage.scales.duplicate();
             let r = done(
+                budget,
                 if duplicate {
                     Status::Duplicate
                 } else {
@@ -213,7 +238,17 @@ pub(super) fn observe_lattice_views<P: ParallelPool>(
         if let Some(s) = record.step.as_mut() {
             s.scale_eighths = filtered.scale_eighths();
         }
-        let observation = filtered.detect(budget, pool, policy.adaptive());
+        let detect = || filtered.detect(budget, pool, policy.adaptive());
+        #[cfg(feature = "observation-study")]
+        let observation = match detail
+            .study
+            .filter(|s| triple.is_none() && (s.settings.share || s.settings.record))
+        {
+            Some(s) => filtered.detect_pair(s, budget, pool, policy.adaptive()),
+            None => detect(),
+        };
+        #[cfg(not(feature = "observation-study"))]
+        let observation = detect();
         budget.completed("sites", view.name(), 0);
         record.sites_us = budget.elapsed_us().saturating_sub(started);
         let mut stalled = None;
@@ -265,7 +300,7 @@ pub(super) fn observe_lattice_views<P: ParallelPool>(
                     _ if no_sites => Status::NoSites,
                     _ => Status::NoGraph,
                 };
-                let r = done(status, record);
+                let r = done(budget, status, record);
                 if r.status == Status::Interrupted {
                     #[cfg(feature = "learned-lattice")]
                     if let Some(stage) = phase {
@@ -276,7 +311,12 @@ pub(super) fn observe_lattice_views<P: ParallelPool>(
                         coverage = before.interrupted(view).unwrap_or(coverage);
                     } else if !graphs.has_work() {
                         *checkpoint = Some(match stalled {
-                            Some(sites) => LatticeCheckpoint::Sites(sites, Some(view), coverage),
+                            Some(sites) => LatticeCheckpoint::Sites(
+                                sites,
+                                filtered.scale_eighths(),
+                                Some(view),
+                                coverage,
+                            ),
                             None => LatticeCheckpoint::Filtered(filtered, Some(view), coverage),
                         });
                     } else {
@@ -292,6 +332,30 @@ pub(super) fn observe_lattice_views<P: ParallelPool>(
                 }
                 continue;
             }
+        };
+        // A full buffer alone need not indicate a poor scale. Keep a
+        // coherent graph's full probe. For a saturated, disputed graph,
+        // reserve the displaced acquisition before fit and verification.
+        #[cfg(feature = "learned-lattice")]
+        let scoped;
+        #[cfg(feature = "learned-lattice")]
+        let budget = if let Some((backup, reserve)) = selection
+            .filter(|s| before.views == 0 && s.view == view)
+            .and_then(|s| {
+                s.backup(
+                    points.len(),
+                    primary.state.tree_conflicts,
+                    primary.state.edges.len(),
+                )
+            }) {
+            original = Some(backup);
+            scoped = budget.reserving(reserve);
+            if let Some(step) = record.step.as_mut() {
+                step.limit_us = scoped.limit_elapsed_us();
+            }
+            &scoped
+        } else {
+            budget
         };
         #[cfg(feature = "learned-lattice")]
         let sibling = (attempts == 1 && policy.adaptive()).then_some(points);
@@ -327,7 +391,7 @@ pub(super) fn observe_lattice_views<P: ParallelPool>(
                 coverage,
                 attempts,
                 (width, height),
-                pose,
+                measured.measured(),
             );
             progress.record = record;
             let hit = crate::chart_atlas::probe_view(
@@ -378,7 +442,11 @@ pub(super) fn observe_lattice_views<P: ParallelPool>(
                     )
                 });
                 offer.and_then(|mut bid| {
-                    let (action, forecast) = bid.admit(budget.remaining_us());
+                    let (action, forecast) = bid.admit(choice_us(
+                        detail,
+                        budget.elapsed_us(),
+                        budget.remaining_us(),
+                    ));
                     if let Some(metric) = &mut progress.record.metric {
                         metric.forecast = forecast;
                     }
@@ -403,7 +471,7 @@ pub(super) fn observe_lattice_views<P: ParallelPool>(
             } else {
                 None
             };
-            let r = done(status, core::mem::take(&mut progress.record));
+            let r = done(budget, status, core::mem::take(&mut progress.record));
             if hit.is_some() {
                 if capture {
                     *rings = Some(graph.finder_rings.clone());
@@ -416,15 +484,6 @@ pub(super) fn observe_lattice_views<P: ParallelPool>(
                     h.complete(view, &r);
                 }
             }
-            if !fallback
-                && matches!(view, View::Native | View::Refined)
-                && r.status == Status::NoResult
-                && r.reads > 0
-                && r.support.is_some_and(|v| v >= 0.70)
-                && u64::from(r.disagreements) * 6 <= u64::from(r.edges)
-            {
-                supported_native = Some((view, r.elapsed_us));
-            }
             count += 1;
             let c = r.disagreements as f32 / (r.edges.max(1) as f32);
             conflict = Some(conflict.map_or(c, |v| v.min(c)));
@@ -435,10 +494,14 @@ pub(super) fn observe_lattice_views<P: ParallelPool>(
                 support = Some(support.map_or(s, |x| x.max(s)));
             }
             let pending = progress.pending_probe();
-            graphs.retain(Box::new(GraphCheckpoint {
+            if graphs.retain(Box::new(GraphCheckpoint {
                 state: graph,
                 progress,
-            }));
+            })) {
+                // A new owner always invalidates the old estimate. A
+                // same-sites refit does not measure acquisition cost.
+                repair_us = if fallback { None } else { supported_repair(&r) };
+            }
             let next = |phase| DecisionRecord {
                 step: graphs
                     .start(
@@ -536,7 +599,7 @@ pub(super) fn observe_lattice_views<P: ParallelPool>(
                             }
                             _ => Status::NoGraph,
                         };
-                        done(status, record);
+                        done(budget, status, record);
                     }
                 }
             }
@@ -545,7 +608,7 @@ pub(super) fn observe_lattice_views<P: ParallelPool>(
         // A partially completed projection owns the continuation.
         // Do not let a later, cheaper view evict that cursor.
         #[cfg(feature = "learned-lattice")]
-        if due.is_none() && graphs.paused() > 0 {
+        if due.is_none() && original.is_none() && graphs.paused() > 0 {
             break;
         }
     }
@@ -576,7 +639,7 @@ pub(super) fn resume_metric<P: ParallelPool>(
     graphs: &mut transport::Frontier,
     sensor_scale: SensorScale,
     sink: &mut Option<&mut dyn TraceSink>,
-    detail: TraceDetail,
+    detail: RungContext<'_>,
 ) -> Option<(
     crate::chart_atlas::LatticeChartDecodeHit,
     Option<Vec<crate::lattice_transport::FinderAnchorRings>>,
@@ -592,7 +655,11 @@ pub(super) fn resume_metric<P: ParallelPool>(
         return None;
     }
     use crate::lattice_transport::observation::decision::Admission;
-    let (decision, forecast) = request.admit(budget.remaining_us());
+    let (decision, forecast) = request.admit(choice_us(
+        detail,
+        budget.elapsed_us(),
+        budget.remaining_us(),
+    ));
     if matches!(decision, Admission::Held) {
         return None;
     }
@@ -600,7 +667,7 @@ pub(super) fn resume_metric<P: ParallelPool>(
     let mut record = DecisionRecord {
         step: graphs
             .start(
-                detail.dispatch.filter(|_| sink.is_some()),
+                detail.dispatch.copied().filter(|_| sink.is_some()),
                 budget,
                 "remeasure",
             )
@@ -691,17 +758,48 @@ mod repair_tests {
     use super::*;
 
     #[test]
-    fn finishing_a_supported_graph_competes_only_with_repeated_camera_scale() {
+    fn a_new_scale_and_a_reanchor_compete_for_the_same_remaining_time() {
         use View::*;
-        let supported = Some((Refined, 6_000));
-        assert!(repair_before_reanchoring(supported, Native, 23_999));
-        assert!(!repair_before_reanchoring(supported, Native, 24_000));
-        assert!(!repair_before_reanchoring(
-            Some((Refined, 2_000)),
-            Native,
-            26_000
-        ));
-        assert!(!repair_before_reanchoring(supported, Compact, 12_000));
-        assert!(!repair_before_reanchoring(None, Native, 9_000));
+        for (candidate, threshold) in [
+            (Native, 24000),
+            (Refined, 24000),
+            (Compact, 24500),
+            (Medium, 27000),
+            (Detail, 27000),
+        ] {
+            assert!(repair_before_acquisition(
+                Some(6000),
+                candidate,
+                threshold - 1
+            ));
+            assert!(!repair_before_acquisition(Some(6000), candidate, threshold));
+            assert!(!repair_before_acquisition(None, candidate, 0));
+        }
+        assert!(!repair_before_acquisition(Some(2000), Native, 26000));
+    }
+
+    #[test]
+    fn only_a_supported_completed_read_can_defer_an_independent_observation() {
+        use qristal_trace::{DecisionRecord, DecisionStatus as Status};
+        let mut r = DecisionRecord {
+            status: Status::Interrupted,
+            reads: 1,
+            edges: 60,
+            disagreements: 10,
+            elapsed_us: 2400,
+            support: Some(0.70),
+            ..Default::default()
+        };
+        assert_eq!(supported_repair(&r), None);
+        r.status = Status::NoResult;
+        assert_eq!(supported_repair(&r), Some(2400));
+        r.disagreements += 1;
+        assert_eq!(supported_repair(&r), None);
+        r.disagreements = 0;
+        r.reads = 0;
+        assert_eq!(supported_repair(&r), None);
+        r.reads = 1;
+        r.support = None;
+        assert_eq!(supported_repair(&r), None);
     }
 }

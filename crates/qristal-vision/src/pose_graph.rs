@@ -1,14 +1,11 @@
-/// Stage II Unified `k`-Finder Pose-Clique Graph (`k in {3, 2, 1}`) & Single-Pass Multi-QR Packer.
-///
-/// Unifies:
-/// 1. Multi-plane landmark pooling (`1x` raw, `1x` Retinex, `0.5x` scale-space, Wiener-deblurred,
-///    and inverted-polarity `!binary`) in a single resident Rust pass (`< 1.8 ms`).
-/// 2. Vertex-disjoint `k = 3` right-angle / projective clique packing for `O(1)` Multi-QR
-///    (including mixed normal + inverted symbols on the same frame!).
-/// 3. `k = 2` surviving-pair 8-DoF homography + BCH(15,5) verification.
-/// 4. `k = 1` surviving single-finder (`12` subpixel concentric corners + Bragg lattice +
-///    timing-spine continuation + `5x5` alignment anchor + `< 2us` BCH(15,5) format lock).
+//! Multi-scale finder observations and ordered pose proposals.
+//! Triangles claim disjoint finders in multi-symbol mode. Remaining
+//! pair and single-finder hypotheses use the unclaimed observations.
 use std::cell::RefCell;
+
+use crate::geometry::inside_radius;
+mod packing;
+use packing::{Neighborhoods, Packing, Separations, Trio};
 
 // Exact 32 ISO/IEC 18004 unmasked 15-bit BCH(15,5) format codewords (`data << 10 | bch`).
 const FORMAT_UNMASKED_WORDS: [u16; 32] = [
@@ -1162,12 +1159,12 @@ fn refine_extrapolated_homography(
 
 mod alignment;
 
-/// An auxiliary dark level set for compressed rings. Downsampling can
-/// fuse the black core with its surround across a subpixel white strip.
-/// At full scale a dark fraction above two thirds still separates them
-/// in the two-level, linear pixel-mixture model. This is a proposal only.
-/// The luma used by the QR decoder and its adaptive thresholds never change.
-fn interior_cut(gray: &[u8]) -> Option<u8> {
+/// Two level sets of the same native luma, used only to propose finder
+/// observations. In a two-tone mixture g = high - ink * (high - low),
+/// the dark core separates mixed white gaps. Its outer support can also
+/// bridge a black border broken by exposure blur. These are proposal
+/// thresholds, not calibrated estimates of ink or new decoder evidence.
+fn finder_levels(gray: &[u8]) -> Option<[u8; 2]> {
     let mut histogram = [0usize; 256];
     let mut samples = 0;
     for &g in gray.iter().step_by(31) {
@@ -1191,7 +1188,35 @@ fn interior_cut(gray: &[u8]) -> Option<u8> {
     let trim = samples / 15;
     let lo = quantile(trim);
     let hi = quantile(samples - 1 - trim);
-    (hi > lo + 44).then_some((lo + (hi - lo) / 3) as u8)
+    let span = hi.checked_sub(lo)?;
+    (span > 44).then_some([(lo + span / 3) as u8, (lo + 5 * span / 6) as u8])
+}
+
+/// Threshold support of an independent completion. A real contour from
+/// a second threshold is still one radiometric observation, even when
+/// it supplies more than one missing corner.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CompletionCut {
+    Interior,
+    Envelope,
+}
+
+impl CompletionCut {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Interior => "pose-graph-interior",
+            Self::Envelope => "pose-graph-envelope",
+        }
+    }
+}
+
+/// An outline admits mixed pixels and can move a run center enough
+/// to change the estimated version. It may seed an independent read,
+/// but only the dark core may refine the shared native graph.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum CompletionScope {
+    Proposal,
+    Native,
 }
 
 impl PoseGraphState {
@@ -1204,19 +1229,41 @@ impl PoseGraphState {
         });
     }
 
-    /// Complete a measured pair once per generation. At least two outer
-    /// rings provide a frame for the third. With less support, let normal
-    /// full resolution sensing go first. A level set with no new quad
-    /// must not change existing scores or masquerade as a new observation.
-    pub(crate) fn complete_pair(
+    /// Return an independent proposal. A detector may snap a run to a quad
+    /// and re-score nearby nodes during a threshold pass. Mixing those
+    /// changes into the octave cache would bias a later native observation.
+    /// Within the proposal, retain a level only when it adds measured quads.
+    pub(crate) fn propose_completion(
         &mut self,
         gray: &[u8],
         generation: u64,
-        fine: bool,
         budget: Option<&qristal_hal::BudgetTracker<'_>>,
-    ) -> bool {
+    ) -> Option<(CompletionCut, Vec<FinderNode>)> {
+        self.complete_pair(gray, generation, CompletionScope::Proposal, budget)
+    }
+
+    fn refine_native(
+        &mut self,
+        gray: &[u8],
+        generation: u64,
+        budget: Option<&qristal_hal::BudgetTracker<'_>>,
+    ) {
+        if let Some((_, nodes)) =
+            self.complete_pair(gray, generation, CompletionScope::Native, budget)
+        {
+            self.nodes = nodes;
+        }
+    }
+
+    fn complete_pair(
+        &mut self,
+        gray: &[u8],
+        generation: u64,
+        scope: CompletionScope,
+        budget: Option<&qristal_hal::BudgetTracker<'_>>,
+    ) -> Option<(CompletionCut, Vec<FinderNode>)> {
         if self.harvested_interior || self.cached_generation != generation || self.nodes.len() < 2 {
-            return false;
+            return None;
         }
         let count = |list: &[FinderNode]| {
             list.iter()
@@ -1224,35 +1271,60 @@ impl PoseGraphState {
                 .take(3)
                 .count()
         };
-        let have = count(&self.nodes);
-        if have == 0 || have == 3 || !fine && have < 2 {
-            return false;
+        let mut have = count(&self.nodes);
+        if have == 0 || have == 3 {
+            return None;
+        }
+        // A single coarse quad can accompany multiple broken rings.
+        // Avoid a full-resolution pass on isolated small components.
+        let weak = scope == CompletionScope::Proposal && have == 1;
+        if weak
+            && !self
+                .nodes
+                .iter()
+                .any(|n| n.polarity == 0 && n.has_quad && n.size >= 7. * 2.6)
+        {
+            return None;
         }
         let (width, height) = (self.cached_width, self.cached_height);
         let pixels = width.saturating_mul(height);
-        if gray.len() < pixels
-            || budget.is_some_and(|b| !b.can_afford_us(4500 + (pixels / 100) as u64))
-        {
-            return false;
+        let admitted = || budget.is_none_or(|b| b.can_afford_us(4500 + (pixels / 100) as u64));
+        if gray.len() < pixels || !admitted() {
+            return None;
         }
+        let gray = &gray[..pixels];
+        let [inner, outer] = finder_levels(gray)?;
         self.harvested_interior = true;
-        let Some(cut) = interior_cut(&gray[..pixels]) else {
-            return false;
-        };
+        let mut result: Option<(CompletionCut, Self)> = None;
         let mut plane = core::mem::take(&mut self.shifted_bin);
         plane.resize(pixels, 255);
-        for (v, &g) in plane.iter_mut().zip(&gray[..pixels]) {
-            *v = if g < cut { 0 } else { 255 };
+        let envelope =
+            (scope == CompletionScope::Proposal).then_some((outer, CompletionCut::Envelope));
+        for (cut, source) in core::iter::once((inner, CompletionCut::Interior)).chain(envelope) {
+            if have == 3 || !admitted() {
+                break;
+            }
+            for (v, &g) in plane.iter_mut().zip(gray) {
+                *v = if g < cut { 0 } else { 255 };
+            }
+            let mut branch = Self {
+                nodes: result
+                    .as_ref()
+                    .map_or(self.nodes_slice(), |(_, pass)| pass.nodes_slice())
+                    .to_vec(),
+                ..Self::default()
+            };
+            branch.harvest_binary_plane::<false>(&plane, width, height, 1., 0., 0, true, budget);
+            let observed = count(&branch.nodes);
+            if observed > have && budget.is_none_or(|b| b.has_time_budget()) {
+                have = observed;
+                result = Some((source, branch));
+            }
         }
-        let prior = self.nodes.clone();
-        self.harvest_binary_plane::<false>(&plane, width, height, 1., 0., 0, true, budget);
         self.shifted_bin = plane;
-        if count(&self.nodes) <= have || budget.is_some_and(|b| !b.has_time_budget()) {
-            self.nodes = prior;
-            return false;
-        }
-        self.order_nodes();
-        true
+        let (level, mut branch) = result?;
+        branch.order_nodes();
+        Some((level, branch.nodes))
     }
 
     fn push_raw_record(&mut self, rec: &[f64], scale: f64, offset: f64, polarity: u8) {
@@ -1274,7 +1346,7 @@ impl PoseGraphState {
 
         if let Some(existing) = self.nodes.iter_mut().find(|n| {
             n.polarity == polarity
-                && (n.cx - cx).hypot(n.cy - cy) < n.size.max(size) * 0.32
+                && inside_radius(n.cx - cx, n.cy - cy, n.size.max(size) * 0.32)
                 && (n.size - size).abs() < n.size.max(size) * 0.48
         }) {
             if (has_quad && !existing.has_quad)
@@ -1344,13 +1416,23 @@ impl PoseGraphState {
         let mut graph = Self::default();
         if let Some(tile) = native_tile {
             let mut binary = vec![0; gray.len()];
-            super::threshold::ThresholdGrid::default().binary_only(gray, w, tile, &mut binary);
+            if !super::threshold::ThresholdGrid::default().binary_until(
+                gray,
+                w,
+                tile,
+                &mut binary,
+                Some(budget),
+            ) {
+                return Vec::new();
+            }
             if budget.has_time_budget() {
                 graph.harvest_binary_plane::<false>(&binary, w, h, 1., 0., 0, true, Some(budget));
             }
         } else {
-            let mut pyramid = super::arena_pyramid::PyramidArena::default();
-            if pyramid.ensure_raw_octaves(gray, w, h, 1) && budget.has_time_budget() {
+            let mut pyramid = super::arena_pyramid::PyramidArena::detector();
+            if pyramid.ensure_raw_octaves_until(gray, w, h, 1, Some(budget))
+                && budget.has_time_budget()
+            {
                 graph.harvest_octaves(&pyramid, Some(budget));
             }
         }
@@ -1414,7 +1496,7 @@ impl PoseGraphState {
                         let size = rec[2] * scale;
                         if let Some(ex) = self.nodes.iter_mut().find(|n| {
                             n.polarity == polarity
-                                && (n.cx - cx).hypot(n.cy - cy) < n.size.max(size) * 0.32
+                                && inside_radius(n.cx - cx, n.cy - cy, n.size.max(size) * 0.32)
                         }) {
                             ex.score = (ex.score + 0.08).min(1.0);
                         } else if self.nodes.len() < 640 {
@@ -1582,15 +1664,19 @@ impl PoseGraphState {
         let want_retinex_deblur = matches!(tier, 1 | 3);
         let want_inverted = matches!(tier, 2 | 3);
         let want_k1_k0 = tier >= 2;
-        let skip_k3_cliques = false;
 
         // 1A. Coarse octaves (`L3=1/8x, L2=1/4x, L1=1/2x`) — harvested AT MOST ONCE per frame (`< 1.4ms`)!
         if self.harvested_tier < -1 {
-            super::arena_pyramid::PYRAMID.with_borrow_mut(|pyr| {
-                if pyr.ensure_raw_octaves(gray_1x, width, height, generation) {
-                    self.harvest_octaves(pyr, budget);
+            let ready = super::arena_pyramid::PYRAMID.with_borrow_mut(|pyr| {
+                if !pyr.ensure_raw_octaves_until(gray_1x, width, height, generation, budget) {
+                    return false;
                 }
+                self.harvest_octaves(pyr, budget);
+                true
             });
+            if !ready {
+                return 0;
+            }
             self.harvested_tier = -1;
         }
 
@@ -1600,7 +1686,7 @@ impl PoseGraphState {
                 pixels <= 640 * 480 || self.nodes.iter().filter(|n| n.has_quad).count() < 3;
             self.harvest_binary_plane::<true>(bin_1x, width, height, 1.0, 0.0, 0, topo_1x, budget);
             if single_mode {
-                self.complete_pair(gray_1x, generation, true, budget);
+                self.refine_native(gray_1x, generation, budget);
             }
             self.harvested_tier = 0;
         }
@@ -1655,7 +1741,7 @@ impl PoseGraphState {
                     })
                 {
                     let deb_half = super::spectral_cepstrum::CEPSTRUM.with_borrow_mut(|cep| {
-                        cep.analyze_and_deblur_pose_roi(&h_gray, hw, hh, 0, 0, hw - 1, hh - 1)
+                        cep.pose_until(&h_gray, hw, hh, 0, 0, hw - 1, hh - 1, budget)
                             .map(|(d, dw, dh, _)| (d.to_vec(), dw, dh))
                     });
                     if let Some((dg, dw, dh)) = deb_half {
@@ -1663,8 +1749,9 @@ impl PoseGraphState {
                         let mut d_thr = vec![128.0f32; dw * dh];
                         let mut grid = super::threshold::ThresholdGrid::default();
                         let tile = if dw.min(dh) < 360 { 8 } else { 16 };
-                        grid.apply(&dg, dw, tile, &mut d_bin, &mut d_thr);
-                        pyr_planes.push((d_bin, dw, dh, 2.0, 0.5));
+                        if grid.apply_until(&dg, dw, tile, &mut d_bin, &mut d_thr, budget) {
+                            pyr_planes.push((d_bin, dw, dh, 2.0, 0.5));
+                        }
                     }
                 }
             }
@@ -1766,14 +1853,7 @@ impl PoseGraphState {
         let mut claimed = vec![false; node_count];
 
         // ==================== PASS 1: VERTEX-DISJOINT `k = 3` CLIQUE PACKING ====================
-        struct TrioCand {
-            tl: usize,
-            tr: usize,
-            bl: usize,
-            polarity: u8,
-            score: f64,
-        }
-        let mut trios: Vec<TrioCand> = Vec::new();
+        let mut trios = Vec::new();
 
         for pol in [0u8, 1u8] {
             let max_nodes_per_pol = if !single_mode { 256usize } else { 56usize };
@@ -1786,30 +1866,32 @@ impl PoseGraphState {
                 continue;
             }
 
-            // Undirected k-NN Spatial-Adjacency Graph (`O(M * k^2)`):
-            // Selects the `top_k` physically closest size-compatible neighbors across ALL `0..m`,
-            // then keeps `jb > ia` so each triangle is visited once in `< 0.3ms` even on 60-QR walls!
+            // Collect the nearest size-compatible neighbors of each finder.
+            // Their directed incidence gives each three-point proposal once.
             let top_k = if m >= 48 { 22usize } else { 28usize };
             let max_span_mult = if m >= 48 { 20.0_f64 } else { 36.0_f64 };
             let max_size_ratio = if m >= 48 { 2.4_f64 } else { 3.8_f64 };
-            let mut neighbors: Vec<Vec<usize>> = vec![Vec::new(); m];
+            let mut lengths = Separations::new(m);
+            let mut neighbors = Neighborhoods::new(m);
+            let mut cand_nb: Vec<(f64, usize)> = Vec::with_capacity(m);
             for ia in 0..m {
                 if budget.is_some_and(|b| !b.has_time_budget()) {
                     return 0;
                 }
-                let na = self.nodes[pol_indices[ia]];
-                let mut cand_nb: Vec<(f64, usize)> = Vec::new();
+                let na = &self.nodes[pol_indices[ia]];
+                lengths.add_row(na, &self.nodes, &pol_indices, ia);
+                cand_nb.clear();
                 for jb in 0..m {
                     if jb == ia {
                         continue;
                     }
-                    let nb = self.nodes[pol_indices[jb]];
+                    let nb = &self.nodes[pol_indices[jb]];
                     let min_s = na.size.min(nb.size);
                     let max_s = na.size.max(nb.size);
                     if max_s > min_s * max_size_ratio {
                         continue;
                     }
-                    let d = (na.cx - nb.cx).hypot(na.cy - nb.cy);
+                    let d = lengths.at(ia, jb);
                     let avg_s = 0.5 * (na.size + nb.size);
                     if d < avg_s * 1.25 || d > max_s * max_span_mult {
                         continue;
@@ -1817,198 +1899,117 @@ impl PoseGraphState {
                     cand_nb.push((d, jb));
                 }
                 if cand_nb.len() > top_k {
-                    cand_nb.sort_by(|a, b| a.0.total_cmp(&b.0));
+                    // The incidence scan below orders triangles. Only
+                    // membership in the nearest set matters. Preserve stable ties.
+                    cand_nb.select_nth_unstable_by(top_k, |a, b| {
+                        a.0.total_cmp(&b.0).then(a.1.cmp(&b.1))
+                    });
                     cand_nb.truncate(top_k);
                 }
-                neighbors[ia] = cand_nb.into_iter().map(|(_, jb)| jb).collect();
-            }
-
-            // Emit every triangle reachable from ANY vertex's `top_k` neighborhood (crucially including `u = TL`,
-            // whose two orthogonal legs `TR` and `BL` at `1.0 * L` always sit inside `top_k` even when `TR<->BL`
-            // hypotenuse `1.414 * L` exceeds `top_k` on 60-QR walls!), then deduplicate packed 24-bit keys in `O(T log T)`.
-            let mut tri_keys: Vec<u32> = Vec::with_capacity(m * 64);
-            for ia in 0..m {
-                if budget.is_some_and(|b| !b.has_time_budget()) {
-                    return 0;
-                }
-                let nb_list = &neighbors[ia];
-                for pos_b in 0..nb_list.len() {
-                    let ib = nb_list[pos_b];
-                    for pos_c in (pos_b + 1)..nb_list.len() {
-                        let ic = nb_list[pos_c];
-                        let mut s = [ia, ib, ic];
-                        s.sort_unstable();
-                        tri_keys.push(((s[0] as u32) << 16) | ((s[1] as u32) << 8) | (s[2] as u32));
-                    }
+                for &(_, jb) in &cand_nb {
+                    neighbors.connect(ia, jb);
                 }
             }
-            tri_keys.sort_unstable();
-            tri_keys.dedup();
 
-            // Sorting the four corners depends on one observation, not on
-            // its neighbors or its role in a triangle. Scope the cache to
-            // this polarity and node order. Refinement may move the axes.
+            // Reuse one pair of axes per finder within this polarity and
+            // node order. Later refinement can move the measured axes.
             let axes: Vec<_> = pol_indices
                 .iter()
                 .map(|&i| node_quad_axes(&self.nodes[i]))
                 .collect();
-            for key in tri_keys {
+            for ia in 0..m {
                 if budget.is_some_and(|b| !b.has_time_budget()) {
                     return 0;
                 }
-                let ia = ((key >> 16) & 0xFF) as usize;
-                let ib = ((key >> 8) & 0xFF) as usize;
-                let ic = (key & 0xFF) as usize;
-                let idx_set = [pol_indices[ia], pol_indices[ib], pol_indices[ic]];
-                let na = self.nodes[idx_set[0]];
-                let nb = self.nodes[idx_set[1]];
-                let nc = self.nodes[idx_set[2]];
-                let quad_cnt =
-                    usize::from(na.has_quad) + usize::from(nb.has_quad) + usize::from(nc.has_quad);
-                if quad_cnt < 2 && (na.score < 0.84 || nb.score < 0.84 || nc.score < 0.84) {
-                    continue;
-                }
-                let min_s = na.size.min(nb.size).min(nc.size);
-                let max_s = na.size.max(nb.size).max(nc.size);
-                if max_s > min_s * 3.8 {
-                    continue;
-                }
-                // Identify elbow (`TL`) via `PGL(3)` projective quad-edge incidence under steep 3D tilt,
-                // falling back to vertex opposite longest Euclidean side when quad edges are absent/ambiguous.
-                let d01 = (na.cx - nb.cx).hypot(na.cy - nb.cy);
-                let d12 = (nb.cx - nc.cx).hypot(nb.cy - nc.cy);
-                let d02 = (na.cx - nc.cx).hypot(na.cy - nc.cy);
-                let mut pgl_fit = 0.0_f64;
-                let (tl_k, p_k, q_k) = if let Some([s0, s1, s2]) = projective_alignments(
-                    [&na, &nb, &nc],
-                    [axes[ia], axes[ib], axes[ic]],
-                    [d01, d12, d02],
-                ) {
-                    let mut arr = [(s0, 0usize, 1usize, 2usize), (s1, 1, 2, 0), (s2, 2, 0, 1)];
-                    arr.sort_by(|x, y| y.0.total_cmp(&x.0));
-                    pgl_fit = arr[0].0;
-                    if arr[0].0 - arr[1].0 > 0.30 {
-                        (arr[0].1, arr[0].2, arr[0].3)
+                for (ib, ic) in neighbors.pairs(ia) {
+                    if budget.is_some_and(|b| !b.has_time_budget()) {
+                        return 0;
+                    }
+                    let idx_set = [pol_indices[ia], pol_indices[ib], pol_indices[ic]];
+                    let na = &self.nodes[idx_set[0]];
+                    let nb = &self.nodes[idx_set[1]];
+                    let nc = &self.nodes[idx_set[2]];
+                    let quad_cnt = usize::from(na.has_quad)
+                        + usize::from(nb.has_quad)
+                        + usize::from(nc.has_quad);
+                    if quad_cnt < 2 && (na.score < 0.84 || nb.score < 0.84 || nc.score < 0.84) {
+                        continue;
+                    }
+                    let min_s = na.size.min(nb.size).min(nc.size);
+                    let max_s = na.size.max(nb.size).max(nc.size);
+                    if max_s > min_s * 3.8 {
+                        continue;
+                    }
+                    // Identify elbow (`TL`) via `PGL(3)` projective quad-edge incidence under steep 3D tilt,
+                    // falling back to vertex opposite longest Euclidean side when quad edges are absent/ambiguous.
+                    let d01 = lengths.at(ia, ib);
+                    let d12 = lengths.at(ib, ic);
+                    let d02 = lengths.at(ia, ic);
+                    let mut pgl_fit = 0.0_f64;
+                    let (tl_k, p_k, q_k) = if let Some([s0, s1, s2]) = projective_alignments(
+                        [na, nb, nc],
+                        [axes[ia], axes[ib], axes[ic]],
+                        [d01, d12, d02],
+                    ) {
+                        let mut arr = [(s0, 0usize, 1usize, 2usize), (s1, 1, 2, 0), (s2, 2, 0, 1)];
+                        arr.sort_by(|x, y| y.0.total_cmp(&x.0));
+                        pgl_fit = arr[0].0;
+                        if arr[0].0 - arr[1].0 > 0.30 {
+                            (arr[0].1, arr[0].2, arr[0].3)
+                        } else if d12 >= d01 && d12 >= d02 {
+                            (0, 1, 2)
+                        } else if d02 >= d01 && d02 >= d12 {
+                            (1, 0, 2)
+                        } else {
+                            (2, 0, 1)
+                        }
                     } else if d12 >= d01 && d12 >= d02 {
                         (0, 1, 2)
                     } else if d02 >= d01 && d02 >= d12 {
                         (1, 0, 2)
                     } else {
                         (2, 0, 1)
-                    }
-                } else if d12 >= d01 && d12 >= d02 {
-                    (0, 1, 2)
-                } else if d02 >= d01 && d02 >= d12 {
-                    (1, 0, 2)
-                } else {
-                    (2, 0, 1)
-                };
-                let tl_idx = idx_set[tl_k];
-                let p_idx = idx_set[p_k];
-                let q_idx = idx_set[q_k];
-                let tl = self.nodes[tl_idx];
-                let p = self.nodes[p_idx];
-                let q = self.nodes[q_idx];
+                    };
+                    let tl_idx = idx_set[tl_k];
+                    let p_idx = idx_set[p_k];
+                    let q_idx = idx_set[q_k];
+                    let tl = &self.nodes[tl_idx];
+                    let p = &self.nodes[p_idx];
+                    let q = &self.nodes[q_idx];
 
-                // Positive cross product `(TR - TL) x (BL - TL) > 0` in screen coords
-                let cross = (p.cx - tl.cx) * (q.cy - tl.cy) - (p.cy - tl.cy) * (q.cx - tl.cx);
-                let (tr_idx, bl_idx, area2) = if cross >= 0.0 {
-                    (p_idx, q_idx, cross)
-                } else {
-                    (q_idx, p_idx, -cross)
-                };
-                let tr = self.nodes[tr_idx];
-                let bl = self.nodes[bl_idx];
-                let ux = tr.cx - tl.cx;
-                let uy = tr.cy - tl.cy;
-                let vx = bl.cx - tl.cx;
-                let vy = bl.cy - tl.cy;
-                let u_len = ux.hypot(uy);
-                let v_len = vx.hypot(vy);
-                let avg_s = (tl.size + tr.size + bl.size) / 3.0;
-                if u_len < avg_s * 1.25 || v_len < avg_s * 1.25 {
-                    continue;
-                }
-                let aspect = u_len / v_len;
-                let max_aspect = if pgl_fit >= 3.25 { 6.2 } else { 4.5 };
-                if !(1.0 / max_aspect..=max_aspect).contains(&aspect) {
-                    continue;
-                }
-                let sin_ang = area2 / (u_len * v_len);
-                let min_sin = if pgl_fit >= 3.25 { 0.20 } else { 0.32 };
-                if sin_ang < min_sin {
-                    continue;
-                }
-                let cos_ang = ((ux * vx + uy * vy) / (u_len * v_len)).abs();
-                if m >= 48 && cos_ang > 0.55 {
-                    continue;
-                }
-                let mod_px = (avg_s / 7.0).max(1.0);
-                let est_mods = 0.5 * (u_len + v_len) / mod_px + 7.0;
-                if !(17.5..=185.0).contains(&est_mods) {
-                    continue;
-                }
-
-                // Reject cross-symbol legs spanning large gaps and reward
-                // timing transitions on the available plane. Borrow the
-                // current half scale before L0 binarization, without a copy.
-                let timing = |plane_bin: &[u8], pb_w: usize, pb_h: usize, pb_sc: f64| {
-                    let mut timing_bonus = 0.0_f64;
-                    if pb_w > 0 && plane_bin.len() >= pb_w * pb_h && mod_px * pb_sc >= 1.1 {
-                        for (dx, dy, len, ix, iy) in [
-                            (ux / u_len, uy / u_len, u_len, vx / v_len, vy / v_len),
-                            (vx / v_len, vy / v_len, v_len, ux / u_len, uy / u_len),
-                        ] {
-                            let t0 = 4.2 * mod_px;
-                            let t1 = len - 4.2 * mod_px;
-                            if t1 <= t0 + 2.0 * mod_px {
-                                continue;
-                            }
-                            let steps = ((t1 - t0).round() as usize).clamp(12, 48);
-                            let mut trans = 0usize;
-                            let mut max_run = 0usize;
-                            let mut cur_run = 0usize;
-                            let mut prev = 127u8;
-                            for s in 0..=steps {
-                                let t = t0 + (t1 - t0) * ((s as f64) / (steps as f64));
-                                let sx =
-                                    ((tl.cx + dx * t + ix * 3.0 * mod_px) * pb_sc).round() as isize;
-                                let sy =
-                                    ((tl.cy + dy * t + iy * 3.0 * mod_px) * pb_sc).round() as isize;
-                                if sx < 0 || sy < 0 || sx >= pb_w as isize || sy >= pb_h as isize {
-                                    break;
-                                }
-                                let b = plane_bin[(sy as usize) * pb_w + (sx as usize)];
-                                if prev != 127 {
-                                    if b != prev {
-                                        trans += 1;
-                                        cur_run = 1;
-                                    } else {
-                                        cur_run += 1;
-                                        max_run = max_run.max(cur_run);
-                                    }
-                                } else {
-                                    cur_run = 1;
-                                }
-                                prev = b;
-                            }
-                            let step_px = (t1 - t0) / (steps as f64);
-                            let max_run_mods = (max_run as f64 * step_px) / mod_px;
-                            if !single_mode && max_run_mods > 7.5 {
-                                return None;
-                            }
-                            let exp_trans = ((t1 - t0) / mod_px).max(4.0);
-                            let ratio = (trans as f64) / exp_trans;
-                            timing_bonus += if (0.42..=1.65).contains(&ratio) {
-                                0.30
-                            } else {
-                                -0.18
-                            };
-                        }
+                    // Positive cross product `(TR - TL) x (BL - TL) > 0` in screen coords
+                    let cross = (p.cx - tl.cx) * (q.cy - tl.cy) - (p.cy - tl.cy) * (q.cx - tl.cx);
+                    let (right, bottom) = if cross >= 0. { (p_k, q_k) } else { (q_k, p_k) };
+                    // For a given leg, the unused vertex names its opposite edge.
+                    let opposite = [d12, d02, d01];
+                    if let Some(trio) = Trio::propose(
+                        &self.nodes,
+                        [tl_idx, idx_set[right], idx_set[bottom]],
+                        [opposite[bottom], opposite[right]],
+                        pgl_fit,
+                        m >= 48,
+                        single_mode,
+                        trios.len(),
+                    ) {
+                        trios.push(trio);
                     }
-                    Some(timing_bonus)
+                }
+            }
+        }
+        let mut trios = Packing::new(trios);
+        let mut emitted = 0usize;
+        let mut quad_cliques = 0usize;
+        let cap = max_cliques.max(1);
+        let mut emitted_triangles: Vec<(u8, [(f64, f64); 3], f64)> = Vec::with_capacity(cap);
+        while emitted < cap && !trios.is_empty() {
+            if budget.is_some_and(|b| !b.has_time_budget()) {
+                return emitted;
+            }
+            let Some(t) = trios.step(&self.nodes, single_mode, &claimed, |polarity, geometry| {
+                let timing = |pixels: &[u8], w: usize, h: usize, scale: f64| {
+                    geometry.timing(pixels, w, h, scale, single_mode)
                 };
-                let bonus = if pol != 0 {
+                if polarity != 0 {
                     timing(&self.inv_bin, width, height, 1.)
                 } else if bin_1x.len() >= pixels {
                     timing(bin_1x, width, height, 1.)
@@ -2020,52 +2021,11 @@ impl PoseGraphState {
                             Some(0.)
                         }
                     })
-                };
-                let Some(timing_bonus) = bonus else { continue };
-                let size_pen = (max_s / min_s - 1.0) * 0.35;
-                let aspect_pen = (u_len.max(v_len) / u_len.min(v_len) - 1.0) * 0.25;
-                let quad_bonus = 0.15
-                    * (usize::from(tl.has_quad)
-                        + usize::from(tr.has_quad)
-                        + usize::from(bl.has_quad)) as f64;
-                let compact_pen = if !single_mode {
-                    0.015 * (est_mods - 21.0).max(0.0)
-                } else {
-                    0.0
-                };
-                let score = (tl.score + tr.score + bl.score) + quad_bonus + timing_bonus
-                    - cos_ang * 0.9
-                    - size_pen
-                    - aspect_pen
-                    - compact_pen;
-                trios.push(TrioCand {
-                    tl: tl_idx,
-                    tr: tr_idx,
-                    bl: bl_idx,
-                    polarity: pol,
-                    score,
-                });
-            }
-        }
-
-        trios.sort_by(|a, b| b.score.total_cmp(&a.score));
-
-        let mut emitted = 0usize;
-        let mut quad_cliques = 0usize;
-        let cap = max_cliques.max(1);
-        let mut emitted_triangles: Vec<(u8, [(f64, f64); 3], f64)> = Vec::with_capacity(cap);
-        for t in &trios {
-            if budget.is_some_and(|b| !b.has_time_budget()) {
-                return emitted;
-            }
-            if !skip_k3_cliques && emitted >= cap {
-                break;
-            }
-            if !single_mode && (claimed[t.tl] || claimed[t.tr] || claimed[t.bl]) {
+                }
+            }) else {
                 continue;
-            }
-            // Wald SPRT Gate Lambda_1: verify concentric 1:1:3:1:1 core-vs-separator grayscale contrast
-            // on un-quad-confirmed natural clutter trios (`< 0.01ms`) before emitting `k = 3` cliques!
+            };
+            // Verify core-to-separator contrast for triples without two measured quads.
             let tl = self.nodes[t.tl];
             let tr = self.nodes[t.tr];
             let bl = self.nodes[t.bl];
@@ -2139,15 +2099,11 @@ impl PoseGraphState {
                         continue;
                     }
                     for f in [tl, tr, bl] {
-                        if (n.cx - f.cx).hypot(n.cy - f.cy) < f.size * 0.65 {
+                        if inside_radius(n.cx - f.cx, n.cy - f.cy, f.size * 0.65) {
                             claimed[idx] = true;
                         }
                     }
                 }
-            }
-
-            if skip_k3_cliques {
-                continue;
             }
 
             let mut rec = [0.0_f64; HYPOTHESIS_STRIDE];
@@ -2429,9 +2385,11 @@ impl PoseGraphState {
                 if budget.is_some_and(|b| !b.can_afford_us(1200)) {
                     return emitted;
                 }
-                let cep = super::spectral_cepstrum::CEPSTRUM.with_borrow_mut(|c| {
-                    c.analyze_roi(p_gray, width, height, 0, 0, width - 1, height - 1)
-                });
+                let Some(cep) = super::spectral_cepstrum::CEPSTRUM.with_borrow_mut(|c| {
+                    c.analyze_until(p_gray, width, height, 0, 0, width - 1, height - 1, budget)
+                }) else {
+                    return emitted;
+                };
                 if cep.lattice_confidence < 2.2 && aln_rings.len() > 16 {
                     continue;
                 }
@@ -2870,7 +2828,7 @@ mod tests {
     fn full_scale_level_set_separates_a_mixed_separator() {
         let (w, h) = (105, 92);
         let mut gray = vec![240u8; w * h];
-        assert_eq!(interior_cut(&gray), None);
+        assert_eq!(finder_levels(&gray), None);
         for y in 0..56 {
             for x in 0..28 {
                 let ring = (x / 4usize).abs_diff(3).max((y / 8usize).abs_diff(3));
@@ -2884,7 +2842,8 @@ mod tests {
                 gray[(18 + y) * w + 30 + x] = val;
             }
         }
-        let cut = interior_cut(&gray).unwrap();
+        let [cut, outer] = finder_levels(&gray).unwrap();
+        assert_eq!(outer, 204);
         assert_eq!(cut, 96);
         let mut state = PoseGraphState::default();
         let bin = |thr| {
@@ -2924,11 +2883,27 @@ mod tests {
             ],
             ..Default::default()
         };
-        assert!(!pair.complete_pair(&gray, 12, false, None));
-        assert!(!pair.complete_pair(&gray[..w * h - 1], 11, false, None));
-        assert!(pair.complete_pair(&gray, 11, false, None));
-        assert_eq!(pair.nodes.len(), 3);
-        assert!(!pair.complete_pair(&gray, 11, true, None));
+        assert!(pair.propose_completion(&gray, 12, None).is_none());
+        assert!(pair
+            .propose_completion(&gray[..w * h - 1], 11, None)
+            .is_none());
+        let (level, expanded) = pair.propose_completion(&gray, 11, None).unwrap();
+        assert_eq!(level.label(), "pose-graph-interior");
+        assert_eq!(expanded.len(), 3);
+        assert_eq!(pair.nodes.len(), 2);
+        let mut native = PoseGraphState {
+            cached_generation: 11,
+            cached_width: w,
+            cached_height: h,
+            nodes: pair.nodes.clone(),
+            ..Default::default()
+        };
+        native.refine_native(&gray, 11, None);
+        assert_eq!(native.nodes.iter().filter(|n| n.has_quad).count(), 3);
+        assert_eq!(native.nodes.len(), expanded.len());
+        assert!(pair
+            .complete_pair(&gray, 11, CompletionScope::Native, None)
+            .is_none());
         pair.nodes = vec![
             FinderNode { score: 0.7, ..obs },
             FinderNode {
@@ -2937,11 +2912,95 @@ mod tests {
                 ..obs
             },
         ];
-        assert!(!pair.complete_pair(&gray, 11, true, None));
+        assert!(pair
+            .complete_pair(&gray, 11, CompletionScope::Native, None)
+            .is_none());
         pair.harvested_interior = false;
-        assert!(!pair.complete_pair(&gray, 11, true, None));
+        assert!(pair
+            .complete_pair(&gray, 11, CompletionScope::Native, None)
+            .is_none());
         assert_eq!(pair.nodes[0].score, 0.7);
         assert_eq!(gray[46 * w + 35], 110);
+    }
+
+    #[test]
+    fn split_border_needs_outer_support_but_never_a_second_vote() {
+        let (w, h) = (171, 157);
+        let mut gray = vec![240u8; w * h];
+        for (x0, y0, broken) in [(12, 8, false), (110, 8, true), (12, 100, false)] {
+            for y in 0..42 {
+                for x in 0..42 {
+                    let d = (x / 6usize).abs_diff(3).max((y / 6usize).abs_diff(3));
+                    gray[(y + y0) * w + x0 + x] = match d {
+                        2 => 240,
+                        3 if broken && !(6..36).contains(&y) => 181,
+                        _ => 24,
+                    };
+                }
+            }
+        }
+        let original = gray.clone();
+        let mut g = PoseGraphState {
+            cached_generation: 8,
+            cached_width: w,
+            cached_height: h,
+            ..Default::default()
+        };
+        let plane: Vec<u8> = gray
+            .iter()
+            .map(|&x| if x < 132 { 0 } else { 255 })
+            .collect();
+        g.harvest_binary_plane::<false>(&plane, w, h, 1., 0., 0, true, None);
+        assert_eq!(g.nodes.iter().filter(|v| v.has_quad).count(), 2);
+        // Native L0 must see the same centers, corners and accumulated
+        // scores with or without a successful coarse level-set proposal.
+        let mut native_only = PoseGraphState {
+            cached_generation: 8,
+            cached_width: w,
+            cached_height: h,
+            nodes: g.nodes.clone(),
+            ..Default::default()
+        };
+        // Enter directly at L0. Using a graph that had already made
+        // a coarse proposal would only test the once-per-frame flag.
+        native_only.refine_native(&gray, 8, None);
+        assert!(native_only.harvested_interior);
+        assert_eq!(native_only.nodes.len(), g.nodes.len());
+        for (a, b) in g.nodes.iter().zip(&native_only.nodes) {
+            assert_eq!((a.cx, a.cy, a.size, a.score), (b.cx, b.cy, b.size, b.score));
+            assert_eq!(
+                (a.has_quad, a.corners, a.polarity),
+                (b.has_quad, b.corners, b.polarity)
+            );
+        }
+        let (level, expanded) = g.propose_completion(&gray, 8, None).unwrap();
+        assert_eq!(level.label(), "pose-graph-envelope");
+        assert_eq!(expanded.iter().filter(|v| v.has_quad).count(), 3);
+        assert_eq!(g.nodes.iter().filter(|v| v.has_quad).count(), 2);
+        assert!(expanded
+            .iter()
+            .any(|p| p.has_quad && (p.cx - 130.5).hypot(p.cy - 28.5) < 1.));
+        let scores = || g.nodes.iter().map(|node| node.score).collect::<Vec<_>>();
+        let before = scores();
+        assert!(g
+            .complete_pair(&gray, 8, CompletionScope::Native, None)
+            .is_none());
+        assert_eq!(
+            g.nodes.iter().map(|node| node.score).collect::<Vec<_>>(),
+            before
+        );
+        for state in [&mut g, &mut native_only] {
+            state.harvest_binary_plane::<true>(&plane, w, h, 1., 0., 0, true, None);
+        }
+        assert_eq!(g.nodes.len(), native_only.nodes.len());
+        for (a, b) in g.nodes.iter().zip(native_only.nodes) {
+            assert_eq!((a.cx, a.cy, a.size, a.score), (b.cx, b.cy, b.size, b.score));
+            assert_eq!(
+                (a.has_quad, a.corners, a.polarity),
+                (b.has_quad, b.corners, b.polarity)
+            );
+        }
+        assert_eq!(gray, original);
     }
 
     #[test]

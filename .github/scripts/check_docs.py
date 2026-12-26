@@ -1,4 +1,5 @@
-"""Check local Markdown links and the release numbers quoted from the two reports."""
+"""Check documentation links and the release measurement summaries."""
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -57,11 +58,126 @@ def check_links():
     return links
 
 
+def check_saved_inputs(comparison, doc):
+    saved = comparison["savedHost"]
+    for group, trial in saved["wholeSet"].items():
+        count = 2 * trial["targetsEachPass"]
+        totals = []
+        for arm in ("control", "candidate"):
+            row = trial[arm]
+            matches = row["matches"]
+            require(len(matches) == 2 and all(0 <= v <= count // 2 for v in matches)
+                    and 0 <= row["wrongOrOtherTarget"] <= count - sum(matches),
+                    f"Check saved targets for {group}")
+            if trial["limitMs"] is None:
+                require(row["late"] is None, f"Unexpected deadline for {group}")
+            else:
+                require(0 <= row["late"] <= count - sum(matches), f"Check saved late calls for {group}")
+            totals.append(sum(matches))
+        before, after = totals
+        cells = (f"| {count:,} | {before:,} → {after:,} | "
+                 f"{trial['gains']} / {trial['losses']} |")
+        require(after - before == trial["gains"] - trial["losses"] and cells in doc,
+                f"Check saved deltas for {group}")
+    for group, trial in saved["blocks"].items():
+        before, after = trial["control"], trial["candidate"]
+        require(before["n"] == after["n"] <= before["calls"] == after["calls"]
+                and after["ok"] - before["ok"] == trial["gains"] - trial["losses"]
+                and 0 <= trial["repeatedLoss"] * 2 <= trial["losses"], f"Check saved blocks for {group}")
+    for group, trial in saved["separate"].items():
+        before, after = trial["control"], trial["candidate"]
+        a, b = before["matches"], after["matches"]
+        require(len(a) == len(b) == 2 and before["targets"] == after["targets"]
+                and before["calls"] == after["calls"], f"Check separate runs for {group}")
+        cells = (f"| {before['targets']:,} / {before['calls']:,} | {a[0]:,} → {b[0]:,} | "
+                 f"{a[1]:,} → {b[1]:,} | {sum(a):,} → {sum(b):,} |")
+        require(cells in doc, f"Check separate table for {group}")
+
+
+def check_runtime(version, arena, grand, comparison):
+    """Tie the public summary to the same binaries, clocks and denominators."""
+    control, current = "v" + comparison["control"].split()[0], f"v{version}"
+    data = comparison["arena"]
+    images, targets = data["imagesPerPass"], data["positiveInstancesPerPass"]
+    require(comparison["policy"] == arena["observationPolicy"], "Mismatched measurement policy")
+    require(comparison["sha256"]["arenaLock"] == arena["datasetLockSha256"], "Different corpus")
+    for path, digest in [
+        ("bench/synthetic-514.lock.json", comparison["sha256"]["syntheticLock"]),
+        ("packages/web/wasm/qristal_wasm.wasm", comparison["sha256"][current]["repositoryWebAnalytic"]),
+    ]:
+        require(hashlib.sha256((ROOT / path).read_bytes()).hexdigest() == digest, f"Stale hash for {path}")
+
+    require(images == arena["totalCorpusImages"], "Different Arena size")
+    doc = read("docs/BENCHMARKS.md")
+    clocks = {"native-42ms": "nativeEngine", "wasm-42ms": "wasmEngine", "web-call": "webCall"}
+    for profile, clock in clocks.items():
+        ref = arena["deadline"][clock]
+        a = data["sequential"][profile]
+        require(ref["calls"] == images and ref["totalPositiveInstances"] == targets
+                and ref["matchedOnTime"] == a["matchesPerRound"][0][current],
+                f"Different first-run score for {clock}")
+    for protocol in ("interleaved", "sequential"):
+        for name in (*clocks, "native-offline", "wasm-offline"):
+            profile = data[protocol][name]
+            runs = profile["matchesPerRound"]
+            total, count = profile["expectedEach"], profile["callsEach"]
+            require(len(runs) == 2 and total == len(runs) * targets and count == len(runs) * images,
+                    f"Wrong denominator for {protocol}/{name}")
+            field = "onTime" if name in clocks else "matched"
+            for index, arm in enumerate((control, current)):
+                v = profile[arm]
+                require(0 <= v[field] <= v["matched"] <= total and sum(x[arm] for x in runs) == v[field],
+                        f"Check score for {protocol}/{name}/{arm}")
+                require(sum(g["matches"][index] for g in profile["byInstanceCount"].values()) == v[field],
+                        f"Check density totals for {protocol}/{name}/{arm}")
+                if name in clocks:
+                    require(profile["limitMs"] == arena["deadline"]["limitMs"] == 42
+                            and 0 <= v["lateCalls"] <= count, f"Check deadline for {name}")
+            scores = profile[control][field], profile[current][field]
+            change = profile["imageDeltas"]
+            require(scores[1] - scores[0] == change["gains"] - change["losses"],
+                    f"Check regression totals for {protocol}/{name}")
+            require(f"| {scores[0]:,} → {scores[1]:,} |" in doc, f"Missing result for {protocol}/{name}")
+
+    g = comparison["grandStandard"]
+    require(g["runs"][1]["matched"] == grand["qristalSummary"]["matchedPositiveInstances"]
+            and g["frames"] == grand["totalEvaluatedFrames"], "Check first Grand run")
+    paired = g["pairedTotal"]
+    require(paired["expected"] == 2 * g["graded"]
+            and paired["candidate"]["matches"] - paired["control"]["matches"] == paired["gained"] - paired["lost"],
+            "Check Grand repeats")
+    groups = comparison["diagnostics"]["grandByGroup"]
+    require(len(groups) == 4, "Check Grand groups")
+    for field in ("expected", "n", "gained", "lost"):
+        require(sum(r[field] for r in groups.values()) == paired[field], "Check Grand groups")
+    for arm in ("control", "candidate"):
+        require(sum(r[arm]["matches"] for r in groups.values()) == paired[arm]["matches"],
+                "Check Grand group matches")
+    for r in groups.values():
+        old, new = r["control"], r["candidate"]
+        cells = (f"| {r['expected']:,} | {old['matches']:,} → {new['matches']:,} "
+                 f"| {r['gained']} / {r['lost']} | {old['time'][0]:.2f} → {new['time'][0]:.2f} |")
+        require(new["matches"] - old["matches"] == r["gained"] - r["lost"] and cells in doc,
+                "Check Grand group table")
+
+    check_saved_inputs(comparison, doc)
+    device = comparison["androidStudy"]
+    for arm in (control[1:], current[1:]):
+        for test in ("live", "replay"):
+            row = device[test][arm]
+            scope = row["onTarget"]["crease-fast"] if test == "live" else row
+            require(sum(r["calls"] for r in row["rounds"]) == row["calls"]
+                    and sum(r["late"] for r in row["rounds"]) == row["late"]
+                    and scope["strictPrefix"] <= scope["acquired"] <= scope["presentations"],
+                    f"Check Android denominators for {test}/{arm}")
+
+
 def check_reports():
     version = tomllib.loads(read("Cargo.toml"))["workspace"]["package"]["version"]
     prefix = f"bench/baselines/v{version}"
     arena = load(f"{prefix}-benchmark.json")
     grand = load(f"{prefix}-grand-standard.json")
+    check_runtime(version, arena, grand, load(f"{prefix}-runtime.json"))
     front = read("README.md")
     report = read("docs/BENCHMARKS.md")
     for doc in (front, report, read("docs/ARCHITECTURE.md"), read("docs/INTEGRATION.md")):

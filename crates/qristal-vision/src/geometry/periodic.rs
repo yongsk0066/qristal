@@ -245,28 +245,62 @@ fn finder_errors(gray: &[u8], w: usize, h: usize, peak: Peak) -> Option<(usize, 
     if a < 21 || b < 21 || a == 256 || b == 256 {
         return None;
     }
-    let mut stripes = vec![0u8; a * b];
-    for (r, &y) in ys.iter().enumerate() {
-        let mut register = 0u8;
-        for (c, &x) in xs.iter().enumerate() {
-            register = ((register << 1) | u8::from(gray[y * w + x] < 128)) & 127;
-            stripes[r * a + c] = register;
-        }
-    }
-    // Per-position Hamming error of an entire 7x7 finder, independent
-    // of its role or orientation. Only compare spatially compatible triples.
+    // The 7x7 finder is symmetric about its diagonal. Keep one byte
+    // per 7-bit stripe and compare a whole window with one popcount.
+    const FINDER: u64 = 0x007f_415d_5d5d_417f;
+    const WINDOW: u64 = 0x00ff_ffff_ffff_ffff;
     let mut err = vec![49u8; a * b];
-    for r in 0..b - 6 {
-        for c in 0..a - 6 {
-            let offset = r * a + c + 6;
-            let mut mismatch = 0;
-            for (i, expected) in [127, 65, 93, 93, 93, 65, 127].into_iter().enumerate() {
-                mismatch += (stripes[offset + i * a] ^ expected).count_ones();
-            }
-            err[r * a + c] = mismatch as u8;
+    // One spare byte allows a full-width load for the final 7 columns.
+    let mut columns = [0u8; 256];
+    for (r, &y) in ys.iter().enumerate() {
+        let row = &gray[y * w..(y + 1) * w];
+        for (col, &x) in columns.iter_mut().zip(&xs) {
+            *col = ((*col << 1) | u8::from(row[x] < 128)) & 127;
+        }
+        if r < 6 {
+            continue;
+        }
+        let line = &mut err[(r - 6) * a..(r - 5) * a];
+        for (dst, window) in line.iter_mut().zip(columns[..=a].windows(8)) {
+            let tile = u64::from_le_bytes(window.try_into().unwrap());
+            *dst = ((tile ^ FINDER) & WINDOW).count_ones() as u8;
         }
     }
     Some((a, b, err))
+}
+
+// A legal finder separation is 14 + 4k in either direction, so each
+// partner lies on the opposite residue mod 4. Relax the shared distance
+// and signs, but keep the row/column and residue. Both minima are lower
+// bounds even if the best two peers cannot coexist in a single pose.
+struct PeerBounds {
+    rows: Vec<[u8; 4]>,
+    cols: Vec<[u8; 4]>,
+}
+impl PeerBounds {
+    fn new(err: &[u8], width: usize) -> Self {
+        let mut rows = vec![[49; 4]; err.len() / width];
+        let mut cols = vec![[49; 4]; width];
+        for (r, row) in err.chunks_exact(width).enumerate() {
+            let dst = &mut rows[r];
+            for (c, &e) in row.iter().enumerate() {
+                dst[c % 4] = dst[c % 4].min(e);
+                cols[c][r % 4] = cols[c][r % 4].min(e);
+            }
+        }
+        Self { rows, cols }
+    }
+
+    fn can_start(&self, r: usize, c: usize, error: u8) -> bool {
+        // Preserve both exceptional two-clean-finder paths, including the
+        // one starting at TR with an occluded TL and a *diagonal* peer.
+        if error <= 4 {
+            return true;
+        }
+        let x = self.rows[r][(c + 2) % 4];
+        let y = self.cols[c][(r + 2) % 4];
+        x.max(y) <= 19 && error + x + y <= 42
+    }
 }
 
 fn hypotheses(
@@ -280,13 +314,19 @@ fn hypotheses(
     let Some((a, b, err)) = finder_errors(gray, w, h, peak) else {
         return;
     };
+    // At least one of the three errors must be <= 42 / 3. Both
+    // two-finder exceptions imply an even smaller minimum.
+    if !err.iter().any(|&e| e <= 14) {
+        return;
+    }
+    let peers = PeerBounds::new(&err, a);
     for r in 0..b - 6 {
         if r % 8 == 0 && !budget.can_afford_us(650) {
             return;
         }
         for c in 0..a - 6 {
             let i = r * a + c;
-            if err[i] > 16 {
+            if err[i] > 16 || !peers.can_start(r, c, err[i]) {
                 continue;
             }
             // Start at TL, or at TR when the TL finder is occluded.
@@ -445,6 +485,96 @@ mod tests {
     use core::sync::atomic::AtomicBool;
     use qristal_codec::{encode_str, EcLevel, EncodeOptions};
     use qristal_hal::{BudgetPolicy, FixedClock};
+    #[test]
+    fn finder_mismatches_match_all_49_samples_at_every_origin() {
+        let mut seed = 207u32;
+        for (w, h, pitch) in [
+            (20, 25, 1.),
+            (21, 21, 1.),
+            (95, 86, 3.25),
+            (255, 242, 1.),
+            (65, 256, 1.),
+        ] {
+            let pixels: Vec<_> = (0..w * h)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    126 + ((seed >> 30) as u8)
+                })
+                .collect();
+            let peak = Peak {
+                pitch,
+                strength: 1.,
+                origin: [0.25, 0.375],
+            };
+            let result = finder_errors(&pixels, w, h, peak);
+            if w == 20 || h == 256 {
+                assert!(result.is_none());
+                continue;
+            }
+            let (a, b, errors) = result.unwrap();
+            for r in 0..b {
+                for c in 0..a {
+                    let mut expected = 49;
+                    if r + 6 < b && c + 6 < a {
+                        expected = 0;
+                        for i in 0usize..7 {
+                            for j in 0usize..7 {
+                                let x = (peak.origin[0] + (c + i) as f64 * pitch).round() as usize;
+                                let y = (peak.origin[1] + (r + j) as f64 * pitch).round() as usize;
+                                let dark = i.abs_diff(3).max(j.abs_diff(3)) != 2;
+                                expected += u8::from((pixels[y * w + x] < 128) != dark);
+                            }
+                        }
+                    }
+                    assert_eq!(errors[r * a + c], expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_accepted_finder_triple_survives_the_span_bounds() {
+        let mut grid = [49; 8 * 8];
+        let mut peers = PeerBounds::new(&grid, 8);
+        for tl in 0..=49u8 {
+            for tr in 0..=49u8 {
+                for bl in 0..=49u8 {
+                    let ordinary = tl <= 16
+                        && ((tl + tr + bl <= 42 && tr.max(bl) <= 19) || tl + tr.min(bl) <= 4);
+                    let missing = tl > 16 && tr + bl <= 4;
+                    if ordinary || missing {
+                        assert!(tl.min(tr).min(bl) <= 14);
+                    }
+                    if ordinary {
+                        peers.rows[0][2] = tr;
+                        peers.cols[0][2] = bl;
+                        assert!(peers.can_start(0, 0, tl));
+                    }
+                    if missing {
+                        assert!(peers.can_start(0, 0, tr));
+                    }
+                }
+            }
+        }
+        // Wrong phase or a diagonal neighbor cannot qualify as a peer.
+        grid[0] = 16;
+        grid[1] = 0;
+        grid[2 * 8 + 2] = 0;
+        assert!(!PeerBounds::new(&grid, 8).can_start(0, 0, 16));
+        for span in (14..=170usize).step_by(4) {
+            let n = span + 1;
+            let mut err = vec![49; n * n];
+            for (r, c) in [(0, 0), (span, 0), (0, span), (span, span)] {
+                err[r * n + c] = 14;
+            }
+            let p = PeerBounds::new(&err, n);
+            for (r, c) in [(0, 0), (span, 0), (0, span), (span, span)] {
+                assert!(p.can_start(r, c, 14));
+                assert!(!p.can_start(r, c, 15));
+            }
+        }
+    }
+
     #[test]
     fn recovers_translated_pitch_and_physical_centers_in_all_quarter_turns() {
         let version = Version::new(3).unwrap();

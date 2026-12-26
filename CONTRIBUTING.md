@@ -32,7 +32,7 @@ When reporting performance, compare the same input keys, budgets, policies and e
 
 ## Maintaining a release
 
-Keep the source version, dependency versions and SDK metadata in sync. The field app has its own version. When updating the published measurement tables, retain the old reports, write new runs to temporary paths and verify the policy of both binaries. Remove exploratory decoded bytes and text before adding the [reports](bench/baselines/) to Git. Recheck the [benchmark summary](docs/BENCHMARKS.md), [integration examples](docs/INTEGRATION.md) and [changelog](CHANGELOG.md). A version tag starts the [publication workflow](.github/workflows/release.yml). A push to main runs CI.
+Keep the source version, dependency versions and SDK metadata in sync. The field app has its own version. When updating the published measurement tables, retain the old reports, write new runs to temporary paths and verify the policy of both binaries. Remove exploratory decoded bytes and text before adding the [reports](bench/baselines/) to Git. Recheck the [benchmark summary](docs/BENCHMARKS.md), [integration examples](docs/INTEGRATION.md) and [changelog](CHANGELOG.md). A version tag starts the [publication workflow](.github/workflows/release.yml). A push to main runs CI. After CI passes, tag the tested commit with the exact version, such as `v0.6.0`. Tag builds repeat the checks and package the tested Web and Android SDKs alongside eight native archives. Confirm the version, target commit, asset list and SHA-256 sums on GitHub. Treat registry availability separately. The publication jobs use `CARGO_REGISTRY_TOKEN` and `NPM_TOKEN` when configured. Enable `JSR_PUBLISH` only after linking the JSR package to the repository for OIDC.
 
 ## License
 

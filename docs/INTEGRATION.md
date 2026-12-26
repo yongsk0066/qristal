@@ -1,6 +1,17 @@
-# Integrating qristal 0.5.0
+# Integrating qristal 0.6.0
 
-Use the [Rust API](#rust), [Android AAR](#android), [Web SDK](#web), [C99 ABI](#c99) or [CLI](#command-line) from the same checkout. This guide works before any registry publication.
+Use the [Rust API](#rust), [Android AAR](#android), [Web SDK](#web), [C99 ABI](#c99) or [CLI](#command-line) from the same checkout. You can also download the [0.6.0 release](https://github.com/yongsk0066/qristal/releases/tag/v0.6.0).
+
+## Use the release files
+
+Download the asset for your platform and `SHA256SUMS.txt`. Compare the matching entry against `shasum -a 256 <file>` on macOS or `sha256sum <file>` on Linux. For the Rust crates use the source tag. The commands below use a local checkout or a downloaded file and need no registry entry.
+
+| File after the `qristal-v0.6.0-` prefix | Contents |
+| --- | --- |
+| Target triple with `.tar.gz` or `.zip` | CLI, C header, libraries, CMake and pkg-config metadata. The musl archive uses a static library. The universal macOS archive includes Intel and Apple Silicon. |
+| `android-analytic.aar` or `android-adaptive.aar` | Choose one. Both bundle arm64-v8a, armeabi-v7a and x86_64. Use the Adaptive archive for the fitted policies and select the policy when opening the engine. |
+| `web.tgz` | Install with `npm install ./qristal-v0.6.0-web.tgz`. This includes the Analytic Wasm module. |
+| `web-analytic.wasm` or `web-adaptive.wasm` | Standalone Wasm modules for a custom loader. Keep the wrapper and binary at the same version. |
 
 ## Choose a budget and policy
 
@@ -22,7 +33,7 @@ Create a binary crate beside the `qristal` checkout and add the dependency below
 
 ```toml
 [dependencies]
-qristal-vision = { path = "../qristal/crates/qristal-vision", version = "0.5.0" }
+qristal-vision = { path = "../qristal/crates/qristal-vision", version = "0.6.0" }
 ```
 
 The example encodes a QR, renders it into a packed Gray8 buffer and reads it with a trace. The quiet zone is four modules on each side.
@@ -64,6 +75,8 @@ fn main() {
 
 Use `ImageView::with_stride` for padded buffers. Pass a `BudgetPolicy::from_deadline_ms(deadline_ms, max_symbols)` in `DecodeConfig` for custom budgets. Use `decode` when no diagnostic snapshot is needed. For explicit worker and cancellation control, pass a pool, trace sink and `Some(&AtomicBool)` to `decode_with_pool_trace_and_abort`. Collect the trace on the original invocation. A second call may use different observations.
 
+If your adapter copies the image before core entry, `VisionEngine::decode_with_control` accepts a `FrameControl` with `preparation_us` and an optional `abort_flag`. Pass the original policy and the measured preparation time once. Reducing the requested deadline yourself as well would charge twice and can select a different evaluation limit. A direct view has no transfer to charge.
+
 To opt in, add `features = ["learned-lattice"]` to the dependency and construct `VisionEngine::with_lattice_policy(qristal_vision::LatticePolicy::Adaptive)`. For embedded work, the trace, HAL and codec crates support `no_std` with `alloc` and default features disabled. Choose the codec's `decode` and `encode` features as needed.
 
 ## Android
@@ -84,6 +97,8 @@ The [field app](../apps/field-android/README.md) records observations and option
 Use `npm --prefix packages/web run build` to build the ESM wrapper against the committed Analytic module. For a local test package run `npm pack` inside `packages/web`. The [Web SDK](../packages/web/README.md) includes a runnable round trip and the Adaptive rebuild commands.
 
 Worker threads help keep camera UI responsive. Decode calls are synchronous. Keep at most one pending camera frame if the capture rate exceeds the read rate. Inspect `engine.observationPolicy`, `result.searchStatus` and `result.trace?.sampling`. The Web reader takes QRS1 revisions 0 and 1.
+
+With the bundled binary, a positive Web deadline includes buffer preparation and transfer into Wasm. `timings.totalUs` starts inside the engine. To measure the full synchronous call, bracket `decodeRgba` or `decodeGray` with `performance.now()`. Neither clock measures how long the camera frame waited in your queue. The [Web SDK](../packages/web/README.md#reading-a-camera-frame) also describes the compatibility path.
 
 ## C99
 

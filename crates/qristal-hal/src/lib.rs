@@ -133,42 +133,35 @@ fn rgba_row_to_luma_scalar<const BGRA: bool>(row: &[u8], out: &mut [u8]) {
 #[inline]
 fn rgba_row_to_luma_wasm<const BGRA: bool>(row: &[u8], out: &mut [u8]) {
     use core::arch::wasm32::*;
-    let pixels = out.len();
-    let chunks = pixels / 4;
-    let mask = u32x4_splat(0xFF);
-    let (c0, c2) = if BGRA {
-        (u32x4_splat(LUMA_Q16_B), u32x4_splat(LUMA_Q16_R))
+    // R and B already occupy the low bytes of two adjacent i16 lanes.
+    // Both coefficients fit signed 16 bits. G needs a full u32 multiply.
+    // Round once per pixel *before* any 2x2 box reduction.
+    let (a, b) = if BGRA {
+        (LUMA_Q16_B, LUMA_Q16_R)
     } else {
-        (u32x4_splat(LUMA_Q16_R), u32x4_splat(LUMA_Q16_B))
+        (LUMA_Q16_R, LUMA_Q16_B)
     };
-    let c1 = u32x4_splat(LUMA_Q16_G);
-    let half = u32x4_splat(32_768);
-
-    for i in 0..chunks {
-        let base = i * 4;
-        // SAFETY: `base * 4 + 16 <= row.len()`.
-        let v = unsafe { v128_load(row.as_ptr().add(base * 4) as *const v128) };
-        let ch0 = v128_and(v, mask);
-        let ch1 = v128_and(u32x4_shr(v, 8), mask);
-        let ch2 = v128_and(u32x4_shr(v, 16), mask);
-        let acc = i32x4_add(
-            i32x4_add(i32x4_mul(ch0, c0), i32x4_mul(ch1, c1)),
-            i32x4_add(i32x4_mul(ch2, c2), half),
-        );
-        let y = u32x4_shr(acc, 16);
-        let y0 = u32x4_extract_lane::<0>(y) as u8;
-        let y1 = u32x4_extract_lane::<1>(y) as u8;
-        let y2 = u32x4_extract_lane::<2>(y) as u8;
-        let y3 = u32x4_extract_lane::<3>(y) as u8;
-        out[base] = y0;
-        out[base + 1] = y1;
-        out[base + 2] = y2;
-        out[base + 3] = y3;
+    let rb = u32x4_splat(a | (b << 16));
+    let four = |v| {
+        let pair = i32x4_dot_i16x8(v128_and(v, u16x8_splat(255)), rb);
+        let g = v128_and(u32x4_shr(v, 8), u32x4_splat(255));
+        let sum = i32x4_add(pair, i32x4_mul(g, u32x4_splat(LUMA_Q16_G)));
+        u32x4_shr(i32x4_add(sum, u32x4_splat(32_768)), 16)
+    };
+    let mut chunks = out.chunks_exact_mut(16);
+    let mut input = row;
+    for dst in &mut chunks {
+        let (src, tail) = input.split_at(64);
+        input = tail;
+        // SAFETY: four unaligned 16-byte reads fit src, the store fits dst.
+        unsafe {
+            let ptr = src.as_ptr().cast::<v128>();
+            let lo = u16x8_narrow_i32x4(four(v128_load(ptr)), four(v128_load(ptr.add(1))));
+            let hi = u16x8_narrow_i32x4(four(v128_load(ptr.add(2))), four(v128_load(ptr.add(3))));
+            v128_store(dst.as_mut_ptr().cast(), u8x16_narrow_i16x8(lo, hi));
+        }
     }
-    let rem = chunks * 4;
-    if rem < pixels {
-        rgba_row_to_luma_scalar::<BGRA>(&row[(rem * 4)..], &mut out[rem..]);
-    }
+    rgba_row_to_luma_scalar::<BGRA>(input, chunks.into_remainder());
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -262,42 +255,7 @@ unsafe fn rgba_row_to_luma_avx2<const BGRA: bool>(row: &[u8], out: &mut [u8]) {
 /// and 256-bin histogram using the fastest available ISA (`AVX2`, `NEON`, `Wasm SIMD128`, or `Scalar`).
 /// All SIMD paths compute the exact Q16 BT.709 formula, guaranteeing bit-identical cross-platform outputs.
 pub fn extract_luma_and_histogram(view: ImageView<'_>, dst_gray: &mut [u8], hist: &mut [u32; 256]) {
-    let pixels = view.width * view.height;
-    assert!(dst_gray.len() >= pixels);
-    hist.fill(0);
-
-    match view.format {
-        PixelFormat::Gray8 => {
-            for y in 0..view.height {
-                let src = &view.data[(y * view.row_stride)..(y * view.row_stride + view.width)];
-                let dst = &mut dst_gray[(y * view.width)..((y + 1) * view.width)];
-                dst.copy_from_slice(src);
-                for &g in src {
-                    hist[usize::from(g)] += 1;
-                }
-            }
-        }
-        PixelFormat::Rgba8 => {
-            for y in 0..view.height {
-                let row = &view.data[(y * view.row_stride)..(y * view.row_stride + view.width * 4)];
-                let dst = &mut dst_gray[(y * view.width)..((y + 1) * view.width)];
-                dispatch_rgba_row::<false>(row, dst);
-                for &g in dst.iter() {
-                    hist[usize::from(g)] += 1;
-                }
-            }
-        }
-        PixelFormat::Bgra8 => {
-            for y in 0..view.height {
-                let row = &view.data[(y * view.row_stride)..(y * view.row_stride + view.width * 4)];
-                let dst = &mut dst_gray[(y * view.width)..((y + 1) * view.width)];
-                dispatch_rgba_row::<true>(row, dst);
-                for &g in dst.iter() {
-                    hist[usize::from(g)] += 1;
-                }
-            }
-        }
-    }
+    extract_luma_scaled_and_histogram(view, dst_gray, view.width, view.height, hist);
 }
 
 #[inline]
@@ -467,11 +425,8 @@ pub fn extract_luma_planar_strided(
     true
 }
 
-/// Extracts `L0` luma (`dst_w x dst_h`) and its 256-bin histogram from `view`:
-/// - When `dst_w == view.width && dst_h == view.height`, delegates directly to full-SIMD `extract_luma_and_histogram`.
-/// - When `view` is a higher-resolution sensor frame (e.g., `4032x3024` 12.2MP -> `2016x1512` `L0`),
-///   performs anti-aliased `2x2` box-averaged BT.709 extraction straight from the strided view in one pass,
-///   avoiding any `12MB+` intermediate full-frame allocation!
+/// Extract a packed luma plane and histogram using 1:1 conversion, a
+/// dyadic box filter, or Q16 taps for an arbitrary target resolution.
 pub fn extract_luma_scaled_and_histogram(
     view: ImageView<'_>,
     dst_gray: &mut [u8],
@@ -479,13 +434,66 @@ pub fn extract_luma_scaled_and_histogram(
     dst_h: usize,
     hist: &mut [u32; 256],
 ) {
-    assert!(dst_w > 0 && dst_h > 0 && dst_gray.len() >= dst_w * dst_h);
-    if dst_w == view.width && dst_h == view.height {
-        extract_luma_and_histogram(view, dst_gray, hist);
-        return;
-    }
+    ingest(view, dst_gray, dst_w, dst_h, hist, || true);
+}
 
+/// The same extraction under the frame's cancellation flag and deadline.
+/// On interruption the destination is scratch only. No partial histogram
+/// is committed. The caller must discard the plane before sharing it.
+#[must_use]
+pub fn extract_luma_with_budget(
+    view: ImageView<'_>,
+    dst_gray: &mut [u8],
+    dst_w: usize,
+    dst_h: usize,
+    hist: &mut [u32; 256],
+    budget: &BudgetTracker<'_>,
+) -> bool {
+    let mut counts = [0; 256];
+    if !ingest(view, dst_gray, dst_w, dst_h, &mut counts, || {
+        budget.has_time_budget()
+    }) {
+        return false;
+    }
+    *hist = counts;
+    true
+}
+
+fn ingest(
+    view: ImageView<'_>,
+    dst_gray: &mut [u8],
+    dst_w: usize,
+    dst_h: usize,
+    hist: &mut [u32; 256],
+    proceed: impl Fn() -> bool,
+) -> bool {
+    assert!(dst_w > 0 && dst_h > 0 && dst_gray.len() >= dst_w * dst_h);
     hist.fill(0);
+    // At most 32 working rows between checks (<= 65,536 L0 pixels).
+    let row_ready = |y: usize| y & 31 != 0 || proceed();
+    if view.width == dst_w && view.height == dst_h {
+        let row_bytes = if view.format == PixelFormat::Gray8 {
+            dst_w
+        } else {
+            4 * dst_w
+        };
+        for y in 0..dst_h {
+            if !row_ready(y) {
+                return false;
+            }
+            let src = &view.data[y * view.row_stride..][..row_bytes];
+            let dst = &mut dst_gray[y * dst_w..(y + 1) * dst_w];
+            match view.format {
+                PixelFormat::Gray8 => dst.copy_from_slice(src),
+                PixelFormat::Rgba8 => dispatch_rgba_row::<false>(src, dst),
+                PixelFormat::Bgra8 => dispatch_rgba_row::<true>(src, dst),
+            }
+            for &g in dst.iter() {
+                hist[usize::from(g)] += 1;
+            }
+        }
+        return proceed();
+    }
 
     // Fast Hardware-SIMD Streaming `2x2` Box Downsample (`e.g. 4032x3024 -> 2016x1512`, `~2.1ms` vs `18ms` scalar!):
     // Converts 2 rows at a time in an L1-resident `8 KB` buffer via NEON / Wasm SIMD128 `dispatch_rgba_row`
@@ -494,6 +502,9 @@ pub fn extract_luma_scaled_and_histogram(
         let pair_w = dst_w * 2;
         let mut row_pair = alloc::vec![0u8; pair_w * 2];
         for dy in 0..dst_h {
+            if !row_ready(dy) {
+                return false;
+            }
             let sy0 = dy * 2;
             let sy1 = sy0 + 1;
             match view.format {
@@ -534,7 +545,7 @@ pub fn extract_luma_scaled_and_histogram(
                 hist[usize::from(y)] += 1;
             }
         }
-        return;
+        return proceed();
     }
 
     // General Fixed-point Q16 coordinate step from `dst` -> `view` (for `> 4096px` or arbitrary aspect scales)
@@ -577,6 +588,9 @@ pub fn extract_luma_scaled_and_histogram(
     };
 
     for dy in 0..dst_h {
+        if !row_ready(dy) {
+            return false;
+        }
         let cy_q16 = (dy as u64) * step_y_q16 + (step_y_q16 >> 1);
         let y0 = ((cy_q16.saturating_sub(half_y_q16)) >> 16).min(max_sy as u64) as usize;
         let y1 = (((cy_q16 + half_y_q16) >> 16) as usize).min(max_sy);
@@ -598,6 +612,7 @@ pub fn extract_luma_scaled_and_histogram(
             hist[usize::from(y)] += 1;
         }
     }
+    proceed()
 }
 
 /// Fast SIMD bitwise polarity inversion (`buf[i] ^= 0xFF`).
@@ -699,6 +714,43 @@ pub fn downsample_2x2_box_strided(
                     + u16::from(r1[c + 1])
                     + 2)
                     >> 2) as u8;
+            }
+        }
+        return;
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        use core::arch::wasm32::*;
+        // Pairwise widening adds keep all four taps and the rounding bias
+        // in [2, 1022]. Two rounded averages would change the low bit.
+        let mean = |a, b| {
+            let sum = i16x8_add(
+                u16x8_extadd_pairwise_u8x16(a),
+                u16x8_extadd_pairwise_u8x16(b),
+            );
+            u16x8_shr(i16x8_add(sum, u16x8_splat(2)), 2)
+        };
+        for y in 0..hh {
+            let a = &src[(2 * y) * stride..][..width];
+            let b = &src[(2 * y + 1) * stride..][..width];
+            let row = &mut dst[y * hw..(y + 1) * hw];
+            for (i, out) in row.chunks_exact_mut(16).enumerate() {
+                // SAFETY: each 16 output pixels have two complete spans of
+                // 32 source bytes. The last row needs no trailing padding.
+                unsafe {
+                    let ap = a.as_ptr().add(i * 32).cast::<v128>();
+                    let bp = b.as_ptr().add(i * 32).cast::<v128>();
+                    let lo = mean(v128_load(ap), v128_load(bp));
+                    let hi = mean(v128_load(ap.add(1)), v128_load(bp.add(1)));
+                    v128_store(out.as_mut_ptr().cast(), u8x16_narrow_i16x8(lo, hi));
+                }
+            }
+            for x in hw / 16 * 16..hw {
+                let c = 2 * x;
+                let s =
+                    u16::from(a[c]) + u16::from(a[c + 1]) + u16::from(b[c]) + u16::from(b[c + 1]);
+                row[x] = ((s + 2) >> 2) as u8;
             }
         }
         return;
@@ -1383,6 +1435,25 @@ pub trait ParallelPool: Sync {
         R: Send,
         F: Fn(usize, &T) -> R + Sync;
 
+    /// Use one absolute cutoff for both launch and cooperative polling.
+    /// The caller still owns the parent window after the barrier. This does
+    /// not reset the frame counters or charge the time twice.
+    fn map_scoped_tiles<T, R, F>(
+        &self,
+        stage: &'static str,
+        units: usize,
+        items: &[T],
+        budget: &BudgetTracker<'_>,
+        f: F,
+    ) -> Vec<Option<R>>
+    where
+        T: Sync,
+        R: Send,
+        F: Fn(usize, &T, &BudgetTracker<'_>) -> Option<R> + Sync,
+    {
+        self.map_tiles(stage, units, items, budget, |i, item| f(i, item, budget))
+    }
+
     /// Run a fixed decomposition in input order. An unfinished tile is
     /// distinct from a finished, empty result. The label and workload
     /// (e.g. pixels or points) are for optional dispatch measurements.
@@ -1448,14 +1519,42 @@ impl Default for NativeWorkStealingPool {
 
 #[cfg(feature = "std")]
 impl NativeWorkStealingPool {
+    const LAUNCH_US: u64 = 250;
+
     /// Executor for an already partitioned array of short contiguous tiles.
     /// A rough cost (w-1) * launch + n * tile / w suggests sqrt(n) workers
     /// if the two units are comparable. Long independent jobs keep their
     /// original width. This never changes a tile boundary.
     pub fn for_tiles(&self, n: usize, budget: &BudgetTracker<'_>) -> Self {
+        self.tile_execution(n, budget, true, true).0
+    }
+
+    /// Factorial control for the benchmark executor only. The tile
+    /// boundaries, cancellation checks and join order are unchanged.
+    /// Returns the executor, width before the deadline check, estimated
+    /// launch cost and remaining time at that check (if it ran).
+    #[cfg(feature = "observation-study")]
+    pub fn study_tiles(
+        &self,
+        n: usize,
+        budget: &BudgetTracker<'_>,
+        bound_width: bool,
+        gate: bool,
+    ) -> (Self, usize, u64, Option<u64>) {
+        self.tile_execution(n, budget, bound_width, gate)
+    }
+
+    #[inline]
+    fn tile_execution(
+        &self,
+        n: usize,
+        budget: &BudgetTracker<'_>,
+        bound_width: bool,
+        gate: bool,
+    ) -> (Self, usize, u64, Option<u64>) {
         let mut hi = self.threads.min(n).max(1);
         let mut lo = 1;
-        while lo < hi {
+        while bound_width && lo < hi {
             let m = lo + (hi - lo) / 2;
             if m >= n.div_ceil(m) {
                 hi = m;
@@ -1465,17 +1564,101 @@ impl NativeWorkStealingPool {
         }
         // Don't start a new wave when there is little time to drain it.
         // The individual operations still check the common deadline.
-        let launch_us = (hi.saturating_sub(1) as u64).saturating_mul(250);
-        let threads = if launch_us > 0 && budget.remaining_us() <= launch_us {
+        let launch_us = (hi.saturating_sub(1) as u64).saturating_mul(Self::LAUNCH_US);
+        let remaining = (gate && launch_us > 0).then(|| budget.remaining_us());
+        let threads = if remaining.is_some_and(|r| r <= launch_us) {
             1
         } else {
             hi
         };
-        Self { threads }
+        (Self { threads }, hi, launch_us, remaining)
     }
 }
 #[cfg(feature = "std")]
+impl NativeWorkStealingPool {
+    /// Freeze execution width and its barrier allowance on the *parent*
+    /// deadline. Planning again on the child can turn a parallel wave into
+    /// a serial one while still charging it the full parallel join price.
+    pub fn scoped_tiles(&self, n: usize, budget: &BudgetTracker<'_>) -> TileDispatch {
+        self.scoped_plan(n, budget, true, true)
+    }
+
+    #[cfg(feature = "observation-study")]
+    pub fn study_scoped_tiles(
+        &self,
+        n: usize,
+        budget: &BudgetTracker<'_>,
+        bound_width: bool,
+        gate: bool,
+    ) -> TileDispatch {
+        self.scoped_plan(n, budget, bound_width, gate)
+    }
+
+    fn scoped_plan(
+        &self,
+        n: usize,
+        budget: &BudgetTracker<'_>,
+        bound_width: bool,
+        gate: bool,
+    ) -> TileDispatch {
+        let (initial, wanted, launch_us, remaining_us) =
+            self.tile_execution(n, budget, bound_width, gate);
+        // One launch and one join quantum per helper. Leave at least one
+        // quantum for actual work. A short tail can still run on the caller.
+        let mut executor = initial;
+        if let Some(slack) = remaining_us {
+            let helpers = slack.saturating_sub(Self::LAUNCH_US + 1) / (2 * Self::LAUNCH_US);
+            let available = usize::try_from(helpers + 1).unwrap_or(usize::MAX);
+            executor.threads = wanted.min(available);
+        }
+        let drain_us = if gate {
+            (executor.threads - 1) as u64 * Self::LAUNCH_US
+        } else {
+            0
+        };
+        TileDispatch {
+            executor,
+            drain_us,
+            wanted,
+            launch_us,
+            remaining_us,
+        }
+    }
+}
+
+/// One dispatch decision shared by production execution and the profiler.
+/// The estimates do not bound descheduling or OS thread creation.
+#[cfg(feature = "std")]
+#[derive(Clone, Copy, Debug)]
+pub struct TileDispatch {
+    pub executor: NativeWorkStealingPool,
+    pub drain_us: u64,
+    pub wanted: usize,
+    pub launch_us: u64,
+    pub remaining_us: Option<u64>,
+}
+
+#[cfg(feature = "std")]
 impl ParallelPool for NativeWorkStealingPool {
+    fn map_scoped_tiles<T, R, F>(
+        &self,
+        _stage: &'static str,
+        _units: usize,
+        items: &[T],
+        budget: &BudgetTracker<'_>,
+        f: F,
+    ) -> Vec<Option<R>>
+    where
+        T: Sync,
+        R: Send,
+        F: Fn(usize, &T, &BudgetTracker<'_>) -> Option<R> + Sync,
+    {
+        let plan = self.scoped_tiles(items.len(), budget);
+        let window = budget.reserving(plan.drain_us);
+        plan.executor
+            .map_in_window(items, Some(&window), |i, item| f(i, item, &window))
+    }
+
     fn map_tiles<T, R, F>(
         &self,
         _stage: &'static str,
@@ -1489,7 +1672,8 @@ impl ParallelPool for NativeWorkStealingPool {
         R: Send,
         F: Fn(usize, &T) -> Option<R> + Sync,
     {
-        self.for_tiles(items.len(), budget).map_indexed(items, f)
+        self.for_tiles(items.len(), budget)
+            .map_in_window(items, Some(budget), f)
     }
 
     #[inline]
@@ -1498,6 +1682,27 @@ impl ParallelPool for NativeWorkStealingPool {
     }
 
     fn map_indexed<T, R, F>(&self, items: &[T], f: F) -> Vec<R>
+    where
+        T: Sync,
+        R: Send,
+        F: Fn(usize, &T) -> R + Sync,
+    {
+        self.map_in_window(items, None, f)
+    }
+}
+
+#[cfg(feature = "std")]
+impl NativeWorkStealingPool {
+    /// The width is a ceiling. Recheck the shared queue and the remaining
+    /// launch allowance after each spawn. A smaller cohort still processes
+    /// all slots in index order at the barrier. Individual tiles own their
+    /// cancellation status.
+    pub fn map_in_window<T, R, F>(
+        &self,
+        items: &[T],
+        budget: Option<&BudgetTracker<'_>>,
+        f: F,
+    ) -> Vec<R>
     where
         T: Sync,
         R: Send,
@@ -1526,7 +1731,12 @@ impl ParallelPool for NativeWorkStealingPool {
                 local
             };
             let mut handles = Vec::with_capacity(workers - 1);
-            for _ in 1..workers {
+            for next in 1..workers {
+                if n.saturating_sub(cursor.load(Ordering::Relaxed)) <= next
+                    || budget.is_some_and(|b| b.remaining_us() <= Self::LAUNCH_US)
+                {
+                    break;
+                }
                 match std::thread::Builder::new().spawn_scoped(s, run) {
                     Ok(handle) => handles.push(handle),
                     Err(_) => break,
@@ -1552,6 +1762,49 @@ impl ParallelPool for NativeWorkStealingPool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timed_ingest_holds_partial_planes_and_preserves_completed_samples() {
+        use core::cell::Cell;
+        use core::sync::atomic::AtomicBool;
+        let abort = AtomicBool::new(true);
+        let budget =
+            BudgetTracker::with_abort(&FixedClock(0), BudgetPolicy::realtime_42ms(), Some(&abort));
+        let (w, h) = (259, 143);
+        for fmt in [PixelFormat::Gray8, PixelFormat::Rgba8, PixelFormat::Bgra8] {
+            let stride = w * 4 + 5;
+            let bytes: Vec<_> = (0..stride * h).map(|i| (i * 53 + i / 19) as u8).collect();
+            let view = ImageView::with_stride(&bytes, w, h, stride, fmt).unwrap();
+            for (dw, dh) in [(w, h), (w / 2, h / 2), (85, 67)] {
+                let mut gray = alloc::vec![255;dw*dh];
+                let mut hist = [123; 256];
+                assert!(!extract_luma_with_budget(
+                    view, &mut gray, dw, dh, &mut hist, &budget
+                ));
+                assert_eq!(hist, [123; 256]);
+                assert!(gray.iter().all(|&g| g == 255));
+                let count = Cell::new(0);
+                let mut scratch = [0; 256];
+                assert!(!ingest(view, &mut gray, dw, dh, &mut scratch, || {
+                    count.set(count.get() + 1);
+                    count.get() <= 1
+                }));
+                assert_eq!(scratch.iter().sum::<u32>() as usize, 32 * dw);
+                assert!(gray[32 * dw..].iter().all(|&g| g == 255));
+                let mut reference = alloc::vec![0;dw*dh];
+                extract_luma_scaled_and_histogram(view, &mut reference, dw, dh, &mut scratch);
+                assert!(extract_luma_with_budget(
+                    view,
+                    &mut gray,
+                    dw,
+                    dh,
+                    &mut hist,
+                    &BudgetTracker::new(&FixedClock(0), BudgetPolicy::realtime_42ms())
+                ));
+                assert_eq!((gray, hist), (reference, scratch));
+            }
+        }
+    }
 
     #[test]
     fn simd_and_scalar_luma_match_bit_identically_on_rgba_and_bgra() {
@@ -1682,6 +1935,53 @@ mod tests {
 
     #[cfg(feature = "std")]
     #[test]
+    fn tile_window_keeps_the_parent_epoch_and_ledger_and_serial_tail() {
+        let d = BudgetTracker::new(&FixedClock(8_400), BudgetPolicy::realtime_42ms());
+        let exec = NativeWorkStealingPool { threads: 8 };
+        let guarded = exec.map_scoped_tiles("fit", 320, &[(); 10], &d, |i, _, w| {
+            assert_eq!(w.start_us(), d.start_us());
+            assert_eq!(w.remaining_us(), 42_000 - 750);
+            if i == 0 {
+                w.record_evaluation();
+            }
+            (i != 3).then_some(i)
+        });
+        assert_eq!(
+            guarded,
+            (0..10).map(|i| (i != 3).then_some(i)).collect::<Vec<_>>()
+        );
+        assert_eq!(d.evaluations(), 1);
+        assert_eq!(d.remaining_us(), 42_000);
+        assert_eq!(exec.scoped_tiles(1, &d).drain_us, 0);
+        assert_eq!(
+            exec.scoped_tiles(64, &d.reserving(41_000)).executor.threads,
+            2
+        );
+        for (slack, width) in [
+            (0, 1),
+            (750, 1),
+            (751, 2),
+            (1250, 2),
+            (1251, 3),
+            (1750, 3),
+            (1751, 4),
+            (3000, 4),
+        ] {
+            let tail = d.reserving(42_000 - slack);
+            let plan = exec.scoped_tiles(10, &tail);
+            assert_eq!(plan.wanted, 4);
+            assert_eq!(plan.executor.threads, width);
+            assert_eq!(plan.drain_us, (width - 1) as u64 * 250);
+            assert_eq!(plan.remaining_us, Some(slack));
+            let rows = exec.map_scoped_tiles("fit", 320, &[(); 10], &tail, |_, _, w| {
+                Some(w.remaining_us())
+            });
+            assert_eq!(rows, vec![Some(slack - plan.drain_us); 10]);
+        }
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
     fn continuous_tiles_keep_order_and_claim_once_even_when_execution_width_shrinks() {
         use core::sync::atomic::{AtomicBool, AtomicU64};
         struct Clock(AtomicU64);
@@ -1711,6 +2011,22 @@ mod tests {
             clock
                 .0
                 .store(d.remaining_us() + clock.now_us() - us, Ordering::Relaxed);
+            #[cfg(feature = "observation-study")]
+            for (width, gate, planned, actual) in [
+                (false, false, 8, 8),
+                (true, false, 4, 4),
+                (false, true, 8, 1),
+                (true, true, 4, if us == 750 { 1 } else { 4 }),
+            ] {
+                let (exec, request, estimate, remaining) = pool.study_tiles(10, &d, width, gate);
+                assert_eq!(request, planned);
+                assert_eq!(exec.threads, actual);
+                assert_eq!(estimate, (planned - 1) as u64 * 250);
+                assert_eq!(remaining, gate.then_some(us));
+                if width && gate {
+                    assert_eq!(actual, pool.for_tiles(10, &d).threads);
+                }
+            }
             let visits: Vec<_> = (0..10).map(|_| AtomicUsize::new(0)).collect();
             let values = pool.map_tiles("test", 10, &visits, &d, |i, visit| {
                 assert_eq!(visit.fetch_add(1, Ordering::Relaxed), 0);

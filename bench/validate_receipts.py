@@ -125,17 +125,32 @@ def audit_frame(rows, call, legacy, roots, graphs, stats):
     stats["calls"] += 1
 
 
-def audit_clock(rows, call, stats):
+def action_key(token):
+    """The empty start of an interval means the beginning of this frame."""
+    end, separator, start = token.partition("|")
+    require(end and "|" not in start, "invalid action key")
+    return end, start if separator else None
+
+
+def check_interval(token, previous, transitions):
+    end, start = action_key(token)
+    require(start == (previous if transitions else None), "wrong action predecessor")
+    return end
+
+
+def audit_clock(rows, call, stats, transitions):
     require(len(rows["K"]) == 1 and not rows["G"], "incomplete cost coverage")
     mode, count, total = rows["K"][0][2:]
     require(mode in ("measure", "scripted"), "invalid clock mode")
     events = rows["C"]
-    require(int(count) == len(events) == len(rows["B"]), "unmatched cost or charge")
+    require(events and int(count) == len(events) == len(rows["B"]), "unmatched cost or charge")
     elapsed, previous, ids = 0, (0, 0, 0), set()
+    last = ""
     for c, b in zip(events, rows["B"], strict=True):
         token, cost, end, source = c[2:]
-        require(token == b[2] and token not in ids, "missing or duplicated action")
-        ids.add(token)
+        last = check_interval(token, last, transitions)
+        require(token == b[2] and last not in ids, "missing or duplicated action")
+        ids.add(last)
         require(source == ("measured" if mode == "measure" else mode), "mixed clocks")
         elapsed += int(cost)
         require(int(cost) >= 0 and int(end) == elapsed, "invalid elapsed time")
@@ -159,7 +174,8 @@ def audit(tsv, legacy=False):
             if row[0] in set("OXAIHDRJPNTCBKG"):
                 records[row[1]][row[0]].append(row)
     roots, graphs, totals, seen = set(), {}, Counter(), set()
-    clocked = any(r.get("K") or r.get("C") for r in records.values())
+    clocked = any(r.keys() & {"K", "C", "B", "T", "G"} for r in records.values())
+    transitions = next(("|" in c[2] for r in records.values() for c in r["C"]), False)
     bounded = any(r.get("N") for r in records.values())
     previous, track = "", ""
     with tsv.open() as f:
@@ -187,7 +203,7 @@ def audit(tsv, legacy=False):
                 else:
                     totals["engine_boundary_unknown"] += 1
                 if clocked:
-                    audit_clock(rows, call, totals)
+                    audit_clock(rows, call, totals, transitions)
                 for i, h in enumerate(rows["H"]):
                     if h[7] == "kept-graph":
                         require(h[5] == "none" and h[6] == "fresh" and

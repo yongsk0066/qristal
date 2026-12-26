@@ -16,6 +16,40 @@ use qristal_trace::SamplingSource;
 
 type Point = [f64; 2];
 
+/// First condition that stopped a registration attempt. A caller may still
+/// try a different radius, so an abandoned fit is not a failed QR decode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FitStop {
+    AlreadyAssessed,
+    InvalidGrid,
+    IneligibleSource,
+    CleanProjective,
+    AdmissionTime,
+    EvaluationLimit,
+    CleanRegular,
+    Template,
+    Residual,
+    Support,
+    Pitch,
+    SeedTime,
+    SeedSolve,
+    RefinementTime,
+    SparseEdges,
+    RefinementSolve,
+    PilotTime,
+    PilotSupport,
+    SamplingTime,
+    Orientation,
+    LostSupport,
+    Outside,
+    SignImprovement,
+    ContrastTime,
+    Contrast,
+    VerificationTime,
+    Unverified,
+    CodeChanged,
+}
+
 // A cubic seed has 10 coefficients per axis. The quartic terms are enabled
 // only for optical updates. Fitting them to a partial seed is ill conditioned.
 const SEED: usize = 10;
@@ -192,11 +226,17 @@ fn supported(read: &SoftGrid, bits: &[u8]) -> Vec<usize> {
     good
 }
 
-fn seed(xy: &[Point], n: usize, sites: &[usize], s2: f64, b: &BudgetTracker<'_>) -> Option<Map> {
+fn seed(
+    xy: &[Point],
+    n: usize,
+    sites: &[usize],
+    s2: f64,
+    b: &BudgetTracker<'_>,
+) -> Result<Map, FitStop> {
     let mut map = [[0.; 2]; TERMS];
     for iteration in 0..4 {
         if !b.can_afford_us(150) {
-            return None;
+            return Err(FitStop::SeedTime);
         }
         let mut a = [[0.; SEED]; SEED];
         let mut rhs = [[0.; SEED]; 2];
@@ -224,13 +264,14 @@ fn seed(xy: &[Point], n: usize, sites: &[usize], s2: f64, b: &BudgetTracker<'_>)
             }
         }
         for (axis, r) in rhs.iter().enumerate() {
-            let coeff = solve_damped_linear_system(a.as_flattened(), r, SEED, 1e-9)?;
+            let coeff = solve_damped_linear_system(a.as_flattened(), r, SEED, 1e-9)
+                .ok_or(FitStop::SeedSolve)?;
             for (pair, v) in map.iter_mut().zip(coeff) {
                 pair[axis] = v;
             }
         }
     }
-    Some(map)
+    Ok(map)
 }
 
 struct Exposure<'a> {
@@ -276,12 +317,12 @@ impl Exposure<'_> {
     /// Compare measured contrast inside both sides of an expected
     /// transition. A low bit error count alone can hide displaced edges
     /// inside constant regions. Use the same offsets and signs on both maps.
-    fn edge_support(&self, xy: &[Point], b: &BudgetTracker<'_>) -> Option<f64> {
+    fn edge_support(&self, xy: &[Point], b: &BudgetTracker<'_>) -> Result<f64, FitStop> {
         let mut score = 0.;
         let n = self.n;
         for row in 0..n {
             if row % 8 == 0 && !b.can_afford_us(100) {
-                return None;
+                return Err(FitStop::ContrastTime);
             }
             for i in row * n..(row + 1) * n {
                 for j in [i + 1, i + n] {
@@ -309,7 +350,7 @@ impl Exposure<'_> {
                 }
             }
         }
-        Some(score)
+        Ok(score)
     }
 
     fn refine(
@@ -318,7 +359,7 @@ impl Exposure<'_> {
         initial: &Map,
         b: &BudgetTracker<'_>,
         cubic: bool,
-    ) -> Option<usize> {
+    ) -> Result<usize, FitStop> {
         let mut a = [[0.; DOF]; DOF];
         let mut rhs = [0.; DOF];
         let n = self.n;
@@ -333,7 +374,7 @@ impl Exposure<'_> {
         };
         for y in 0..n {
             if y % 4 == 0 && !b.can_afford_us(140) {
-                return None;
+                return Err(FitStop::RefinementTime);
             }
             for x in 0..n {
                 let i = y * n + x;
@@ -379,7 +420,7 @@ impl Exposure<'_> {
             }
         }
         if used < 2 * DOF {
-            return None;
+            return Err(FitStop::SparseEdges);
         }
         for j in 0..DOF {
             for k in 0..j {
@@ -387,12 +428,13 @@ impl Exposure<'_> {
             }
             rhs[j] += 0.1 * (initial[j % TERMS][j / TERMS] - map[j % TERMS][j / TERMS]);
         }
-        let d = solve_damped_linear_system(a.as_flattened(), &rhs, DOF, 0.1)?;
+        let d = solve_damped_linear_system(a.as_flattened(), &rhs, DOF, 0.1)
+            .ok_or(FitStop::RefinementSolve)?;
         for j in 0..TERMS {
             map[j][0] += d[j];
             map[j][1] += d[TERMS + j];
         }
-        Some(used)
+        Ok(used)
     }
 }
 
@@ -445,6 +487,8 @@ fn orient(xy: &mut [Point], n: usize, s2: f64) -> Option<()> {
 }
 
 pub(crate) struct Fit {
+    #[cfg(feature = "observation-study")]
+    raw: Vec<f32>,
     pub centers: Vec<Point>,
     pub read: SoftGrid,
     pub payload: DecodedQrPayload,
@@ -509,6 +553,8 @@ fn has_inverted_cell(xy: &[Point], n: usize) -> bool {
 }
 
 struct Candidate {
+    #[cfg(feature = "observation-study")]
+    raw: Vec<f32>,
     centers: Vec<Point>,
     read: SoftGrid,
     edges: usize,
@@ -529,47 +575,175 @@ fn retry_cost(count: usize) -> u64 {
     800 + 2 * count as u64
 }
 
+#[inline]
+pub(crate) fn review_read(
+    gray: &[u8],
+    width: usize,
+    height: usize,
+    input: Input<'_>,
+    budget: &BudgetTracker<'_>,
+    review: &mut Review,
+    #[cfg(feature = "observation-study")] study: Option<&crate::study::Study>,
+    #[cfg(feature = "observation-study")] channel: &'static str,
+) -> Option<Fit> {
+    #[cfg(feature = "observation-study")]
+    if let Some(s) = study {
+        s.record(budget, || crate::study::Evidence::Read {
+            channel,
+            sample: crate::study::Sample::measured(
+                input.module_xy,
+                input.soft_grid,
+                input.sampling,
+                Some(input.payload),
+            ),
+        });
+    }
+    measured_fit(
+        gray,
+        width,
+        height,
+        input,
+        budget,
+        review,
+        #[cfg(feature = "observation-study")]
+        study,
+    )
+}
+
+#[cfg(feature = "observation-study")]
+mod direct;
+#[cfg(feature = "observation-study")]
+pub(crate) use direct::audit_direct;
+
+fn measured_fit(
+    gray: &[u8],
+    width: usize,
+    height: usize,
+    input: Input<'_>,
+    budget: &BudgetTracker<'_>,
+    review: &mut Review,
+    #[cfg(feature = "observation-study")] study: Option<&crate::study::Study>,
+) -> Option<Fit> {
+    let result = register_once(
+        gray,
+        width,
+        height,
+        input,
+        budget,
+        review,
+        #[cfg(feature = "observation-study")]
+        study,
+    );
+    #[cfg(feature = "observation-study")]
+    if let (Some(s), Err(stop)) = (study, &result) {
+        s.record(budget, || crate::study::Evidence::StoppedFit {
+            stop: *stop,
+            alternate: false,
+        });
+    }
+    let fit = result.ok();
+    #[cfg(feature = "observation-study")]
+    if let Some(s) = study {
+        s.record(budget, || crate::study::Evidence::Registration {
+            outcome: if fit.is_some() {
+                "verified"
+            } else if matches!(review, Review::Assessed) {
+                "assessed"
+            } else {
+                "unresolved"
+            },
+            fit: fit.as_ref().map(|x| {
+                crate::study::Sample::measured(
+                    &x.centers,
+                    &x.read,
+                    SamplingSource::Adaptive,
+                    Some(&x.payload),
+                )
+                .with_raw(Some(&x.raw))
+            }),
+        });
+    }
+    fit
+}
+
+#[cfg(test)]
 pub(crate) fn register(
+    gray: &[u8],
+    width: usize,
+    height: usize,
+    input: Input<'_>,
+    budget: &BudgetTracker<'_>,
+    review: &mut Review,
+) -> Result<Fit, FitStop> {
+    register_once(
+        gray,
+        width,
+        height,
+        input,
+        budget,
+        review,
+        #[cfg(feature = "observation-study")]
+        None,
+    )
+}
+
+fn register_once(
     gray: &[u8],
     width: usize,
     height: usize,
     hit: Input<'_>,
     budget: &BudgetTracker<'_>,
     review: &mut Review,
-) -> Option<Fit> {
+    #[cfg(feature = "observation-study")] study: Option<&crate::study::Study>,
+) -> Result<Fit, FitStop> {
     if *review == Review::Assessed {
-        return None;
+        return Err(FitStop::AlreadyAssessed);
     }
     let n = hit.payload.version.matrix_size();
     let count = n * n;
     let xy = hit.module_xy;
-    if hit.soft_grid.size != n
-        || hit.soft_grid.llr.len() != count
-        || xy.len() != count
-        || !(matches!(
-            hit.sampling,
-            SamplingSource::Adaptive | SamplingSource::Global
-        ) || (hit.projective && hit.sampling == SamplingSource::Joined))
-        || (hit.projective && hit.payload.total_rs_errors_corrected == 0)
-        || !budget.can_afford_us(400 + count as u64 / 3)
-        || budget.evaluations().saturating_add(2) > budget.evaluation_limit()
+    if hit.soft_grid.size != n || hit.soft_grid.llr.len() != count || xy.len() != count {
+        return Err(FitStop::InvalidGrid);
+    }
+    if !(matches!(
+        hit.sampling,
+        SamplingSource::Adaptive | SamplingSource::Global
+    ) || (hit.projective && hit.sampling == SamplingSource::Joined))
     {
-        return None;
+        return Err(FitStop::IneligibleSource);
+    }
+    if hit.projective && hit.payload.total_rs_errors_corrected == 0 {
+        return Err(FitStop::CleanProjective);
+    }
+    if !budget.can_afford_us(400 + count as u64 / 3) {
+        return Err(FitStop::AdmissionTime);
+    }
+    if budget.evaluations().saturating_add(2) > budget.evaluation_limit() {
+        return Err(FitStop::EvaluationLimit);
     }
     let inverted = !hit.projective && has_inverted_cell(xy, n);
     if !inverted && hit.payload.total_rs_errors_corrected == 0 {
-        return None;
+        return Err(FitStop::CleanRegular);
     }
-    let bits = template(hit.payload)?;
+    let bits = template(hit.payload).ok_or(FitStop::Template)?;
     let before = residual(hit.soft_grid, &bits);
-    if before < 4 || (!inverted && (before < 8 || before * 80 < count)) || before * 3 > count {
-        return None;
+    let insufficient =
+        before < 4 || (!inverted && (before < 8 || before * 80 < count)) || before * 3 > count;
+    let sites = (!insufficient).then(|| supported(hit.soft_grid, &bits));
+    #[cfg(feature = "observation-study")]
+    if let Some(s) = study {
+        s.record(budget, || crate::study::Evidence::FitInput {
+            inverted,
+            template: bits.clone(),
+            residual: before,
+            support: sites.as_ref().map(Vec::len),
+        });
     }
-    let sites = supported(hit.soft_grid, &bits);
+    let sites = sites.ok_or(FitStop::Residual)?;
     if sites.len() * 2 < count {
-        return None;
+        return Err(FitStop::Support);
     }
-    let scale = pitch2(xy, n)?;
+    let scale = pitch2(xy, n).ok_or(FitStop::Pitch)?;
     let pilot = Pilot {
         bits: &bits,
         sites: &sites,
@@ -577,10 +751,19 @@ pub(crate) fn register(
         before,
         inverted,
     };
-    let fit = fit_supported(gray, width, height, hit, pilot, budget);
+    let fit = fit_supported(
+        gray,
+        width,
+        height,
+        hit,
+        pilot,
+        budget,
+        #[cfg(feature = "observation-study")]
+        study,
+    );
     // Keep the opportunity after an interruption. Only a completed fit
     // or a rejection with headroom for every optical step can retire it.
-    if fit.is_some() || budget.can_afford_us(retry_cost(count)) {
+    if fit.is_ok() || budget.can_afford_us(retry_cost(count)) {
         *review = Review::Assessed;
     }
     fit
@@ -600,7 +783,8 @@ fn fit_supported(
     hit: Input<'_>,
     pilot: Pilot<'_>,
     budget: &BudgetTracker<'_>,
-) -> Option<Fit> {
+    #[cfg(feature = "observation-study")] study: Option<&crate::study::Study>,
+) -> Result<Fit, FitStop> {
     let Pilot {
         bits,
         sites,
@@ -612,7 +796,7 @@ fn fit_supported(
     let n = hit.soft_grid.size;
     let count = n * n;
     let initial = seed(xy, n, sites, scale, budget)?;
-    let propose = |radius2| -> Option<Candidate> {
+    let propose = |radius2| -> Result<Candidate, FitStop> {
         let e = Exposure {
             gray,
             width,
@@ -639,36 +823,45 @@ fn fit_supported(
             steps += 1;
             if contested && steps == 1 {
                 if !budget.can_afford_us(180 + count as u64 / 5) {
-                    return None;
+                    return Err(FitStop::PilotTime);
                 }
                 centers.extend((0..count).map(|i| at(&map, i)));
                 let pilot = sample_adaptive_soft_grid(gray, width, height, &centers, n, None);
                 if losing_support(before, residual(&pilot, bits)) {
-                    return None;
+                    return Err(FitStop::PilotSupport);
                 }
                 centers.clear();
             }
         }
         if steps == 0 || !budget.can_afford_us(180) {
-            return None;
+            return Err(FitStop::SamplingTime);
         }
         centers.extend((0..count).map(|i| at(&map, i)));
-        orient(&mut centers, n, scale)?;
-        if !keeps_support(xy, |i| centers[i], sites, scale)
-            || centers.iter().any(|&[x, y]| {
-                x < 0.5 || y < 0.5 || x >= width as f64 - 1.5 || y >= height as f64 - 1.5
-            })
-        {
-            return None;
+        orient(&mut centers, n, scale).ok_or(FitStop::Orientation)?;
+        if !keeps_support(xy, |i| centers[i], sites, scale) {
+            return Err(FitStop::LostSupport);
         }
+        if centers.iter().any(|&[x, y]| {
+            x < 0.5 || y < 0.5 || x >= width as f64 - 1.5 || y >= height as f64 - 1.5
+        }) {
+            return Err(FitStop::Outside);
+        }
+        #[cfg(not(feature = "observation-study"))]
         let read = sample_adaptive_soft_grid(gray, width, height, &centers, n, None);
+        #[cfg(feature = "observation-study")]
+        let (read, raw) = super::sample_adaptive_with_raw(gray, width, height, &centers, n, None);
         let after = residual(&read, bits);
         // Cell regularity is necessary but does not establish optical
         // support. Require both lower sign error and stronger edge contrast.
-        if after * 2 > before || e.edge_support(&centers, budget)? <= e.edge_support(xy, budget)? {
-            return None;
+        if after * 2 > before {
+            return Err(FitStop::SignImprovement);
         }
-        Some(Candidate {
+        if e.edge_support(&centers, budget)? <= e.edge_support(xy, budget)? {
+            return Err(FitStop::Contrast);
+        }
+        Ok(Candidate {
+            #[cfg(feature = "observation-study")]
+            raw,
             centers,
             read,
             after,
@@ -679,13 +872,22 @@ fn fit_supported(
     // If extrapolation to the corners lacks support, test the inscribed
     // disk. Reuse the same seed and evidence. Only one result can enter
     // the codec, and a rejected verification never retries that payload.
-    let candidate = propose(radial_limit(&initial, n, scale)).or_else(|| {
+    let candidate = propose(radial_limit(&initial, n, scale)).or_else(|stop| {
         if !inverted || !budget.can_afford_us(retry_cost(count)) {
-            return None;
+            return Err(stop);
+        }
+        #[cfg(feature = "observation-study")]
+        if let Some(s) = study {
+            s.record(budget, || crate::study::Evidence::StoppedFit {
+                stop,
+                alternate: true,
+            });
         }
         propose(1.)
     })?;
     let Candidate {
+        #[cfg(feature = "observation-study")]
+        raw,
         centers,
         read,
         after,
@@ -693,16 +895,42 @@ fn fit_supported(
         steps,
     } = candidate;
     if !budget.can_afford_us(140) {
-        return None;
+        return Err(FitStop::VerificationTime);
     }
     let context = ModuleOpticalContext::with_ledger(&read, Some(budget.verification_ledger()));
     let result = decode_soft_grid_with_budget(&context, true, Some(budget));
     budget.record_evaluation();
-    let payload = result?;
-    if !same_code(hit.payload, &payload) {
-        return None;
+    let matches = result.as_ref().is_some_and(|p| same_code(hit.payload, p));
+    if !matches {
+        #[cfg(feature = "observation-study")]
+        if let Some(s) = study {
+            s.record(budget, || crate::study::Evidence::RejectedFit {
+                reason: if result.is_some() {
+                    "conflict"
+                } else if !budget.has_budget() {
+                    "interrupted"
+                } else {
+                    "no-read"
+                },
+                sample: crate::study::Sample::measured(
+                    &centers,
+                    &read,
+                    SamplingSource::Adaptive,
+                    result.as_ref(),
+                )
+                .with_raw(Some(&raw)),
+            });
+        }
+        return Err(if result.is_some() {
+            FitStop::CodeChanged
+        } else {
+            FitStop::Unverified
+        });
     }
-    Some(Fit {
+    let payload = result.ok_or(FitStop::Unverified)?;
+    Ok(Fit {
+        #[cfg(feature = "observation-study")]
+        raw,
         centers,
         read,
         payload,

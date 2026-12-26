@@ -8,6 +8,7 @@ or a CPU measurement. No inference about uninstrumented sequential code.
 import argparse
 from collections import defaultdict
 import csv
+from math import isqrt
 from pathlib import Path
 from sys import stdout
 
@@ -50,16 +51,42 @@ def join(w, y, call_us):
                 until_return_upper_ns=call_us * 1000-stop)
 
 
+def check_plan(row, flags, announced):
+    """Check the two factors against the width that actually ran, including serial gates."""
+    row.update(bound=None, gate=None, cap=None, wanted=None, launch_us=None, at_gate_us=None)
+    if not flags or row["stage"] == "map":
+        require(announced is None, "unexpected tile plan")
+        return row
+    require(announced is not None and len(announced) == 9 and announced[3:5] == flags,
+            "missing or changed tile plan")
+    bound, gate, cap, wanted, estimate = map(int, announced[3:8])
+    n = row["n"]
+    size = min(cap, 1 + isqrt(n-1) if bound and n else n)
+    require(1 <= cap <= 32 and wanted == max(1, size) and estimate == (wanted-1)*250,
+            "invalid launch estimate")
+    at_gate = announced[8]
+    if gate and estimate:
+        require(at_gate != "-" and int(at_gate) >= int(row["before_us"]), "lost gate time")
+        size = 1 if int(at_gate) <= estimate else wanted
+    else:
+        require(at_gate == "-", "spurious gate time")
+    require(size == row["width"], "planned and executed widths differ")
+    row.update(bound=bound, gate=gate, cap=cap, wanted=wanted, launch_us=estimate, at_gate_us=at_gate)
+    return row
+
+
 def parse(path):
     events = defaultdict(lambda: defaultdict(dict))
-    lengths = {}
+    lengths, factors = {}, {}
     with path.with_suffix(".log").open() as f:
         for line in f:
             r = line.rstrip("\r\n").split("\t")
             if r[0] == "Z":
-                require(len(r) == 3 and r[1] not in lengths, "duplicate/missing length")
+                require(len(r) in (3, 5) and r[1] not in lengths, "duplicate/missing length")
+                factors[r[1]] = r[3:]
+                require(set(r[3:]) <= {"0", "1"}, "invalid plan factors")
                 lengths[r[1]] = int(r[2])
-            elif r[0] in ("W", "Y"):
+            elif r[0] in ("W", "Y", "L"):
                 target = events[r[1]][r[0]]
                 i = int(r[2])
                 require(i not in target, "duplicate dispatch")
@@ -74,9 +101,10 @@ def parse(path):
             maps = events[key]
             require(total >= 0 and set(range(total)) == maps["W"].keys() == maps["Y"].keys(),
                     "incomplete dispatch")
+            require(maps["L"].keys() <= maps["W"].keys(), "orphan plan")
             for i in range(total):
-                yield dict(source=path.name, **join(maps["W"][i], maps["Y"][i],
-                                                    int(call["elapsed_us"])))
+                row = join(maps["W"][i], maps["Y"][i], int(call["elapsed_us"]))
+                yield dict(source=path.name, **check_plan(row, factors[key], maps["L"].get(i)))
     require(seen and lengths.keys() == seen == events.keys(), "unknown call")
 
 

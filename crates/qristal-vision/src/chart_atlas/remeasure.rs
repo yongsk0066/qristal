@@ -1,7 +1,7 @@
 //! A revision is tied to a particular read of the sensor and QR layout.
 //! Diagnostic sign corrections are never written into the optical grid.
 use super::{
-    build_control_grid_33x33, ranked_alignment_proposal, BudgetTracker, LatticeChartDecodeHit,
+    alignment_proposal, build_control_grid_33x33, BudgetTracker, LatticeChartDecodeHit,
     LatticeRead, SamplingSource, SoftGrid, INVALID_LUMA,
 };
 use alloc::{boxed::Box, vec, vec::Vec};
@@ -17,7 +17,8 @@ pub(super) struct Correction {
 }
 pub(super) struct Repair {
     pub hit: LatticeChartDecodeHit,
-    pub revision: Box<RevisionEvidence>,
+    /// Ordering the evidence at unchanged sites does not constitute a move.
+    pub revision: Option<Box<RevisionEvidence>>,
     pub verify_us: u64,
 }
 fn erasures(support: &[u8], grid: &SoftGrid) -> Vec<u8> {
@@ -58,6 +59,8 @@ fn dependencies(
 }
 
 pub(super) struct Reread<'a> {
+    #[cfg(feature = "observation-study")]
+    pub binding: Option<(u8, &'a crate::study::Study)>,
     pub gray: &'a [u8],
     pub width: usize,
     pub height: usize,
@@ -173,6 +176,32 @@ pub(super) fn utility(targets: &[Target], row: usize, col: usize, radius: usize)
     sum + covered.iter().sum::<usize>()
 }
 
+#[cfg(feature = "observation-study")]
+mod order;
+
+/// Enumerate real alignment sites once in QR row-major order. The old
+/// tie rule was a strict improvement on zero with the first site winning.
+fn alignment_sites(
+    version: qristal_codec::Version,
+    demand: &[Target],
+) -> impl Iterator<Item = (usize, usize)> + Clone + '_ {
+    let n = version.matrix_size();
+    let radius = (n / 3).clamp(6, 12);
+    let sites = version.alignment_centers();
+    sites.iter().flat_map(move |&r| {
+        sites.iter().filter_map(move |&c| {
+            if qristal_codec::tables::fixed_function_bit(version, r.into(), c.into()) != Some(1)
+                || (r == sites[0] && (c == sites[0] || c == *sites.last()?))
+                || (r == *sites.last()? && c == sites[0])
+            {
+                return None;
+            }
+            let (row, col) = (r as usize, c as usize);
+            Some((row * n + col, utility(demand, row, col, radius)))
+        })
+    })
+}
+
 struct ProposalState {
     projection: Projection,
     support: Vec<u8>,
@@ -192,20 +221,188 @@ pub(super) struct TrialLog {
 impl Reread<'_> {
     #[cfg(test)]
     pub fn attempt(&self, budget: &BudgetTracker<'_>) -> Option<Repair> {
-        self.attempt_logged(budget, &mut TrialLog::default())
+        #[cfg(feature = "observation-study")]
+        let placement = self
+            .binding
+            .map_or(crate::RailOrder::Off, |(_, s)| s.settings.rail);
+        #[cfg(all(feature = "observation-policy", not(feature = "observation-study")))]
+        let placement = crate::RailOrder::Off;
+        self.attempt_logged(
+            budget,
+            &mut TrialLog::default(),
+            #[cfg(feature = "observation-policy")]
+            placement,
+        )
     }
-    pub fn attempt_logged(&self, budget: &BudgetTracker<'_>, log: &mut TrialLog) -> Option<Repair> {
+
+    pub fn attempt_logged(
+        &self,
+        budget: &BudgetTracker<'_>,
+        log: &mut TrialLog,
+        #[cfg(feature = "observation-policy")] placement: crate::RailOrder,
+    ) -> Option<Repair> {
+        #[cfg(feature = "observation-study")]
+        self.event("enter", budget);
+        #[cfg(not(feature = "observation-policy"))]
+        let result = self.reread(budget, log);
+        #[cfg(feature = "observation-policy")]
+        let result = match placement {
+            crate::RailOrder::Off => self.reread(budget, log),
+            crate::RailOrder::BeforeMotion => self
+                .verify_order(budget)
+                .or_else(|| self.reread(budget, log)),
+            crate::RailOrder::AfterMotion => self
+                .reread(budget, log)
+                .or_else(|| self.verify_order(budget)),
+        };
+        #[cfg(feature = "observation-study")]
+        if self.binding.is_some() {
+            self.event(
+                if result.is_some() {
+                    "verified"
+                } else if !budget.can_afford_us(250) {
+                    "limited"
+                } else {
+                    "no-return"
+                },
+                budget,
+            );
+        }
+        result
+    }
+
+    #[cfg(feature = "observation-study")]
+    fn event(&self, phase: &'static str, budget: &BudgetTracker<'_>) {
+        if let Some((graph, study)) = self.binding {
+            study.record(budget, || crate::study::Evidence::Reread { graph, phase });
+        }
+    }
+
+    /// One optical order derived entirely from the original chart. Even
+    /// after a motion trial this cannot inspect its parity feedback or
+    /// substitute the patched grid. Both trials charge the same ledger.
+    #[cfg(feature = "observation-policy")]
+    fn verify_order(&self, budget: &BudgetTracker<'_>) -> Option<Repair> {
+        if self.xy.len() != self.read.raw.len() || self.read.adaptive.size > 57 {
+            #[cfg(feature = "observation-study")]
+            self.event("order-unsupported", budget);
+            return None;
+        }
+        if !budget.can_afford_us(500) {
+            #[cfg(feature = "observation-study")]
+            self.event("order-held", budget);
+            return None;
+        }
+        let profile = crate::llr_sampler::conditional::illumination::rail_order(
+            &self.read.raw,
+            &self.read.adaptive,
+        );
+        budget.completed("observation", "rail-profile", self.read.raw.len() as u64);
+        let Some((_dark, costs)) = profile else {
+            #[cfg(feature = "observation-study")]
+            self.event("no-rail", budget);
+            return None;
+        };
+        if !budget.can_afford_us(350) {
+            #[cfg(feature = "observation-study")]
+            self.event("order-held", budget);
+            return None;
+        }
+        #[cfg(feature = "observation-study")]
+        self.event("verify-order", budget);
+        let start = budget.elapsed_us();
+        let grid = &self.read.adaptive;
+        // Full, identical BCH copies. The existing codec precharges this
+        // order before filtration and enforces the block support reserve.
+        let result = qristal_codec::decode_ordered_grid_with_budget(grid, &costs, budget);
+        budget.record_evaluation();
+        budget.completed(
+            "observation",
+            "rail-verification",
+            self.read.raw.len() as u64,
+        );
+        let verify_us = budget.elapsed_us().saturating_sub(start);
+        #[cfg(feature = "observation-study")]
+        if let Some((graph, s)) = self.binding {
+            use crate::study::{Evidence, OrderedEvidence, Sample};
+            s.record(budget, || {
+                Evidence::Ordered(Box::new(OrderedEvidence {
+                    graph,
+                    placement: s.settings.rail,
+                    dark: _dark,
+                    sample: Sample::measured(
+                        self.xy,
+                        grid,
+                        SamplingSource::Adaptive,
+                        result.as_ref().map(|r| &r.payload),
+                    )
+                    .with_taps(&self.read.raw, &self.read.nearest),
+                    costs,
+                    verify_us,
+                    outcome: if result.is_some() {
+                        "verified"
+                    } else if !budget.has_time_budget() {
+                        "interrupted"
+                    } else {
+                        "no-return"
+                    },
+                    thresholds: result
+                        .as_ref()
+                        .map(|r| r.thresholds.clone())
+                        .unwrap_or_default(),
+                    admitted: result
+                        .as_ref()
+                        .map(|r| r.admitted.clone())
+                        .unwrap_or_default(),
+                    changed: result
+                        .as_ref()
+                        .map(|r| r.changed.clone())
+                        .unwrap_or_default(),
+                }))
+            });
+        }
+        let read = result?;
+        let (control_grid_33x33, corners_px) = build_control_grid_33x33(self.xy, grid.size);
+        Some(Repair {
+            hit: LatticeChartDecodeHit {
+                addresses: None,
+                sampling: SamplingSource::Adaptive,
+                payload: read.payload,
+                soft_grid: grid.clone(),
+                module_xy: self.xy.to_vec(),
+                stage_tag: "lattice-ordered",
+                control_grid_33x33,
+                corners_px,
+                facet_count: 1,
+                chart: None,
+            },
+            revision: None,
+            verify_us,
+        })
+    }
+
+    fn reread(&self, budget: &BudgetTracker<'_>, log: &mut TrialLog) -> Option<Repair> {
         let start = budget.elapsed_us();
         let grid = &self.read.adaptive;
         let n = grid.size;
         if n > 57
             || self.xy.len() != n * n
             || (!self.stencils.is_empty() && self.stencils.len() != n * n)
-            || !budget.can_afford_us(2200)
         {
+            #[cfg(feature = "observation-study")]
+            self.event("unsupported", budget);
             return None;
         }
-        let format = *qristal_codec::rank_soft_format_candidates(grid).first()?;
+        if !budget.can_afford_us(2200) {
+            #[cfg(feature = "observation-study")]
+            self.event("held", budget);
+            return None;
+        }
+        let Some(&format) = qristal_codec::rank_soft_format_candidates(grid).first() else {
+            #[cfg(feature = "observation-study")]
+            self.event("no-format", budget);
+            return None;
+        };
         let mut support = vec![0u8; n * n];
         for &[u, v] in self.corners {
             for r in (v - 1).max(0)..=v.min(n as i32 - 1) {
@@ -216,7 +413,13 @@ impl Reread<'_> {
             }
         }
         let erased = erasures(&support, grid);
-        let before = BlockEvidence::measure(grid, format, &erased, || budget.can_afford_us(800))?;
+        let Some(before) =
+            BlockEvidence::measure(grid, format, &erased, || budget.can_afford_us(800))
+        else {
+            #[cfg(feature = "observation-study")]
+            self.event("measure-unresolved", budget);
+            return None;
+        };
         let risk: Vec<_> = grid
             .llr
             .iter()
@@ -227,7 +430,11 @@ impl Reread<'_> {
                 (160. / (1 + depth) as f32 + 80. * (1. - (l.abs() / 6.).min(1.))) as u8
             })
             .collect();
-        let trace = before.conflicts(&risk, || budget.can_afford_us(800))?;
+        let Some(trace) = before.conflicts(&risk, || budget.can_afford_us(800)) else {
+            #[cfg(feature = "observation-study")]
+            self.event("conflict-unresolved", budget);
+            return None;
+        };
         let projection = Projection::measure(&before, budget);
         let state = ProposalState {
             support,
@@ -238,6 +445,31 @@ impl Reread<'_> {
             projection,
         };
         let influence = dependencies(&state.trace, n, self.stencils);
+        #[cfg(feature = "observation-study")]
+        if let Some((graph, study)) = self.binding {
+            study.record(budget, || crate::study::Evidence::Parent {
+                graph,
+                sample: crate::study::Sample::measured(
+                    self.xy,
+                    grid,
+                    SamplingSource::Adaptive,
+                    None,
+                )
+                .with_taps(&self.read.raw, &self.read.nearest),
+                layout: state.before.key(),
+                corner_support: state.support.clone(),
+                influence: influence.clone(),
+                support: state
+                    .trace
+                    .support
+                    .iter()
+                    .map(|p| p.module as u16)
+                    .collect(),
+                blocks: (0..state.before.block_count())
+                    .filter_map(|i| state.before.observed_block(i))
+                    .collect(),
+            });
+        }
         // Only blocks with an exact contradiction can have nonzero votes.
         // Require that its candidate error pattern actually hits the dual row.
         if format.hamming_errors <= 3
@@ -268,7 +500,43 @@ impl Reread<'_> {
             }
         }
         let demand = targets(n, &state, &influence, &erased);
-        let next = ranked_alignment_proposal(
+        let version = qristal_codec::Version::from_matrix_size(n)?;
+        if demand.is_empty() || version.alignment_centers().is_empty() {
+            #[cfg(feature = "observation-study")]
+            self.event(
+                if demand.is_empty() {
+                    "no-demand"
+                } else {
+                    "no-pattern"
+                },
+                budget,
+            );
+            return None;
+        }
+        if !budget.can_afford_us(1200) {
+            #[cfg(feature = "observation-study")]
+            self.event("alignment-held", budget);
+            return None;
+        }
+        let module = {
+            let sites = alignment_sites(version, &demand);
+            let current = sites
+                .clone()
+                .filter(|(_, s)| *s != 0)
+                .min_by_key(|&(_, s)| core::cmp::Reverse(s))
+                .map(|p| p.0);
+            #[cfg(feature = "observation-study")]
+            let current = match self.binding {
+                Some((graph, study)) => {
+                    order::choose(study, graph, grid, &state, &erased, sites, current, budget)
+                }
+                None => current,
+            };
+            current?
+        };
+        #[cfg(feature = "observation-study")]
+        self.event("search", budget);
+        let next = alignment_proposal(
             self.gray,
             self.width,
             self.height,
@@ -276,9 +544,21 @@ impl Reread<'_> {
             &state.support,
             demand,
             n,
+            module,
             budget,
-        )?;
-        self.verify(&state, next, budget, log)
+        );
+        #[cfg(feature = "observation-study")]
+        if self.binding.is_some() && next.is_none() {
+            self.event(
+                if !budget.can_afford_us(500) {
+                    "search-limited"
+                } else {
+                    "no-displacement"
+                },
+                budget,
+            );
+        }
+        self.verify(&state, next?, budget, log)
     }
     fn verify(
         &self,
@@ -287,23 +567,95 @@ impl Reread<'_> {
         budget: &BudgetTracker<'_>,
         log: &mut TrialLog,
     ) -> Option<Repair> {
+        // A generated candidate is not a failed read when admission is denied.
+        #[cfg(feature = "observation-study")]
+        if let Some((graph, study)) = self.binding {
+            study.record(budget, || crate::study::Evidence::Proposed {
+                graph,
+                alignment: proposal.alignment.clone(),
+            });
+        }
         if !budget.can_afford_us(350) {
+            #[cfg(feature = "observation-study")]
+            self.event("patch-held", budget);
             return None;
         }
-        let updated = self
-            .read
-            .patch(self.gray, self.width, self.height, self.xy, &proposal.xy)?;
+        let Some(updated) =
+            self.read
+                .patch(self.gray, self.width, self.height, self.xy, &proposal.xy)
+        else {
+            #[cfg(feature = "observation-study")]
+            self.event("patch-invalid", budget);
+            return None;
+        };
         let grid = &updated.adaptive;
-        let format = *qristal_codec::rank_soft_format_candidates(grid).first()?;
+        let Some(&format) = qristal_codec::rank_soft_format_candidates(grid).first() else {
+            #[cfg(feature = "observation-study")]
+            self.event("no-format", budget);
+            return None;
+        };
         let erased = erasures(&state.support, grid);
         // No geometry/triangulation or frame change can enter this method.
         // The optical patch recalibrates all dependent LLRs before the delta.
-        let (after, stats) = state
+        let Some((after, stats)) = state
             .before
-            .update(grid, format, &erased, false, || budget.can_afford_us(250))?;
+            .update(grid, format, &erased, false, || budget.can_afford_us(250))
+        else {
+            #[cfg(feature = "observation-study")]
+            self.event("update-unresolved", budget);
+            return None;
+        };
+        #[cfg(feature = "observation-study")]
+        self.event("verify", budget);
         let t = budget.elapsed_us();
         let result = updated.decode(budget);
         let verify_us = budget.elapsed_us().saturating_sub(t);
+        #[cfg(feature = "observation-study")]
+        if let Some((graph, study)) = self.binding {
+            study.record(budget, || {
+                let footprint = crate::study::Patch {
+                    graph,
+                    sample: crate::study::Sample::measured(
+                        &proposal.xy,
+                        grid,
+                        SamplingSource::Adaptive,
+                        None,
+                    )
+                    .with_taps(&updated.raw, &updated.nearest),
+                    global_llr: result.as_ref().and_then(|(_, soft, source)| {
+                        (*source == SamplingSource::Global)
+                            .then(|| soft.llr.iter().map(|z| z.to_bits()).collect())
+                    }),
+                    cells: (0..self.xy.len())
+                        .map(|i| {
+                            let before = self.read.adaptive.llr[i];
+                            let after = grid.llr[i];
+                            crate::study::Cell {
+                                moved: self.xy[i] != proposal.xy[i],
+                                raw: self.read.raw[i].to_bits() != updated.raw[i].to_bits(),
+                                nearest: self.read.nearest[i] != updated.nearest[i],
+                                llr: before.to_bits() != after.to_bits(),
+                                sign: (before < 0.) != (after < 0.),
+                                weak: (before.abs() < 1.) != (after.abs() < 1.),
+                            }
+                        })
+                        .collect(),
+                    levels: [self.read.levels, updated.levels],
+                    invalidated: updated.affected,
+                    layout: after.key(),
+                    revisions: (state.before.key() == after.key()).then(|| {
+                        (0..after.block_count())
+                            .filter_map(|i| state.before.revision(&after, i))
+                            .collect()
+                    }),
+                    verified: result
+                        .as_ref()
+                        .map(|(payload, _, sampling)| (*sampling, crate::study::layout(payload))),
+                    verify_us,
+                };
+                crate::study::Evidence::Patch(Box::new(footprint))
+            });
+        }
         let Some((payload, soft_grid, sampling)) = result else {
             log.no_hit = log.no_hit.saturating_add(1);
             if log.capture && log.first.is_none() {
@@ -355,7 +707,7 @@ impl Reread<'_> {
                 facet_count: 1,
                 chart: None,
             },
-            revision: Box::new(revision),
+            revision: Some(Box::new(revision)),
             verify_us,
         })
     }

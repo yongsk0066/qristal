@@ -1,7 +1,6 @@
 package dev.qristal.field
 
 import java.util.UUID
-import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.max
 
@@ -23,7 +22,7 @@ internal class Encounters {
                 ?.takeIf { distance(it.target, hit) <= max(0.28, max(it.target.span, hit.span) * 0.8) }
         }
         tracks.forEach { track ->
-            if (track !== match && (target != null || different(track.scene, scene))) {
+            if (track !== match && (target != null || differentScene(track.scene, scene))) {
                 if (track.leftAt == null) track.leftAt = now
             } else track.leftAt = null
         }
@@ -32,7 +31,7 @@ internal class Encounters {
         if (target == null) {
             votes.addLast(Vote(null, now))
             val first = missScene
-            if (first == null || different(first, scene)) {
+            if (first == null || differentScene(first, scene)) {
                 missId = UUID.randomUUID().toString()
                 missScene = scene
             }
@@ -48,8 +47,4 @@ internal class Encounters {
     }
 
     private fun distance(a: Target, b: Target) = hypot(a.x - b.x, a.y - b.y)
-
-    private fun different(a: IntArray, b: IntArray): Boolean {
-        return a.indices.sumOf { abs(a[it] - b[it]) } > a.size * 16
-    }
 }

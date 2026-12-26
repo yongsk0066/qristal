@@ -1,12 +1,12 @@
 {
   "name": "@qristal/bench",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "private": true,
   "type": "module",
   "description": "Standalone high-speed, cryptographically pinned, objective QR benchmark & ablation platform for qristal",
   "scripts": {
     "build": "cargo build --manifest-path ./Cargo.toml --release",
-    "test": "cargo test --manifest-path ./Cargo.toml --release",
+    "test": "node --test deadline.test.mjs && cargo test --manifest-path ./Cargo.toml --release",
     "ablation": "cargo run --manifest-path ./Cargo.toml --release -p qristal-bench -- ablation",
     "arena": "node ./run-arena.mjs",
     "smoke": "node ./run-grand.mjs --tier smoke",

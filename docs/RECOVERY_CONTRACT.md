@@ -1,6 +1,6 @@
 # Recovery under a time budget
 
-qristal 0.5.0 separates the evidence for a decoded payload from the evidence for its geometry. Read this with the [observation study](OBSERVATION_POLICY.md) and [engine architecture](ARCHITECTURE.md).
+qristal 0.6.0 separates the evidence for a decoded payload from the evidence for its geometry. Read this with the [observation study](OBSERVATION_POLICY.md) and [engine architecture](ARCHITECTURE.md).
 
 ## Choose one engine policy
 

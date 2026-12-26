@@ -21,6 +21,17 @@ pub(super) struct Rail {
 }
 
 impl Rail {
+    const MIN_RANGE: f32 = 32.;
+
+    fn quantile(n: usize) -> usize {
+        n * 92 / 100
+    }
+
+    fn polarity(n: usize, dark: usize, light: usize) -> Option<bool> {
+        let peak = dark.max(light);
+        (peak * 64 >= n && dark.min(light) * 4 < peak).then_some(dark > light)
+    }
+
     pub(super) fn detect(sorted: &[f32]) -> Option<Self> {
         let n = sorted.len();
         if n == 0 || !sorted[0].is_finite() || !sorted[n - 1].is_finite() {
@@ -28,16 +39,36 @@ impl Rail {
         }
         let a = sorted.partition_point(|&l| l <= 0.5);
         let b = n - sorted.partition_point(|&l| l < 254.5);
-        let dark = a > b;
-        if a.max(b) * 64 < n || a.min(b) * 4 >= a.max(b) {
-            return None;
-        }
+        let dark = Self::polarity(n, a, b)?;
+        let q = Self::quantile(n);
         let scale = if dark {
-            sorted[n * 92 / 100]
+            sorted[q]
         } else {
-            255. - sorted[n - 1 - n * 92 / 100]
+            255. - sorted[n - 1 - q]
         };
-        (scale >= 32.).then_some(Self { dark, scale })
+        (scale >= Self::MIN_RANGE).then_some(Self { dark, scale })
+    }
+
+    /// The order uses only the side of the clipped range. For the q-th
+    /// smallest distance to a rail (zero based), d[q] >= t iff at most q
+    /// distances are strictly below t. This exactly preserves quantile ties
+    /// without allocating or sorting a second copy of the measured chart.
+    #[cfg(feature = "observation-policy")]
+    pub(super) fn order_side(raw: &[f32]) -> Option<bool> {
+        let (mut a, mut b, mut below, mut above) = (0usize, 0usize, 0usize, 0usize);
+        let mut invalid = false;
+        for &l in raw {
+            // Interpolation may overshoot 255 by a few ulps. A missing tap
+            // is negative. Reject it and nonfinite inputs before ranking.
+            invalid |= !(0.0..255.5).contains(&l);
+            a += usize::from(l <= 0.5);
+            b += usize::from(l >= 254.5);
+            below += usize::from(l < Self::MIN_RANGE);
+            above += usize::from(255. - l < Self::MIN_RANGE);
+        }
+        let dark = Self::polarity(raw.len(), a, b)?;
+        let narrow = if dark { below } else { above };
+        (!invalid && narrow <= Self::quantile(raw.len())).then_some(dark)
     }
 
     pub(super) fn estimate(
@@ -137,6 +168,53 @@ mod tests {
     use qristal_hal::{BudgetPolicy, FixedClock};
 
     #[test]
+    #[cfg(feature = "observation-policy")]
+    fn ordered_side_matches_sorted_quantile_including_ties() {
+        let reference = |x: &[f32]| {
+            if x.iter().any(|v| !(0.0..255.5).contains(v)) {
+                return None;
+            }
+            let mut sorted = x.to_vec();
+            sorted.sort_unstable_by(f32::total_cmp);
+            Rail::detect(&sorted).map(|p| p.dark)
+        };
+        let check = |x: &[f32]| assert_eq!(Rail::order_side(x), reference(x));
+        check(&[]);
+        for n in [1, 2, 3, 12, 63, 64, 65, 441, 625, 3_249] {
+            let mut raw = vec![0.; n];
+            let q = n * 92 / 100;
+            for i in q.saturating_sub(1)..=(q + 1).min(n - 1) {
+                for value in [31.999, 32., 32.001] {
+                    raw.fill(0.);
+                    raw[i..].fill(value);
+                    check(&raw);
+                    for x in &mut raw {
+                        *x = 255. - *x;
+                    }
+                    check(&raw);
+                }
+            }
+            for v in [-1., f32::NAN, f32::INFINITY, 255.00003, 255.5] {
+                raw.fill(255.);
+                raw[0] = v;
+                check(&raw);
+            }
+        }
+        // Both cutoff ratios and their boundary cases, with real ties.
+        for n in [64, 65, 127, 137] {
+            let mut raw = vec![128.; n];
+            for black in 0..=12 {
+                for white in 0..=12 {
+                    raw.fill(128.);
+                    raw[..black].fill(0.5);
+                    raw[n - white..].fill(254.5);
+                    check(&raw);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn reversing_the_sensor_swaps_signs_but_cannot_reveal_clipped_bits() {
         let budget = BudgetTracker::new(&FixedClock(0), BudgetPolicy::realtime_42ms());
         let n = 21;
@@ -223,6 +301,56 @@ mod tests {
                     assert_eq!(value, q.modules[k as usize] != 0);
                 }
             }
+        }
+    }
+}
+
+#[cfg(all(test, feature = "observation-policy"))]
+mod order_tests {
+    use super::Rail;
+    use alloc::vec;
+
+    #[test]
+    fn counted_side_matches_the_sorted_quantile_including_ties() {
+        // Exercise both 1/64 occupancy and 92% range boundaries in each
+        // polarity. Do not infer the second polarity by negating the first:
+        // the actual f32 complement may round.
+        for n in [1usize, 63, 64, 65, 441, 841, 3249] {
+            let cut = n * 92 / 100;
+            for clipped in [0, n / 64, n.div_ceil(64), n / 3] {
+                for below in [cut.saturating_sub(1), cut, cut + 1] {
+                    for edge in [0.5, 32.0, 31.999998, 32.000004] {
+                        let mut raw = vec![128.; n];
+                        raw[..below].fill(edge);
+                        raw[..clipped].fill(0.);
+                        for flip in [false, true] {
+                            if flip {
+                                for y in &mut raw {
+                                    *y = 255. - *y;
+                                }
+                            }
+                            raw.rotate_left(n / 2);
+                            let mut sorted = raw.clone();
+                            sorted.sort_unstable_by(f32::total_cmp);
+                            assert_eq!(
+                                Rail::order_side(&raw),
+                                Rail::detect(&sorted).map(|r| r.dark)
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_or_unavailable_taps_cannot_open_an_order() {
+        assert_eq!(Rail::order_side(&[]), None);
+        let mut samples = [128.; 64];
+        samples[..4].fill(0.);
+        for y in [-1., f32::NAN, f32::INFINITY, 255.5] {
+            samples[8] = y;
+            assert_eq!(Rail::order_side(&samples), None);
         }
     }
 }

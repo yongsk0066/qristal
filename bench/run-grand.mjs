@@ -30,6 +30,8 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 
+import { observationPlan } from './observation-plan.mjs';
+
 const BENCH_DIR = resolve(dirname(fileURLToPath(import.meta.url)));
 const BENCH_VERSION = JSON.parse(readFileSync(join(BENCH_DIR, 'package.json'), 'utf8')).version;
 const REPO_ROOT = resolve(BENCH_DIR, '..');
@@ -37,6 +39,7 @@ const REPO_ROOT = resolve(BENCH_DIR, '..');
 function parseArgs(argv) {
   const opts = {
     adaptive: false,
+    rail: false,
     tier: 'standard', // smoke | regression | standard | full | research
     cacheDir: process.env.QRISTAL_GRAND_CACHE || join(BENCH_DIR, '.cache', 'grand'),
     outPath: null,
@@ -53,6 +56,7 @@ function parseArgs(argv) {
     if (a === '--tier') opts.tier = argv[++i];
     else if (a === '--cache-dir') opts.cacheDir = resolve(argv[++i]);
     else if (a === '--adaptive-lattice') opts.adaptive = true;
+    else if (a === '--rail-observation') opts.rail = true;
     else if (a === '--out') opts.outPath = resolve(argv[++i]);
     else if (a === '--wasm-file') opts.wasmFile = resolve(argv[++i]);
     else if (a === '--include-exploratory-payloads') opts.includeExploratoryPayloads = true;
@@ -683,6 +687,7 @@ async function main() {
     // The default Grand and Arena caches have different layouts.
     if (process.argv.slice(2).includes('--cache-dir')) args.push('--cache-dir', opts.cacheDir);
     if (opts.adaptive) args.push('--adaptive-lattice');
+    if (opts.rail) args.push('--rail-observation');
     if (opts.wasmFile) args.push('--wasm-file', opts.wasmFile);
     execFileSync(process.execPath, args, { stdio: 'inherit' });
     return;
@@ -697,14 +702,14 @@ async function main() {
   );
   if (!opts.skipBuild || !existsSync(benchBin)) {
     console.error('[grand] Building release qristal-bench...');
-    execFileSync('cargo', ['build', '--locked', '--manifest-path', join(BENCH_DIR, 'Cargo.toml'), '--release', ...(opts.adaptive ? ['--features', 'qristal-bench/adaptive-lattice'] : [])], {
+    execFileSync('cargo', ['build', '--locked', '--manifest-path', join(BENCH_DIR, 'Cargo.toml'), '--release', ...observationPlan(opts).cargo], {
       stdio: 'inherit',
     });
   }
 
   const tmpId = `${process.pid}-${Date.now()}`;
   const observationPolicy = execFileSync(benchBin, ['observation-policy'], { encoding: 'utf8' }).trim().toLowerCase();
-  if (observationPolicy !== (opts.adaptive ? 'adaptive' : 'analytic')) {
+  if (observationPolicy !== observationPlan(opts).expected) {
     throw new Error('Requested policy differs from qristal-bench. Rebuild with matching features.');
   }
   const tmpAblPath = join(tmpdir(), `qristal-grand-abl-${tmpId}.json`);

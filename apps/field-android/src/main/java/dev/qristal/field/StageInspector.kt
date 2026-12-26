@@ -231,8 +231,11 @@ private class TraceImage(private val sample: Sample, private val live: Boolean) 
             RasterUse.INPUT -> {
                 val size = run.optInt("rectifiedSize")
                 val data = bytes("rectified.gray8")
-                if (size !in 1..8192 || data?.size != size*size) Plate(null, missing)
-                else Plate(grayBitmap(data, size, size, 0, size), "샘플러가 입력받은 정류 영상 $size × $size")
+                when {
+                    size == 0 && mode == "RECTIFIED" -> Plate(null, "정류 좌표에서 판독 · 전체 영상 미기록")
+                    size !in 1..8192 || data?.size != size*size -> Plate(null, missing)
+                    else -> Plate(grayBitmap(data, size, size, 0, size), "판독과 같은 좌표·보간으로 얻은 정류 영상 ${rectifiedTitle(size)}")
+                }
             }
         }
     }

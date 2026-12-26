@@ -22,6 +22,8 @@ mod octave;
 pub mod optimal_face;
 mod reciprocal;
 mod reliability;
+#[cfg(feature = "observation-study")]
+pub(crate) mod reuse;
 pub(crate) use bands::Features as LatticeSensor;
 pub(crate) use reciprocal::MetricBranch;
 #[cfg(feature = "learned-lattice")]
@@ -44,7 +46,7 @@ use crate::geometry::FinderObs;
 use crate::pose_graph::compute_dlt_homography;
 use crate::scheduler::TwoFinderRole;
 
-/// Spatial hash grid (`CellGrid2D`) providing `O(1)` range / `k`-NN lookups without `cKDTree`.
+/// Compressed cell rows. Neighbourhood visits retain input order within each cell.
 struct CellGrid2D {
     origin_x: f64,
     origin_y: f64,
@@ -57,7 +59,14 @@ struct CellGrid2D {
 
 impl CellGrid2D {
     fn build(pts: &[[f64; 2]], cell_size: f64) -> Self {
-        if pts.is_empty() {
+        Self::from_positions(pts.iter().copied(), cell_size)
+    }
+
+    fn from_positions(
+        pts: impl ExactSizeIterator<Item = [f64; 2]> + Clone,
+        cell_size: f64,
+    ) -> Self {
+        if pts.len() == 0 {
             return Self {
                 origin_x: 0.0,
                 origin_y: 0.0,
@@ -72,7 +81,7 @@ impl CellGrid2D {
         let mut min_y = f64::INFINITY;
         let mut max_x = f64::NEG_INFINITY;
         let mut max_y = f64::NEG_INFINITY;
-        for p in pts {
+        for p in pts.clone() {
             min_x = min_x.min(p[0]);
             min_y = min_y.min(p[1]);
             max_x = max_x.max(p[0]);
@@ -83,28 +92,26 @@ impl CellGrid2D {
         let cols = (((max_x - min_x) * inv_cell).floor() as usize + 1).clamp(1, 512);
         let rows = (((max_y - min_y) * inv_cell).floor() as usize + 1).clamp(1, 512);
         let total = cols * rows;
-        let mut counts = vec![0usize; total];
-        for p in pts {
-            let cx =
-                (((p[0] - min_x) * inv_cell).floor() as isize).clamp(0, cols as isize - 1) as usize;
-            let cy =
-                (((p[1] - min_y) * inv_cell).floor() as isize).clamp(0, rows as isize - 1) as usize;
-            counts[cy * cols + cx] += 1;
-        }
+        // Assign each site just once. First accumulate end offsets, then
+        // scatter backwards to restore stable order and turn ends into starts.
         let mut offsets = vec![0usize; total + 1];
-        for i in 0..total {
-            offsets[i + 1] = offsets[i] + counts[i];
+        let mut cells = Vec::with_capacity(pts.len());
+        for p in pts {
+            let cx = (((p[0] - min_x) * inv_cell).floor() as usize).min(cols - 1);
+            let cy = (((p[1] - min_y) * inv_cell).floor() as usize).min(rows - 1);
+            let cell = cy * cols + cx;
+            offsets[cell] += 1;
+            // Both grid dimensions are capped at 512.
+            cells.push(cell as u32);
         }
-        let mut fill = offsets[..total].to_vec();
-        let mut items = vec![0usize; pts.len()];
-        for (idx, p) in pts.iter().enumerate() {
-            let cx =
-                (((p[0] - min_x) * inv_cell).floor() as isize).clamp(0, cols as isize - 1) as usize;
-            let cy =
-                (((p[1] - min_y) * inv_cell).floor() as isize).clamp(0, rows as isize - 1) as usize;
-            let b = cy * cols + cx;
-            items[fill[b]] = idx;
-            fill[b] += 1;
+        for i in 1..=total {
+            offsets[i] += offsets[i - 1];
+        }
+        let mut items = vec![0usize; cells.len()];
+        for (idx, &cell) in cells.iter().enumerate().rev() {
+            let end = &mut offsets[cell as usize];
+            *end -= 1;
+            items[*end] = idx;
         }
         Self {
             origin_x: min_x,
@@ -694,6 +701,58 @@ pub(crate) fn certify_persistent_with_budget(
 
 const MAX_SITES: usize = 2500;
 
+/// Greedy suppression uses the integer peak, before subpixel refinement.
+/// One head per cell and one link per accepted peak keep cleanup bounded by
+/// two flat buffers even when the crop has many unoccupied cells.
+struct PeakSpacing {
+    size: usize,
+    cols: usize,
+    rows: usize,
+    radius2: f64,
+    heads: Vec<u16>,
+    sites: Vec<(usize, usize, u16)>,
+}
+
+impl PeakSpacing {
+    fn new(width: usize, height: usize, radius: f64, candidates: usize) -> Self {
+        const { assert!(MAX_SITES < u16::MAX as usize) };
+        let size = radius.ceil() as usize;
+        let cols = width.div_ceil(size);
+        let rows = height.div_ceil(size);
+        Self {
+            size,
+            cols,
+            rows,
+            radius2: radius * radius,
+            heads: vec![u16::MAX; cols * rows],
+            sites: Vec::with_capacity(candidates.min(MAX_SITES)),
+        }
+    }
+
+    fn accept(&mut self, x: usize, y: usize) -> bool {
+        let (cx, cy) = (x / self.size, y / self.size);
+        for ny in cy.saturating_sub(1)..=(cy + 1).min(self.rows - 1) {
+            for nx in cx.saturating_sub(1)..=(cx + 1).min(self.cols - 1) {
+                let mut i = self.heads[ny * self.cols + nx];
+                while i != u16::MAX {
+                    let (ox, oy, next) = self.sites[i as usize];
+                    let dx = x as f64 - ox as f64;
+                    let dy = y as f64 - oy as f64;
+                    if dx * dx + dy * dy < self.radius2 {
+                        return false;
+                    }
+                    i = next;
+                }
+            }
+        }
+        debug_assert!(self.sites.len() < MAX_SITES);
+        let head = &mut self.heads[cy * self.cols + cx];
+        self.sites.push((x, y, *head));
+        *head = (self.sites.len() - 1) as u16;
+        true
+    }
+}
+
 #[inline]
 fn invert_2x2(m: [f64; 4]) -> Option<[f64; 4]> {
     let det = m[0] * m[3] - m[1] * m[2];
@@ -876,8 +935,10 @@ fn detail_grid(
     }
     let mut low = [width as f64, height as f64];
     let mut high = [0.0_f64; 2];
-    for u in [-8.5, n as f64 + 0.5] {
-        for v in [-8.5, n as f64 + 0.5] {
+    let (before, after) = tried.window.padding();
+    let span = [-3.5 - before, n as f64 + (after - 3.5)];
+    for u in span {
+        for v in span {
             let d = apply_2x2(basis, [u, v]);
             for k in 0..2 {
                 low[k] = low[k].min(tl[k] + d[k]);
@@ -936,6 +997,7 @@ fn prepare_detail_octave(
         basis.map(|v| v * scale),
         n,
         pitch * scale,
+        tried.window,
         budget,
     )?;
     Some((roi, (origin, 1. / scale)))
@@ -951,16 +1013,14 @@ fn prepare_roi(
     basis: [f64; 4],
     rough_n: usize,
     pitch_px: f64,
+    window: observation::Window,
     budget: &BudgetTracker<'_>,
 ) -> Option<PreparedRoi> {
     let inv_basis = invert_2x2(basis)?;
     let rf = rough_n as f64;
-    let quad_mod = [
-        [-5.0, -5.0],
-        [rf + 4.0, -5.0],
-        [rf + 4.0, rf + 4.0],
-        [-5.0, rf + 4.0],
-    ];
+    let (before, after) = window.padding();
+    let (lo, hi) = (-before, rf + after);
+    let quad_mod = [[lo, lo], [hi, lo], [hi, hi], [lo, hi]];
     let mut roi_x0 = width as f64;
     let mut roi_y0 = height as f64;
     let mut roi_x1 = 0.0_f64;
@@ -1011,11 +1071,8 @@ fn prepare_roi(
             let zu = z[0] + 3.5;
             let zv = z[1] + 3.5;
             // Independent tests let a whole row be masked at once.
-            let active = (line[rx] >= morph_grad_thresh)
-                & (zu >= -5.)
-                & (zu <= rf + 4.)
-                & (zv >= -5.)
-                & (zv <= rf + 4.);
+            let active =
+                (line[rx] >= morph_grad_thresh) & (zu >= lo) & (zu <= hi) & (zv >= lo) & (zv <= hi);
             inside[rx] |= i16::from(active) * bands::ACTIVE;
         }
     }
@@ -1088,8 +1145,6 @@ impl PreparedRoi {
             rh,
             x0,
             y0,
-            tl,
-            inv_basis,
             pitch_px,
             ..
         } = *self;
@@ -1104,39 +1159,18 @@ impl PreparedRoi {
             (-0.125 * (d * d) as f64).exp()
         });
         let min_dist = (pitch_px * 0.38).max(2.0);
-        let min_dist_sq = min_dist * min_dist;
-        let cell_sz = min_dist.ceil() as usize;
-        let g_cols = (rw / cell_sz).max(1) + 1;
-        let g_rows = (rh / cell_sz).max(1) + 1;
-        let mut occ: Vec<Vec<(f64, f64)>> = vec![Vec::new(); g_cols * g_rows];
-        let mut pts: Vec<[f64; 2]> = Vec::with_capacity(cands.len().min(2_600));
+        let mut occupied = PeakSpacing::new(rw, rh, min_dist, cands.len());
+        let mut pts = Vec::with_capacity(cands.len().min(MAX_SITES));
 
         for (idx, &(_, rx, ry)) in cands.iter().enumerate() {
             if idx % 32 == 0 && !budget.has_time_budget() {
                 return Err(AcquisitionStop::Interrupted);
             }
-            let px = rx as f64;
-            let py = ry as f64;
-            let cx = (rx / cell_sz).min(g_cols - 1);
-            let cy = (ry / cell_sz).min(g_rows - 1);
-            let mut too_close = false;
-            'chk: for ny in cy.saturating_sub(1)..=(cy + 1).min(g_rows - 1) {
-                for nx in cx.saturating_sub(1)..=(cx + 1).min(g_cols - 1) {
-                    for &(ox, oy) in &occ[ny * g_cols + nx] {
-                        let dx = px - ox;
-                        let dy = py - oy;
-                        if dx * dx + dy * dy < min_dist_sq {
-                            too_close = true;
-                            break 'chk;
-                        }
-                    }
-                }
-            }
-            if too_close {
+            if !occupied.accept(rx, ry) {
                 continue;
             }
-            occ[cy * g_cols + cx].push((px, py));
-
+            let px = rx as f64;
+            let py = ry as f64;
             // 4. Iterative subpixel Förstner / `cornerSubPix` refinement in `7x7` window
             let mut sx = px;
             let mut sy = py;
@@ -1204,7 +1238,13 @@ impl PreparedRoi {
             return Err(AcquisitionStop::Unsupported);
         }
 
-        // Map corners to finder-normalized coordinates `z_norm` and compute local 36-bin edge-tangent histograms
+        Ok(self.attach(pts, features))
+    }
+
+    /// Bind absolute corner coordinates to this role interpretation. Rebuild
+    /// normalized sites and spectral state even on an exact detector match.
+    fn attach(&self, pts: Vec<[f64; 2]>, features: LatticeSensor) -> DetectedSites<'_> {
+        let Self { inv_basis, tl, .. } = *self;
         let z_norm: Vec<[f64; 2]> = pts
             .iter()
             .map(|p| {
@@ -1213,13 +1253,13 @@ impl PreparedRoi {
             })
             .collect();
 
-        Ok(DetectedSites {
+        DetectedSites {
             source: self,
             pixels: pts,
             normalized: z_norm,
             sensor: features,
             spectral: Default::default(),
-        })
+        }
     }
 
     fn orientation_histograms(
@@ -1244,12 +1284,12 @@ impl PreparedRoi {
         // along x/y; tabulate each line once per subpixel corner.
         let extent = edge_radius.ceil() as isize;
         let starts: Vec<_> = (0..pts.len()).step_by(32).collect();
-        let chunks = pool.map_tiles(
+        let chunks = pool.map_scoped_tiles(
             "tangents",
             pts.len(),
             &starts,
             budget,
-            |_, &start| -> Option<Vec<[f64; 36]>> {
+            |_, &start, budget| -> Option<Vec<[f64; 36]>> {
                 let end = (start + 32).min(pts.len());
                 let mut output = Vec::with_capacity(end - start);
                 let mut wx = vec![0.0; (2 * extent + 1) as usize];
@@ -1461,13 +1501,12 @@ fn three_finder_basis(
 #[cfg(feature = "learned-lattice")]
 pub(crate) fn preview_detail_scale(
     size: (usize, usize),
-    anchors: [FinderObs; 3],
+    anchors: &[(u8, FinderObs)],
     view: observation::View,
     mut claimed: observation::ObservedScales,
 ) -> Result<u8, &'static str> {
     let target = view.target().ok_or("not-detail")?;
-    let [tl, tr, bl] = anchors;
-    let (origin, basis, n, pitch) = three_finder_basis(tl, tr, bl);
+    let (origin, basis, n, pitch) = finder_basis(anchors).ok_or("invalid-grid")?;
     if !pitch.is_finite() || pitch < 2.6 || invert_2x2(basis).is_none() {
         return Err("invalid-grid");
     }
@@ -1488,19 +1527,20 @@ pub(crate) fn preview_detail_scale(
     }
 }
 
-pub(crate) fn prepare_lattice_sites(
-    gray: &[u8],
-    width: usize,
-    height: usize,
+/// The third position implied by a pair is a coordinate frame only. It
+/// supplies neither a finder contour nor an observation to a rank test.
+pub(crate) fn finder_basis(
     finders: &[(u8, FinderObs)],
-    budget: &BudgetTracker<'_>,
-    detail_pitch: Option<f64>,
-    tried: &mut observation::ObservedScales,
-) -> Option<PreparedLatticeSites> {
-    if finders.len() < 2 || !budget.has_time_budget() {
+) -> Option<([f64; 2], [f64; 4], usize, f64)> {
+    if !(2..=3).contains(&finders.len())
+        || finders.iter().enumerate().any(|(i, (r, f))| {
+            *r > 2
+                || finders[..i].iter().any(|(k, _)| k == r)
+                || !(f.size.is_finite() && f.size > 0. && f.cx.is_finite() && f.cy.is_finite())
+        })
+    {
         return None;
     }
-
     // Determine TL origin, `(u, v)` basis directions, and rough QR size from `3` or `2` finders
     let f_tl = finders.iter().find(|&&(r, _)| r == 0).map(|&(_, f)| f);
     let f_tr = finders.iter().find(|&&(r, _)| r == 1).map(|&(_, f)| f);
@@ -1552,6 +1592,23 @@ pub(crate) fn prepare_lattice_sites(
         _ => return None,
     };
 
+    Some((tl_center, dirs, rough_n, pitch_px))
+}
+
+pub(crate) fn prepare_lattice_sites(
+    gray: &[u8],
+    width: usize,
+    height: usize,
+    finders: &[(u8, FinderObs)],
+    budget: &BudgetTracker<'_>,
+    detail_pitch: Option<f64>,
+    tried: &mut observation::ObservedScales,
+) -> Option<PreparedLatticeSites> {
+    if finders.len() < 2 || !budget.has_time_budget() {
+        return None;
+    }
+
+    let (tl_center, dirs, rough_n, pitch_px) = finder_basis(finders)?;
     if pitch_px < 2.6 || !pitch_px.is_finite() {
         return None;
     }
@@ -1575,7 +1632,15 @@ pub(crate) fn prepare_lattice_sites(
     } else {
         (
             prepare_roi(
-                gray, width, height, tl_center, dirs, rough_n, pitch_px, budget,
+                gray,
+                width,
+                height,
+                tl_center,
+                dirs,
+                rough_n,
+                pitch_px,
+                tried.window,
+                budget,
             )?,
             None,
         )
@@ -1621,12 +1686,12 @@ impl LatticeSites {
         // Independent local fits share read-only neighborhoods. A single-worker
         // host executes the same ordered blocks as the Android worker pool.
         let starts: Vec<_> = (0..n_pts).step_by(32).collect();
-        let chunks = pool.map_tiles(
+        let chunks = pool.map_scoped_tiles(
             "frames",
             n_pts,
             &starts,
             budget,
-            |_, &start| -> Option<Vec<[f64; 4]>> {
+            |_, &start, budget| -> Option<Vec<[f64; 4]>> {
                 let end = (start + 32).min(n_pts);
                 let mut local_frames = Vec::with_capacity(end - start);
                 let mut cand_nb: Vec<(f64, usize)> = Vec::with_capacity(64);
@@ -1634,7 +1699,7 @@ impl LatticeSites {
                 let mut scratch = local_frame::Scratch::new();
 
                 for i in start..end {
-                    if (i & 7) == 0 && !budget.has_time_budget() {
+                    if (i & 1) == 0 && !budget.has_time_budget() {
                         return None;
                     }
                     let zi = z_norm[i];
@@ -1743,7 +1808,8 @@ impl LatticeSites {
             tree_addresses,
             component,
             tree_conflicts,
-        } = forest::integrate(n_pts, raw_edges);
+        } = forest::integrate(n_pts, raw_edges, || budget.has_time_budget())
+            .ok_or(AcquisitionStop::Interrupted)?;
 
         Ok(LatticeTransportState {
             rough_n: self.rough_n,
@@ -2149,6 +2215,48 @@ pub fn two_finder_pairs(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn greedy_spacing_matches_all_pairs_at_cell_and_distance_boundaries() {
+        for radius in [2., 2.01, 3.5, 5., 32.01] {
+            let mut grid = PeakSpacing::new(101, 88, radius, 2048);
+            let mut accepted: Vec<(usize, usize)> = vec![];
+            for (x, y) in [(0usize, 0usize), (2, 0), (3, 4), (100, 87), (99, 86)]
+                .into_iter()
+                .chain((0..2000).map(|i| ((i * 313) % 101, (i * 137) % 88)))
+            {
+                let keep = accepted.iter().all(|&(a, b)| {
+                    let dx = x.abs_diff(a);
+                    let dy = y.abs_diff(b);
+                    (dx * dx + dy * dy) as f64 >= radius * radius
+                });
+                assert_eq!(grid.accept(x, y), keep);
+                if keep {
+                    accepted.push((x, y));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn compressed_cells_preserve_ties_empty_spans_and_clamped_points() {
+        let sites = [
+            [2.5, 0.],
+            [-1., 2.],
+            [-1., 0.],
+            [1.5, 0.],
+            [-1., 0.],
+            [2048., 0.],
+            [600., 0.],
+        ];
+        let grid = CellGrid2D::build(&sites, 1.);
+        let mut seen = vec![];
+        grid.for_each_in_radius(0., 0., 4096., |i| seen.push(i));
+        assert_eq!(seen, [2, 4, 3, 0, 5, 6, 1]);
+        seen.clear();
+        grid.for_each_in_radius(-1., 0., 0., |i| seen.push(i));
+        assert_eq!(seen, [2, 4]);
+    }
 
     #[test]
     fn exact_ties_for_all_half_luma_values() {

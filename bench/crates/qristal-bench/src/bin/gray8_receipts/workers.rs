@@ -16,6 +16,8 @@ pub(super) struct Probe {
     logical: usize,
     executor: NativeWorkStealingPool,
     detailed: bool,
+    #[cfg(feature = "observation-study")]
+    plan: Option<(bool, bool)>,
     epoch: Instant,
     records: Mutex<Vec<Row>>,
 }
@@ -31,6 +33,7 @@ struct Request<'a, 'b> {
     stage: &'static str,
     units: usize,
     budget: Option<&'a BudgetTracker<'b>>,
+    scoped: Option<qristal_hal::TileDispatch>,
 }
 
 struct Detail {
@@ -50,6 +53,8 @@ struct Row {
     width: usize,
     us: u128,
     detail: Option<Detail>,
+    #[cfg(feature = "observation-study")]
+    plan: Option<(usize, u64, Option<u64>)>,
 }
 
 impl Detail {
@@ -98,7 +103,21 @@ impl Probe {
     pub(super) fn from_env(default: &NativeWorkStealingPool) -> Option<Self> {
         let detailed = env::var("QRISTAL_DISPATCH").as_deref() == Ok("1");
         let cap = env::var("QRISTAL_WORKERS").ok();
-        if cap.is_none() && !detailed {
+        let experiment = env::var("QRISTAL_TILES").ok();
+        #[cfg(not(feature = "observation-study"))]
+        assert!(
+            experiment.is_none(),
+            "QRISTAL_TILES requires observation-study"
+        );
+        #[cfg(feature = "observation-study")]
+        let plan = experiment.as_deref().map(|mode| match mode {
+            "both" => (true, true),
+            "width" => (true, false),
+            "gate" => (false, true),
+            "neither" => (false, false),
+            _ => panic!("QRISTAL_TILES expects both, width, gate or neither"),
+        });
+        if cap.is_none() && !detailed && experiment.is_none() {
             return None;
         }
         let n = cap.map_or(0, |v| v.parse::<usize>().expect("worker count"));
@@ -111,6 +130,8 @@ impl Probe {
             logical: default.threads,
             executor: NativeWorkStealingPool { threads },
             detailed,
+            #[cfg(feature = "observation-study")]
+            plan,
             epoch: Instant::now(),
             records: Mutex::default(),
         })
@@ -123,13 +144,29 @@ impl Probe {
     pub(super) fn emit(&self, key: &str) {
         let mut records = self.records.lock().unwrap();
         if self.detailed {
-            eprintln!("Z\t{key}\t{}", records.len());
+            #[cfg(feature = "observation-study")]
+            let factors = self.plan.map_or_else(String::new, |(bound, gate)| {
+                format!("\t{}\t{}", u8::from(bound), u8::from(gate))
+            });
+            #[cfg(not(feature = "observation-study"))]
+            let factors = "";
+            eprintln!("Z\t{key}\t{}{factors}", records.len());
         }
         for (i, row) in records.drain(..).enumerate() {
             eprintln!(
                 "W\t{key}\t{i}\t{}\t{}\t{}\t{}",
                 self.logical, row.width, row.n, row.us
             );
+            #[cfg(feature = "observation-study")]
+            if let (Some((cap, gate)), Some((wanted, cost, remaining))) = (self.plan, row.plan) {
+                let time = remaining.map_or_else(|| "-".to_owned(), |v| v.to_string());
+                eprintln!(
+                    "L\t{key}\t{i}\t{}\t{}\t{}\t{wanted}\t{cost}\t{time}",
+                    u8::from(cap),
+                    u8::from(gate),
+                    self.executor.threads
+                );
+            }
             if let Some(detail) = row.detail {
                 detail.emit(key, i, self.epoch);
             }
@@ -145,7 +182,29 @@ impl Probe {
     ) -> Vec<R> {
         let dispatch = Instant::now();
         let window = request.budget;
-        let exec = window.map_or(self.executor, |b| self.executor.for_tiles(items.len(), b));
+        let default = || match request.scoped {
+            Some(plan) => plan.executor,
+            None => window.map_or(self.executor, |b| self.executor.for_tiles(items.len(), b)),
+        };
+        #[cfg(not(feature = "observation-study"))]
+        let exec = default();
+        #[cfg(feature = "observation-study")]
+        let (exec, plan) = match (self.plan, window) {
+            (Some((cap, gate)), Some(b)) => {
+                if let Some(p) = request.scoped {
+                    (p.executor, Some((p.wanted, p.launch_us, p.remaining_us)))
+                } else {
+                    let (exec, wanted, cost, remaining) =
+                        self.executor.study_tiles(items.len(), b, cap, gate);
+                    (exec, Some((wanted, cost, remaining)))
+                }
+            }
+            _ => (default(), None),
+        };
+        #[cfg(feature = "observation-study")]
+        let launch = window.filter(|_| self.plan.is_none_or(|(_, gate)| gate));
+        #[cfg(not(feature = "observation-study"))]
+        let launch = window;
         let remaining = || window.map(BudgetTracker::remaining_us);
         let (rows, detail) = if self.detailed {
             let caller = thread::current().id();
@@ -153,7 +212,7 @@ impl Probe {
                 .map(|_| OnceLock::new())
                 .collect::<Vec<_>>();
             let before_us = remaining();
-            let rows = exec.map_indexed(items, |i, v| {
+            let rows = exec.map_in_window(items, launch, |i, v| {
                 let thread = thread::current().id();
                 let start = Instant::now();
                 let r = f(i, v);
@@ -183,7 +242,7 @@ impl Probe {
                 }),
             )
         } else {
-            (exec.map_indexed(items, f), None)
+            (exec.map_in_window(items, launch, f), None)
         };
         let us = dispatch.elapsed().as_micros();
         self.records.lock().unwrap().push(Row {
@@ -191,12 +250,48 @@ impl Probe {
             width: exec.threads.min(items.len()),
             us,
             detail,
+            #[cfg(feature = "observation-study")]
+            plan,
         });
         rows
     }
 }
 
 impl ParallelPool for Probe {
+    fn map_scoped_tiles<
+        T: Sync,
+        R: Send,
+        F: Fn(usize, &T, &BudgetTracker<'_>) -> Option<R> + Sync,
+    >(
+        &self,
+        stage: &'static str,
+        units: usize,
+        items: &[T],
+        budget: &BudgetTracker<'_>,
+        f: F,
+    ) -> Vec<Option<R>> {
+        let default = || self.executor.scoped_tiles(items.len(), budget);
+        #[cfg(not(feature = "observation-study"))]
+        let plan = default();
+        #[cfg(feature = "observation-study")]
+        let plan = self.plan.map_or_else(default, |(bound, gate)| {
+            self.executor
+                .study_scoped_tiles(items.len(), budget, bound, gate)
+        });
+        let child = budget.reserving(plan.drain_us);
+        self.run(
+            Request {
+                stage,
+                units,
+                budget: Some(&child),
+                scoped: Some(plan),
+            },
+            items,
+            |i, item| f(i, item, &child),
+            Option::is_some,
+        )
+    }
+
     fn thread_count(&self) -> usize {
         self.logical
     }
@@ -214,6 +309,7 @@ impl ParallelPool for Probe {
                 stage,
                 units,
                 budget: Some(budget),
+                scoped: None,
             },
             items,
             f,
@@ -231,6 +327,7 @@ impl ParallelPool for Probe {
                 stage: "map",
                 units: items.len(),
                 budget: None,
+                scoped: None,
             },
             items,
             f,
@@ -252,6 +349,8 @@ mod tests {
                 logical: 8,
                 executor: NativeWorkStealingPool { threads },
                 detailed: true,
+                #[cfg(feature = "observation-study")]
+                plan: Some((true, true)),
                 epoch: Instant::now(),
                 records: Mutex::default(),
             };

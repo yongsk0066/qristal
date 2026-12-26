@@ -49,7 +49,7 @@ impl Pending {
         count: usize,
         budget: &BudgetTracker<'_>,
         pool: &impl ParallelPool,
-        compute: impl Fn(usize) -> Option<Batch> + Sync,
+        compute: impl Fn(usize, &BudgetTracker<'_>) -> Option<Batch> + Sync,
         commit: impl FnOnce(&[Option<Batch>]) -> Result<R, AcquisitionStop>,
     ) -> Result<R, AcquisitionStop> {
         use AcquisitionStop::Interrupted;
@@ -76,12 +76,12 @@ impl Pending {
         let mut pieces = if starts.is_empty() {
             Vec::new()
         } else {
-            pool.map_tiles(
+            pool.map_scoped_tiles(
                 pass.stage(prior.is_some()),
                 units,
                 &starts,
                 budget,
-                |_, &i| compute(i),
+                |_, &i, window| compute(i, window),
             )
         };
         if let Some(mut p) = prior {
@@ -153,7 +153,7 @@ mod tests {
                 n,
                 &d,
                 &SequentialPool,
-                |i| (mask & (1 << (i / STRIDE)) != 0).then(|| compute(i)),
+                |i, _| (mask & (1 << (i / STRIDE)) != 0).then(|| compute(i)),
                 |parts| {
                     assert_eq!(mask, 31);
                     values(parts)?;
@@ -163,10 +163,17 @@ mod tests {
             );
             assert!(matches!(first, Err(AcquisitionStop::Interrupted)));
             // An independent angular fit can neither consume nor replace saved tiles.
-            let other = progress.run(Pass::Angular, n, &d, &SequentialPool, |_| None, values);
+            let other = progress.run(Pass::Angular, n, &d, &SequentialPool, |_, _| None, values);
             assert!(matches!(other, Err(AcquisitionStop::Interrupted)));
             let resumed = progress
-                .run(phase, n, &d, &SequentialPool, |i| Some(compute(i)), values)
+                .run(
+                    phase,
+                    n,
+                    &d,
+                    &SequentialPool,
+                    |i, _| Some(compute(i)),
+                    values,
+                )
                 .unwrap();
             assert_eq!(resumed, (0..n).collect::<Vec<_>>());
             assert!(calls.iter().all(|c| c.load(Ordering::Relaxed) == 1));
@@ -193,7 +200,7 @@ mod tests {
                 count,
                 &d,
                 &SequentialPool,
-                |i| (i == 0).then(|| tile(i, count)),
+                |i, _| (i == 0).then(|| tile(i, count)),
                 values,
             );
             assert!(matches!(first, Err(AcquisitionStop::Interrupted)));
@@ -202,7 +209,7 @@ mod tests {
                 count,
                 &expired,
                 &SequentialPool,
-                |_| panic!(),
+                |_, _| panic!(),
                 values,
             );
             assert!(never.is_err());
@@ -214,7 +221,7 @@ mod tests {
                     n,
                     &d,
                     &SequentialPool,
-                    |i| {
+                    |i, _| {
                         called.fetch_add(1, Ordering::Relaxed);
                         Some(tile(i, n))
                     },

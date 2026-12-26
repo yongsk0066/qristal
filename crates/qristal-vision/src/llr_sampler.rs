@@ -10,7 +10,7 @@ use qristal_codec::{
 };
 use qristal_hal::BudgetTracker;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RectifiedGeom {
     pub output_size: usize,
     pub content_offset: f64,
@@ -32,6 +32,19 @@ pub fn sample_rectified_llr(
     geom: RectifiedGeom,
     dealias_mode: u32,
 ) -> Option<SoftGrid> {
+    let size = geom.output_size;
+    if rectified.len() < size.checked_mul(size)? {
+        return None;
+    }
+    sample_modules(|x, y| rectified[y * size + x], geom, dealias_mode, None)
+}
+
+fn sample_modules(
+    pixel: impl Fn(usize, usize) -> u8,
+    geom: RectifiedGeom,
+    dealias_mode: u32,
+    budget: Option<&BudgetTracker<'_>>,
+) -> Option<SoftGrid> {
     let RectifiedGeom {
         output_size,
         content_offset,
@@ -39,7 +52,7 @@ pub fn sample_rectified_llr(
         qr_size,
     } = geom;
     Version::from_matrix_size(qr_size)?;
-    if output_size < 21 || rectified.len() < output_size * output_size || module_pitch <= 0.5 {
+    if output_size < 21 || module_pitch <= 0.5 {
         return None;
     }
 
@@ -48,22 +61,24 @@ pub fn sample_rectified_llr(
     let mut raw_mod = vec![0.0_f32; total_mods];
 
     for r in 0..qr_size {
+        if budget.is_some_and(|b| !b.can_afford_us(200)) {
+            return None;
+        }
         let cy = (content_offset + (r as f64 + 0.5) * module_pitch).round() as isize;
         for c in 0..qr_size {
             let cx = (content_offset + (c as f64 + 0.5) * module_pitch).round() as isize;
             if half_ap <= 0 {
                 let sx = cx.clamp(0, (output_size - 1) as isize) as usize;
                 let sy = cy.clamp(0, (output_size - 1) as isize) as usize;
-                raw_mod[r * qr_size + c] = f32::from(rectified[sy * output_size + sx]);
+                raw_mod[r * qr_size + c] = f32::from(pixel(sx, sy));
             } else {
                 let mut sum = 0u32;
                 let mut cnt = 0u32;
                 for dy in -half_ap..=half_ap {
                     let sy = (cy + dy).clamp(0, (output_size - 1) as isize) as usize;
-                    let row_off = sy * output_size;
                     for dx in -half_ap..=half_ap {
                         let sx = (cx + dx).clamp(0, (output_size - 1) as isize) as usize;
-                        sum += u32::from(rectified[row_off + sx]);
+                        sum += u32::from(pixel(sx, sy));
                         cnt += 1;
                     }
                 }
@@ -72,26 +87,60 @@ pub fn sample_rectified_llr(
         }
     }
 
-    calibrate_raw_modules_to_llr(&raw_mod, qr_size, dealias_mode)
+    calibrate_until(&raw_mod, qr_size, dealias_mode, budget)
+}
+
+// One bit for membership and one for the target sign. The shape is
+// known before looking at intensities. Reuse it for the five-tap objective
+// and for the exclusion of fixed modules from the glare model.
+struct CalibrationPattern {
+    side: usize,
+    words: Vec<[u64; 2]>,
+}
+
+impl CalibrationPattern {
+    fn new(ver: Version) -> Self {
+        let side = ver.matrix_size();
+        let mut words = vec![[0, 0]; (side * side).div_ceil(64)];
+        qristal_codec::tables::visit_fixed_function_bits(ver, |r, c, bit| {
+            let i = r * side + c;
+            let word = &mut words[i / 64];
+            word[0] |= 1 << (i % 64);
+            word[1] |= u64::from(bit) << (i % 64);
+        });
+        Self { side, words }
+    }
+
+    fn contains(&self, i: usize) -> bool {
+        self.words[i / 64][0] & (1 << (i % 64)) != 0
+    }
 }
 
 // Evaluate the same eight PSF hypotheses in a single traversal of the
 // fixed modules. Each sum retains the row-major order and clamp of the
 // original fit, including the preference for the smallest alpha on ties.
-fn fit_five_tap(norm: &[f32], ver: Version) -> (f32, f32, f32) {
-    let n = ver.matrix_size();
+fn fit_five_tap(norm: &[f32], pattern: &CalibrationPattern) -> (f32, f32, f32) {
+    let n = pattern.side;
     let mut base = 0.0_f32;
     let mut count = 0;
     let alpha: [f32; 8] = core::array::from_fn(|i| (i + 1) as f32 * 0.02);
     let inv = alpha.map(|a| 1.0 / (1.0 - 4.0 * a + 0.06).max(0.32));
     let mut loss = [0.0_f32; 8];
-    for r in 1..n - 1 {
-        for c in 1..n - 1 {
-            let Some(b) = fixed_function_bit(ver, r, c) else {
+    // The layout visitor groups by role, while the original floating
+    // reduction was row-major. Visit set bits in increasing linear order.
+    for (group, &[mut mask, dark]) in pattern.words.iter().enumerate() {
+        while mask != 0 {
+            let bit = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let i = group * 64 + bit;
+            if i < n || i >= n * (n - 1) || i % n == 0 || i % n + 1 == n {
                 continue;
+            }
+            let gt = if dark & (1 << bit) != 0 {
+                -1.0_f32
+            } else {
+                1.0_f32
             };
-            let gt = if b == 1 { -1.0_f32 } else { 1.0_f32 };
-            let i = r * n + c;
             let e = norm[i].clamp(-1.25, 1.25) - gt;
             base += e * e;
             count += 1;
@@ -118,6 +167,19 @@ pub(crate) fn calibrate_raw_modules_to_llr(
     qr_size: usize,
     dealias_mode: u32,
 ) -> Option<SoftGrid> {
+    calibrate_until(raw_mod, qr_size, dealias_mode, None)
+}
+
+pub(crate) fn calibrate_until(
+    raw_mod: &[f32],
+    qr_size: usize,
+    dealias_mode: u32,
+    budget: Option<&BudgetTracker<'_>>,
+) -> Option<SoftGrid> {
+    let live = || budget.is_none_or(BudgetTracker::has_time_budget);
+    if !live() {
+        return None;
+    }
     let total_mods = qr_size * qr_size;
     let tile_mods = 7usize;
     let tx_cnt = qr_size.div_ceil(tile_mods);
@@ -132,13 +194,17 @@ pub(crate) fn calibrate_raw_modules_to_llr(
         global_max = global_max.max(v);
     }
 
+    let mut vals = Vec::with_capacity(tile_mods * tile_mods);
     for ty in 0..ty_cnt {
+        if !live() {
+            return None;
+        }
         for tx in 0..tx_cnt {
             let r0 = ty * tile_mods;
             let r1 = ((ty + 1) * tile_mods).min(qr_size);
             let c0 = tx * tile_mods;
             let c1 = ((tx + 1) * tile_mods).min(qr_size);
-            let mut vals: Vec<f32> = Vec::with_capacity(tile_mods * tile_mods);
+            vals.clear();
             for r in r0..r1 {
                 for c in c0..c1 {
                     vals.push(raw_mod[r * qr_size + c]);
@@ -160,7 +226,9 @@ pub(crate) fn calibrate_raw_modules_to_llr(
         }
     }
 
-    let ver_opt = Version::from_matrix_size(qr_size);
+    let pattern = Version::from_matrix_size(qr_size)
+        .filter(|_| dealias_mode >= 1 || global_max >= 246.)
+        .map(CalibrationPattern::new);
     let glare_weight = |r: usize, c: usize| -> f32 {
         if global_max < 246.0 {
             return 1.0;
@@ -172,7 +240,9 @@ pub(crate) fn calibrate_raw_modules_to_llr(
         let hi = tile_light[ty * tx_cnt + tx];
         let span = hi - lo;
         let v = raw_mod[r * qr_size + c];
-        let is_func = ver_opt.is_some_and(|ver| fixed_function_bit(ver, r, c).is_some());
+        let is_func = pattern
+            .as_ref()
+            .is_some_and(|p| p.contains(r * qr_size + c));
 
         if !is_func {
             // Conditional Right-Censored Tobit Log-Survival Model (`Y = min(Y*, C)`):
@@ -226,6 +296,9 @@ pub(crate) fn calibrate_raw_modules_to_llr(
     if dealias_mode >= 1 {
         let mut norm = vec![0.0_f32; total_mods];
         for r in 0..qr_size {
+            if r % 16 == 0 && !live() {
+                return None;
+            }
             let ty = (r / tile_mods).min(ty_cnt - 1);
             for c in 0..qr_size {
                 let tx = (c / tile_mods).min(tx_cnt - 1);
@@ -238,11 +311,14 @@ pub(crate) fn calibrate_raw_modules_to_llr(
             }
         }
 
-        let mut clean_mod = vec![0.0_f32; total_mods];
         if dealias_mode >= 2 {
+            let mut clean_mod = vec![0.0_f32; total_mods];
             if super::deconv_psf::deconvolve_nonblind_template_admm(&norm, qr_size, &mut clean_mod)
             {
                 for r in 0..qr_size {
+                    if r % 16 == 0 && !live() {
+                        return None;
+                    }
                     for c in 0..qr_size {
                         let i = r * qr_size + c;
                         llr[i] = (clean_mod[i] * 6.0 * glare_weight(r, c)).clamp(-32.0, 32.0);
@@ -253,6 +329,9 @@ pub(crate) fn calibrate_raw_modules_to_llr(
 
             if super::deconv_psf::deconvolve_quadrant_shallow_dof(&norm, qr_size, &mut clean_mod) {
                 for r in 0..qr_size {
+                    if r % 16 == 0 && !live() {
+                        return None;
+                    }
                     for c in 0..qr_size {
                         let i = r * qr_size + c;
                         llr[i] = (clean_mod[i] * 6.0 * glare_weight(r, c)).clamp(-32.0, 32.0);
@@ -262,14 +341,17 @@ pub(crate) fn calibrate_raw_modules_to_llr(
             }
         }
 
-        if let Some(ver) = Version::from_matrix_size(qr_size) {
-            let (base_mse, best_mse, best_alpha) = fit_five_tap(&norm, ver);
+        if let Some(pattern) = &pattern {
+            let (base_mse, best_mse, best_alpha) = fit_five_tap(&norm, pattern);
 
             // Activate 5-tap optical unmixing ONLY when it strictly reduces function-pattern MSE by >= 5%!
             if best_alpha >= 0.02 && best_mse <= base_mse * 0.95 {
                 let inv_c = 1.0 / (1.0 - 4.0 * best_alpha + 0.06).max(0.32);
                 let mut x_est = norm.clone();
                 for r in 1..(qr_size - 1) {
+                    if r % 16 == 0 && !live() {
+                        return None;
+                    }
                     for c in 1..(qr_size - 1) {
                         let idx = r * qr_size + c;
                         let c_val = norm[idx];
@@ -294,6 +376,9 @@ pub(crate) fn calibrate_raw_modules_to_llr(
                     }
                 }
                 for r in 0..qr_size {
+                    if r % 16 == 0 && !live() {
+                        return None;
+                    }
                     for c in 0..qr_size {
                         let i = r * qr_size + c;
                         llr[i] = (x_est[i] * 6.0 * glare_weight(r, c)).clamp(-32.0, 32.0);
@@ -305,6 +390,9 @@ pub(crate) fn calibrate_raw_modules_to_llr(
     }
 
     for r in 0..qr_size {
+        if r % 16 == 0 && !live() {
+            return None;
+        }
         let ty = (r / tile_mods).min(ty_cnt - 1);
         for c in 0..qr_size {
             let tx = (c / tile_mods).min(tx_cnt - 1);
@@ -321,6 +409,11 @@ pub(crate) fn calibrate_raw_modules_to_llr(
 
 #[inline]
 fn sample_bilinear(img: &[u8], side: usize, x: f64, y: f64) -> f32 {
+    interpolate(|i, j| img[j * side + i], side, x, y)
+}
+
+#[inline]
+fn interpolate(pixel: impl Fn(usize, usize) -> u8, side: usize, x: f64, y: f64) -> f32 {
     let x = x.clamp(0.0, (side - 1) as f64);
     let y = y.clamp(0.0, (side - 1) as f64);
     let x0 = x as usize;
@@ -329,8 +422,8 @@ fn sample_bilinear(img: &[u8], side: usize, x: f64, y: f64) -> f32 {
     let y1 = (y0 + 1).min(side - 1);
     let tx = (x - x0 as f64) as f32;
     let ty = (y - y0 as f64) as f32;
-    let top = f32::from(img[y0 * side + x0]) * (1.0 - tx) + f32::from(img[y0 * side + x1]) * tx;
-    let bot = f32::from(img[y1 * side + x0]) * (1.0 - tx) + f32::from(img[y1 * side + x1]) * tx;
+    let top = f32::from(pixel(x0, y0)) * (1.0 - tx) + f32::from(pixel(x1, y0)) * tx;
+    let bot = f32::from(pixel(x0, y1)) * (1.0 - tx) + f32::from(pixel(x1, y1)) * tx;
     top * (1.0 - ty) + bot * ty
 }
 
@@ -471,7 +564,11 @@ fn sample_synthesis_macroblock_llr(rectified: &[u8], geom: RectifiedGeom) -> Opt
 }
 
 /// Dynamic row/column transition-guided timing grid resampler (ported to pure Rust from `rectified-analysis.ts`, `15x` faster!).
-fn sample_dynamic_timing_grid_llr(rectified: &[u8], geom: RectifiedGeom) -> Option<SoftGrid> {
+fn sample_dynamic_timing_grid_llr(
+    sample: impl Fn(f64, f64) -> f32,
+    geom: RectifiedGeom,
+    budget: &BudgetTracker<'_>,
+) -> Option<SoftGrid> {
     let qr_size = geom.qr_size;
     if qr_size < 21 {
         return None;
@@ -501,7 +598,7 @@ fn sample_dynamic_timing_grid_llr(rectified: &[u8], geom: RectifiedGeom) -> Opti
         };
         for s in [-0.32_f64, -0.16, 0.0, 0.16, 0.32] {
             let cx = base_x + s * geom.module_pitch;
-            let lum = sample_bilinear(rectified, geom.output_size, cx, y_t);
+            let lum = sample(cx, y_t);
             if (want_dark && lum < best_v) || (!want_dark && lum > best_v) {
                 best_v = lum;
                 best_x = cx;
@@ -520,7 +617,7 @@ fn sample_dynamic_timing_grid_llr(rectified: &[u8], geom: RectifiedGeom) -> Opti
         };
         for s in [-0.32_f64, -0.16, 0.0, 0.16, 0.32] {
             let cy = base_y + s * geom.module_pitch;
-            let lum = sample_bilinear(rectified, geom.output_size, x_t, cy);
+            let lum = sample(x_t, cy);
             if (want_dark && lum < best_v) || (!want_dark && lum > best_v) {
                 best_v = lum;
                 best_y = cy;
@@ -531,9 +628,11 @@ fn sample_dynamic_timing_grid_llr(rectified: &[u8], geom: RectifiedGeom) -> Opti
 
     let mut raw_mod = vec![0.0_f32; qr_size * qr_size];
     for r in 0..qr_size {
+        if r % 4 == 0 && !budget.has_time_budget() {
+            return None;
+        }
         for c in 0..qr_size {
-            raw_mod[r * qr_size + c] =
-                sample_bilinear(rectified, geom.output_size, col_x[c], row_y[r]);
+            raw_mod[r * qr_size + c] = sample(col_x[c], row_y[r]);
         }
     }
     calibrate_raw_modules_to_llr(&raw_mod, qr_size, 1)
@@ -795,6 +894,157 @@ fn estimate_pose_psf_5x5_and_reflectance(
     estimate_module_psf_5x5_and_reflectance(&raw_mod, qr_size, module_pitch <= 2.35)
 }
 
+// A first read is defined on integer pixels of a rectification. Its
+// aperture, timing-line adjustment, conditional probes and phase check
+// use the same samples and verification ledger for dense and projected
+// input. Only the later recovery stages require an entire image.
+struct FirstRead<'a, 'clock, F> {
+    pixel: F,
+    geom: RectifiedGeom,
+    min_struct: f64,
+    budget: &'a BudgetTracker<'clock>,
+}
+
+impl<F: Fn(usize, usize) -> u8> FirstRead<'_, '_, F> {
+    #[inline]
+    fn sample(&self, x: f64, y: f64) -> f32 {
+        interpolate(&self.pixel, self.geom.output_size, x, y)
+    }
+    fn verify(&self, g: &SoftGrid, use_osd: bool) -> Option<DecodedQrPayload> {
+        if !probe_format_plausibility(g) {
+            return None;
+        }
+        let (m, tot) = g.structure_match_ratio(0.2);
+        if tot == 0 || (m as f64) < (tot as f64) * self.min_struct {
+            return None;
+        }
+        let ctx = ModuleOpticalContext::with_ledger(g, Some(self.budget.verification_ledger()));
+        decode_soft_grid_with_budget(&ctx, use_osd, Some(self.budget))
+    }
+    fn initial(&self, projected: bool) -> Option<RectifiedOutcome> {
+        let (budget, geom) = (self.budget, self.geom);
+        if !budget.can_afford_us(crate::scheduler::sampling_cost_us(geom).max(200)) {
+            return None;
+        }
+        let soft = sample_modules(&self.pixel, geom, 1, projected.then_some(budget))?;
+        let (st_m, st_tot) = soft.structure_match_ratio(0.2);
+        if let Some(dec) = self.verify(&soft, false) {
+            return Some(RectifiedOutcome {
+                aperture: None,
+                payload: Some(dec),
+                soft,
+                struct_matches: st_m,
+                struct_max: st_tot,
+            });
+        }
+
+        if st_tot > 0 && st_m * 100 >= st_tot * 98 {
+            let sample = |[x, y]: [f64; 2]| Some(self.sample(x, y));
+            if let Some(hit) = conditional::observe(sample, geom, &soft, budget) {
+                return Some(hit);
+            }
+        }
+
+        Some(RectifiedOutcome {
+            aperture: None,
+            payload: None,
+            soft,
+            struct_matches: st_m,
+            struct_max: st_tot,
+        })
+    }
+    fn finish(
+        &self,
+        soft: SoftGrid,
+        st_m: usize,
+        st_tot: usize,
+        explicit_basins: &[Vec<u8>],
+        topo_code: TopologicalConstraintSet,
+    ) -> Option<RectifiedOutcome> {
+        let (budget, geom, min_struct) = (self.budget, self.geom, self.min_struct);
+        let ledger = budget.verification_ledger();
+        if st_tot > 0
+            && (st_m as f64) >= (st_tot as f64) * min_struct
+            && budget.can_afford_us(crate::scheduler::sampling_cost_us(geom))
+        {
+            if let Some(dyn_g) =
+                sample_dynamic_timing_grid_llr(|x, y| self.sample(x, y), geom, budget)
+            {
+                if let Some(dec) = self.verify(&dyn_g, false) {
+                    return Some(RectifiedOutcome {
+                        aperture: None,
+                        payload: Some(dec),
+                        soft: dyn_g,
+                        struct_matches: st_m,
+                        struct_max: st_tot,
+                    });
+                }
+            }
+        }
+        // Fast (< 0.14 ms) Disjoint Phase-Basin Cycle-Slip Check on high-confidence rectified grids
+        // (`>= 70%` function match + valid BCH(15,5) format) BEFORE Rung 1 locks onto a slipped alignment marker!
+        if st_tot > 0
+            && (st_m as f64) >= (st_tot as f64) * 0.70
+            && budget.can_afford_us(300)
+            && probe_format_plausibility(&soft)
+        {
+            let slip_ctx = ModuleOpticalContext::with_ledger(&soft, Some(ledger))
+                .with_topological_code(topo_code);
+            if let Some((dec, observed)) =
+                try_disjoint_phase_slip_with_budget(&slip_ctx, explicit_basins, Some(budget))
+            {
+                return Some(RectifiedOutcome {
+                    aperture: None,
+                    payload: Some(dec),
+                    soft: observed,
+                    struct_matches: st_m,
+                    struct_max: st_tot,
+                });
+            }
+        }
+        Some(RectifiedOutcome {
+            aperture: None,
+            payload: None,
+            soft,
+            struct_matches: st_m,
+            struct_max: st_tot,
+        })
+    }
+}
+
+fn structure_floor(missing_finders: bool) -> f64 {
+    if missing_finders {
+        0.34
+    } else {
+        0.60
+    }
+}
+
+pub(crate) fn read_projected_chart(
+    projection: &crate::warp_nonrigid::Bicubic<'_>,
+    geom: RectifiedGeom,
+    missing_finders: bool,
+    budget: &BudgetTracker<'_>,
+) -> Option<RectifiedOutcome> {
+    let read = FirstRead {
+        pixel: |x, y| projection.at(x, y),
+        geom,
+        budget,
+        min_struct: structure_floor(missing_finders),
+    };
+    let base = read.initial(true)?;
+    if base.payload.is_some() {
+        return Some(base);
+    }
+    read.finish(
+        base.soft,
+        base.struct_matches,
+        base.struct_max,
+        &[],
+        TopologicalConstraintSet::empty(),
+    )
+}
+
 /// Complete Stage IV pure-Rust rectified evaluator with cooperative `BudgetTracker` checks.
 #[inline]
 pub fn evaluate_rectified_samplers(
@@ -855,44 +1105,24 @@ pub fn evaluate_rectified_samplers_with_basins_and_code(
     explicit_basins: &[Vec<u8>],
     topo_code: TopologicalConstraintSet,
 ) -> Option<RectifiedOutcome> {
-    if !budget.can_afford_us(crate::scheduler::sampling_cost_us(geom).max(200)) {
+    if rectified.len() < geom.output_size.checked_mul(geom.output_size)? {
         return None;
     }
-    let min_struct = if missing_finders { 0.34 } else { 0.60 };
-    let ledger = budget.verification_ledger();
-    let try_grid = |g: &SoftGrid, use_osd: bool| -> Option<DecodedQrPayload> {
-        if !probe_format_plausibility(g) {
-            return None;
-        }
-        let (m, tot) = g.structure_match_ratio(0.2);
-        if tot == 0 || (m as f64) < (tot as f64) * min_struct {
-            return None;
-        }
-        let ctx = ModuleOpticalContext::with_ledger(g, Some(ledger));
-        decode_soft_grid_with_budget(&ctx, use_osd, Some(budget))
+    let min_struct = structure_floor(missing_finders);
+    let read = FirstRead {
+        pixel: |x: usize, y: usize| rectified[y * geom.output_size + x],
+        geom,
+        budget,
+        min_struct,
     };
-
-    let mut soft = sample_rectified_llr(rectified, geom, 1)?;
+    let base = read.initial(false)?;
+    if base.payload.is_some() {
+        return Some(base);
+    }
+    let (mut soft, mut st_m, st_tot) = (base.soft, base.struct_matches, base.struct_max);
+    let try_grid = |g: &SoftGrid, use_osd: bool| read.verify(g, use_osd);
+    let ledger = budget.verification_ledger();
     let base_unshifted_soft = soft.clone();
-    let (mut st_m, st_tot) = soft.structure_match_ratio(0.2);
-
-    if let Some(dec) = try_grid(&soft, false) {
-        return Some(RectifiedOutcome {
-            aperture: None,
-            payload: Some(dec),
-            soft,
-            struct_matches: st_m,
-            struct_max: st_tot,
-        });
-    }
-
-    if st_tot > 0 && st_m * 100 >= st_tot * 98 {
-        let sample = |[x, y]: [f64; 2]| Some(sample_bilinear(rectified, geom.output_size, x, y));
-        if let Some(hit) = conditional::observe(sample, geom, &soft, budget) {
-            return Some(hit);
-        }
-    }
-
     let mut best_osd_cand: Option<(usize, SoftGrid, bool)> = if !fast_only {
         Some((st_m, soft.clone(), true))
     } else {
@@ -1063,50 +1293,7 @@ pub fn evaluate_rectified_samplers_with_basins_and_code(
     }
 
     if fast_only {
-        if st_tot > 0
-            && (st_m as f64) >= (st_tot as f64) * min_struct
-            && budget.can_afford_us(crate::scheduler::sampling_cost_us(geom))
-        {
-            if let Some(dyn_g) = sample_dynamic_timing_grid_llr(rectified, geom) {
-                if let Some(dec) = try_grid(&dyn_g, false) {
-                    return Some(RectifiedOutcome {
-                        aperture: None,
-                        payload: Some(dec),
-                        soft: dyn_g,
-                        struct_matches: st_m,
-                        struct_max: st_tot,
-                    });
-                }
-            }
-        }
-        // Fast (< 0.14 ms) Disjoint Phase-Basin Cycle-Slip Check on high-confidence rectified grids
-        // (`>= 70%` function match + valid BCH(15,5) format) BEFORE Rung 1 locks onto a slipped alignment marker!
-        if st_tot > 0
-            && (st_m as f64) >= (st_tot as f64) * 0.70
-            && budget.can_afford_us(300)
-            && probe_format_plausibility(&soft)
-        {
-            let slip_ctx = ModuleOpticalContext::with_ledger(&soft, Some(ledger))
-                .with_topological_code(topo_code);
-            if let Some((dec, observed)) =
-                try_disjoint_phase_slip_with_budget(&slip_ctx, explicit_basins, Some(budget))
-            {
-                return Some(RectifiedOutcome {
-                    aperture: None,
-                    payload: Some(dec),
-                    soft: observed,
-                    struct_matches: st_m,
-                    struct_max: st_tot,
-                });
-            }
-        }
-        return Some(RectifiedOutcome {
-            aperture: None,
-            payload: None,
-            soft,
-            struct_matches: st_m,
-            struct_max: st_tot,
-        });
+        return read.finish(soft, st_m, st_tot, explicit_basins, topo_code);
     }
 
     // Wrong-version Golay short-circuit on V7+
@@ -1143,7 +1330,8 @@ pub fn evaluate_rectified_samplers_with_basins_and_code(
     }
 
     if budget.has_time_budget() {
-        if let Some(dyn_g) = sample_dynamic_timing_grid_llr(rectified, geom) {
+        if let Some(dyn_g) = sample_dynamic_timing_grid_llr(|x, y| read.sample(x, y), geom, budget)
+        {
             let (dym, _) = dyn_g.structure_match_ratio(0.2);
             if let Some(dec) = try_grid(&dyn_g, false) {
                 return Some(RectifiedOutcome {
@@ -1359,8 +1547,193 @@ mod tests {
     use super::*;
 
     #[test]
+    fn projected_first_read_matches_dense_pixels_and_verifier() {
+        use qristal_codec::{encode_str, EcLevel, EncodeOptions};
+        use qristal_hal::{BudgetPolicy, FixedClock};
+        let clock = FixedClock(0);
+        let new_budget = || BudgetTracker::new(&clock, BudgetPolicy::realtime_42ms());
+        for (v, p) in [(1, 5), (3, 8), (7, 7), (12, 10), (26, 6), (40, 5)] {
+            let qr = encode_str(
+                "seed",
+                EncodeOptions {
+                    version: Some(Version(v)),
+                    ec_level: EcLevel::H,
+                    mask: Some(2),
+                    emit_utf8_eci: false,
+                },
+            )
+            .unwrap();
+            let n = qr.size;
+            let side = (n + 4) * p;
+            let geom = RectifiedGeom {
+                qr_size: n,
+                output_size: side,
+                content_offset: (p * 2) as f64,
+                module_pitch: p as f64,
+            };
+            let mut img = vec![238; side * side];
+            for (i, &b) in qr.modules.iter().enumerate() {
+                if b == 0 {
+                    continue;
+                }
+                let x = (i % n + 2) * p;
+                let y = (i / n + 2) * p;
+                for row in y..y + p {
+                    img[row * side + x..row * side + x + p].fill(16);
+                }
+            }
+            for (case, h) in [
+                [1., 0., 0., 0., 1., 0., 0., 0., 1.],
+                [0.49, -0.1, -3.4, 0.01, 0.53, 0.4, 0.00022, 0.0001, 1.],
+                [1.2, 0.1, 1.8, 0.02, 0.9, -3.7, -0.00005, 0., 1.],
+                [1., 0., -0.2, 0., 1., 0.6, -1. / (side / 2) as f64, 0., 1.],
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let mut dense = Vec::new();
+                assert!(crate::warp_nonrigid::warp_bicubic_into_budgeted(
+                    &img, side, side, &h, side, &mut dense, None
+                ));
+                for missing in [true, false] {
+                    let (a, b) = (new_budget(), new_budget());
+                    let expected =
+                        evaluate_rectified_samplers(&dense, geom, true, false, missing, &a)
+                            .unwrap();
+                    crate::warp_nonrigid::project(&img, side, side, &h, side, |view| {
+                        let at = |x, y| view.at(x, y);
+                        assert_eq!(
+                            crate::geometry::measure_version_on(at, geom),
+                            crate::geometry::measure_rectified_version(&dense, geom)
+                        );
+                        assert_eq!(
+                            crate::geometry::alignment_on(at, geom, Version(v), Some(&b)),
+                            crate::geometry::locate_bottom_right_alignment(
+                                &dense,
+                                geom,
+                                Version(v)
+                            )
+                        );
+                        let got = read_projected_chart(&view, geom, missing, &b)?;
+                        assert_eq!(got.payload, expected.payload);
+                        assert_eq!(got.payload.is_some(), case == 0);
+                        assert_eq!(
+                            (got.struct_matches, got.struct_max),
+                            (expected.struct_matches, expected.struct_max)
+                        );
+                        let bits = |grid: &SoftGrid| {
+                            grid.llr.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+                        };
+                        assert_eq!(bits(&got.soft), bits(&expected.soft));
+                        assert_eq!(
+                            a.verification_ledger().trials(),
+                            b.verification_ledger().trials()
+                        );
+                        assert_eq!(
+                            a.verification_ledger().spent_alpha_q48(),
+                            b.verification_ledger().spent_alpha_q48()
+                        );
+                        assert_eq!(view.complete(&b), dense);
+                        // Timing probes have noninteger centres and may straddle the border.
+                        let read = |x, y| interpolate(|i, j| view.at(i, j), side, x, y);
+                        let lhs = sample_dynamic_timing_grid_llr(read, geom, &b)?;
+                        let rhs = sample_dynamic_timing_grid_llr(
+                            |x, y| sample_bilinear(&dense, side, x, y),
+                            geom,
+                            &a,
+                        )?;
+                        assert_eq!(bits(&lhs), bits(&rhs));
+                        Some(())
+                    })
+                    .unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn interrupted_projection_never_publishes_a_partial_grid_or_trace() {
+        use core::sync::atomic::{AtomicU64, Ordering};
+        use qristal_hal::{BudgetPolicy, MonotonicClock};
+        struct Ticks(AtomicU64);
+        impl MonotonicClock for Ticks {
+            fn now_us(&self) -> u64 {
+                self.0.fetch_add(4000, Ordering::Relaxed)
+            }
+        }
+        let c = Ticks(AtomicU64::new(0));
+        let b = BudgetTracker::new(&c, BudgetPolicy::realtime_42ms());
+        let g = RectifiedGeom {
+            qr_size: 21,
+            output_size: 250,
+            content_offset: 20.,
+            module_pitch: 10.,
+        };
+        let h = [1., 0., 0., 0., 1., 0., 0., 0., 1.];
+        crate::warp_nonrigid::project(&[255; 64], 8, 8, &h, 250, |view| {
+            assert!(read_projected_chart(&view, g, false, &b).is_none());
+            assert_eq!(b.verification_ledger().trials(), 0);
+            let other = BudgetTracker::new(
+                &c,
+                BudgetPolicy {
+                    deadline_us: 15000,
+                    ..BudgetPolicy::realtime_42ms()
+                },
+            );
+            assert!(view.complete(&other).is_empty());
+            Some(())
+        })
+        .unwrap();
+    }
+    #[test]
+    fn calibration_layout_matches_individual_roles_in_all_versions() {
+        for v in 1..=40 {
+            let ver = Version::new(v).unwrap();
+            let n = ver.matrix_size();
+            let pattern = CalibrationPattern::new(ver);
+            for i in 0..(n * n) {
+                let value = pattern
+                    .contains(i)
+                    .then(|| ((pattern.words[i / 64][1] >> (i % 64)) & 1) as u8);
+                assert_eq!(value, fixed_function_bit(ver, i / n, i % n));
+            }
+        }
+    }
+
+    #[test]
+    fn an_interrupted_tile_never_publishes_a_grid() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        use qristal_hal::{BudgetPolicy, MonotonicClock};
+        struct Steps(AtomicUsize);
+        impl MonotonicClock for Steps {
+            fn now_us(&self) -> u64 {
+                self.0.fetch_add(1, Ordering::Relaxed) as u64
+            }
+        }
+        let n = 177;
+        let raw: Vec<_> = (0..n * n).map(|i| (i % 256) as f32).collect();
+        let reference = calibrate_raw_modules_to_llr(&raw, n, 1).unwrap();
+        for deadline_us in [1, 15, 29, 40, 200] {
+            let clock = Steps(AtomicUsize::new(0));
+            let tracker = BudgetTracker::new(
+                &clock,
+                BudgetPolicy {
+                    deadline_us,
+                    ..BudgetPolicy::realtime_42ms()
+                },
+            );
+            let got = calibrate_until(&raw, n, 1, Some(&tracker));
+            if deadline_us < 200 {
+                assert!(got.is_none());
+            } else {
+                assert_eq!(got.unwrap().llr, reference.llr);
+            }
+        }
+    }
+
+    #[test]
     fn fused_fit_has_same_rounding_and_choice_as_separate_residuals() {
-        for v in [1, 4, 7, 16, 40] {
+        for v in 1..=40 {
             let ver = Version::new(v).unwrap();
             let n = ver.matrix_size();
             let field: Vec<_> = (0..n * n)
@@ -1393,7 +1766,10 @@ mod tests {
                     expected.2 = a;
                 }
             }
-            assert_eq!(fit_five_tap(&field, ver), expected);
+            assert_eq!(
+                fit_five_tap(&field, &CalibrationPattern::new(ver)),
+                expected
+            );
         }
     }
 

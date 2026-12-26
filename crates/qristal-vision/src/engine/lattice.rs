@@ -2,6 +2,7 @@
 //! integer repair and surface solver. The only return path is a verified
 //! decode of fresh evidence, or an unverified continuation.
 use super::*;
+pub(super) mod anchors;
 mod portfolio;
 use portfolio::observe_lattice_views;
 #[cfg(feature = "learned-lattice")]
@@ -12,7 +13,7 @@ pub(super) fn native_tree_probe(pose: &ThreeFinderPose, policy: LatticePolicy) -
 }
 
 impl LatticeCheckpoint {
-    fn label(&self) -> &'static str {
+    pub(super) fn label(&self) -> &'static str {
         match self {
             Self::Pose => "pose",
             Self::Filtered(..) => "filtered",
@@ -62,24 +63,27 @@ pub(super) fn eval_rung4_lattice_chart_atlas<P: ParallelPool>(
     height: usize,
     budget: &BudgetTracker<'_>,
     pool: &P,
-    detail: TraceDetail,
+    detail: RungContext<'_>,
     mut pending: Option<LatticeSlots<'_>>,
     mut trace: Option<&mut dyn TraceSink>,
 ) -> Option<HitDetails> {
-    let finders: Vec<(u8, FinderObs)> = match &task.kind {
-        HypothesisKind::ThreeFinder(pose) => vec![(0, pose.tl), (1, pose.tr), (2, pose.bl)],
-        HypothesisKind::TwoFinder(tp) => {
-            crate::lattice_transport::two_finder_pairs(tp.first, tp.second, tp.role).to_vec()
-        }
-        HypothesisKind::DirectChart { .. } => return None,
-    };
-
-    let anchors = match &task.kind {
-        HypothesisKind::ThreeFinder(p) => {
-            Some([(p.tl.cx, p.tl.cy), (p.tr.cx, p.tr.cy), (p.bl.cx, p.bl.cy)])
-        }
+    let observed = anchors::Anchors::from_seed(&task.kind)?;
+    let finders = observed.measured();
+    let triple = match &task.kind {
+        HypothesisKind::ThreeFinder(p) => Some(p),
         _ => None,
     };
+    let pair = cfg!(feature = "observation-policy") && triple.is_none() && task.detail_lattice;
+    #[cfg(feature = "observation-study")]
+    if let Some(s) = detail.study {
+        s.record(budget, || crate::study::Evidence::Bound {
+            rings: crate::study::Rings::new(finders),
+        });
+    }
+    // Ordinary promoted pairs still have a planar seed. Only the
+    // dedicated observation can own a portfolio or an image key.
+    let portfolio = triple.is_some() || pair;
+    let anchors = if portfolio { observed.support() } else { None };
     let start = budget.elapsed_us();
     let offered = pending.as_mut().and_then(|p| p.input.take());
     let before = offered
@@ -87,9 +91,7 @@ pub(super) fn eval_rung4_lattice_chart_atlas<P: ParallelPool>(
         .map_or("none", |prior| prior.checkpoint.label());
     let mut after = "none";
     let retained = offered.filter(|prior| {
-        anchors
-            .as_ref()
-            .is_some_and(|a| prior.identity.matches(gray, (width, height), a))
+        anchors.is_some_and(|a| prior.identity.matches_support(gray, (width, height), a))
             && (!matches!(
                 prior.checkpoint,
                 LatticeCheckpoint::Measured { .. }
@@ -145,20 +147,23 @@ pub(super) fn eval_rung4_lattice_chart_atlas<P: ParallelPool>(
                 _ if task.detail_lattice => None,
                 _ => return,
             };
-            if let (Some(slot), Some(anchors), HypothesisKind::ThreeFinder(pose)) =
-                (pending.as_mut(), anchors, &task.kind)
-            {
+            if let (Some(slot), Some(anchors)) = (pending.as_mut(), anchors) {
                 after = slot.publish(checkpoint, |checkpoint| {
                     let key = identity.take().unwrap_or_else(|| {
                         let pitch = finders.iter().map(|(_, f)| f.size).sum::<f64>()
                             / (7. * finders.len() as f64);
-                        LatticeImageKey::capture(pitch, gray, (width, height), anchors)
+                        LatticeImageKey::capture_support(pitch, gray, (width, height), anchors)
                     });
+                    let mut seed = task.kind.clone();
+                    if let Some(version) = verified {
+                        match &mut seed {
+                            HypothesisKind::ThreeFinder(p) => p.est_version = version,
+                            HypothesisKind::TwoFinder(p) => p.est_version = version,
+                            HypothesisKind::DirectChart { .. } => unreachable!(),
+                        }
+                    }
                     LatticeContinuation {
-                        pose: ThreeFinderPose {
-                            est_version: verified.unwrap_or(pose.est_version),
-                            ..*pose
-                        },
+                        seed,
                         checkpoint,
                         identity: key,
                     }
@@ -181,7 +186,7 @@ pub(super) fn eval_rung4_lattice_chart_atlas<P: ParallelPool>(
             checkpoint,
             None | Some(LatticeCheckpoint::Pose | LatticeCheckpoint::Observe(_))
         ) {
-            if let HypothesisKind::ThreeFinder(pose) = &task.kind {
+            if portfolio {
                 // A promoted planar job already has an optical seed to refine.
                 // Spend the measurement portfolio on fresh lattice entries.
                 if lattice_policy.calibrated() && task.best_hom.is_none() {
@@ -189,7 +194,8 @@ pub(super) fn eval_rung4_lattice_chart_atlas<P: ParallelPool>(
                         gray,
                         width,
                         height,
-                        pose,
+                        observed,
+                        triple,
                         lattice_policy,
                         detail,
                         budget,
@@ -231,14 +237,14 @@ pub(super) fn eval_rung4_lattice_chart_atlas<P: ParallelPool>(
                     }
                     hit
                 } else if task.detail_lattice
-                    && native_tree_probe(pose, lattice_policy)
+                    && triple.is_some_and(|p| native_tree_probe(p, lattice_policy))
                     && budget.can_afford_us(24_000)
                 {
                     crate::lattice_transport::prepare_lattice_sites(
                         gray,
                         width,
                         height,
-                        &finders,
+                        finders,
                         budget,
                         None,
                         &mut Default::default(),
@@ -321,6 +327,7 @@ pub(super) fn eval_rung4_lattice_chart_atlas<P: ParallelPool>(
             } else {
                 let entered_at = budget.elapsed_us();
                 let remaining = budget.remaining_us();
+                let issued = detail.dispatch.copied().filter(|_| trace.is_some());
                 let mut coverage = observation::Coverage::default();
                 let mut graphs = match checkpoint {
                     Some(LatticeCheckpoint::Graph(graph, saved)) => {
@@ -328,15 +335,25 @@ pub(super) fn eval_rung4_lattice_chart_atlas<P: ParallelPool>(
                         graph
                     }
                     prior_sites => {
+                        // A promoted pose or a saved set of sites has no
+                        // graph yet. Its first solve is a new detector
+                        // graph, even if the solve starts in advance mode.
+                        let mut acquired = transport::Frontier::default();
+                        acquired.bind(issued);
+                        let step = acquired.start(issued, budget, "detector");
                         let fresh = !matches!(prior_sites, Some(LatticeCheckpoint::Sites(..)));
-                        let (mut sites, view) = match prior_sites {
-                            Some(LatticeCheckpoint::Sites(sites, view, saved)) => {
+                        let (mut sites, scale, view) = match prior_sites {
+                            Some(LatticeCheckpoint::Sites(sites, scale, view, saved)) => {
                                 coverage = saved;
-                                (sites, view)
+                                (sites, scale, view)
                             }
                             Some(LatticeCheckpoint::Filtered(filtered, view, saved)) => {
                                 coverage = saved;
-                                (filtered.observe(budget, pool).ok()?, view)
+                                (
+                                    filtered.observe(budget, pool).ok()?,
+                                    filtered.scale_eighths(),
+                                    view,
+                                )
                             }
                             None
                             | Some(LatticeCheckpoint::Pose | LatticeCheckpoint::Observe(_)) => {
@@ -344,7 +361,7 @@ pub(super) fn eval_rung4_lattice_chart_atlas<P: ParallelPool>(
                                     gray,
                                     width,
                                     height,
-                                    &finders,
+                                    finders,
                                     budget,
                                     task.detail_lattice
                                         .then_some(crate::lattice_transport::DETAIL_MAX_PITCH),
@@ -362,7 +379,7 @@ pub(super) fn eval_rung4_lattice_chart_atlas<P: ParallelPool>(
                                     }
                                     return None;
                                 };
-                                (sites, None)
+                                (sites, filtered.scale_eighths(), None)
                             }
                             _ => unreachable!(),
                         };
@@ -374,12 +391,15 @@ pub(super) fn eval_rung4_lattice_chart_atlas<P: ParallelPool>(
                                     Err(crate::lattice_transport::AcquisitionStop::Interrupted)
                                 )
                             {
-                                remember(LatticeCheckpoint::Sites(sites, view, coverage));
+                                remember(LatticeCheckpoint::Sites(sites, scale, view, coverage));
                             }
                             return None;
                         };
                         let mut progress =
                             crate::chart_atlas::ChartProgress::with_policy(lattice_policy);
+                        acquired.stamp(&mut progress);
+                        progress.scale_eighths = scale;
+                        progress.record.step = step;
                         if let Some(view) = view {
                             if let Some(hit) = crate::chart_atlas::probe_view(
                                 gray,
@@ -396,8 +416,10 @@ pub(super) fn eval_rung4_lattice_chart_atlas<P: ParallelPool>(
                                 if let Some(t) = trace.as_deref_mut() {
                                     let mut r = progress
                                         .take_receipt(&graph, entered_at, remaining, inherited);
+                                    transport::Frontier::label(&mut r, &progress);
                                     r.elapsed_us = budget.elapsed_us().saturating_sub(entered_at);
                                     r.status = qristal_trace::DecisionStatus::Accepted;
+                                    transport::Frontier::finish(&mut r, budget);
                                     t.on_lattice_decision(&r);
                                 }
                                 break 'reading crate::chart_atlas::LatticeChartOutcome::Decoded(
@@ -405,16 +427,16 @@ pub(super) fn eval_rung4_lattice_chart_atlas<P: ParallelPool>(
                                 );
                             }
                         }
-                        transport::Frontier::single(Box::new(GraphCheckpoint {
+                        acquired.retain(Box::new(GraphCheckpoint {
                             state: graph,
                             progress,
-                        }))
+                        }));
+                        acquired
                     }
                 };
                 // One exposure can yield at several logical deadlines. Only
                 // taking ownership on a new exposure advances the lifetime.
-                graphs.bind(detail.dispatch);
-                let issued = detail.dispatch.filter(|_| trace.is_some());
+                graphs.bind(detail.dispatch.copied());
                 graphs.begin();
                 #[cfg(feature = "learned-lattice")]
                 if old_frontier {
@@ -436,9 +458,6 @@ pub(super) fn eval_rung4_lattice_chart_atlas<P: ParallelPool>(
                         remember(LatticeCheckpoint::Graph(graphs, coverage));
                         break 'reading crate::chart_atlas::LatticeChartOutcome::Exhausted;
                     }
-                    let HypothesisKind::ThreeFinder(pose) = &task.kind else {
-                        return None;
-                    };
                     let mut row = qristal_trace::DecisionRecord {
                         step: graphs.start(issued, budget, "phase-fit").map(|mut s| {
                             s.scale_eighths = scale;
@@ -450,7 +469,7 @@ pub(super) fn eval_rung4_lattice_chart_atlas<P: ParallelPool>(
                     let resumed = transport::resume_phase(
                         &mut phase,
                         view,
-                        pose,
+                        triple,
                         (width, height),
                         budget,
                         pool,
@@ -462,19 +481,17 @@ pub(super) fn eval_rung4_lattice_chart_atlas<P: ParallelPool>(
                         Ok(mut job) => {
                             graphs.stamp(&mut job.progress);
                             job.progress.scale_eighths = scale;
-                            let history =
-                                crate::lattice_transport::observation::decision::History::new(
-                                    pose, width, height,
-                                );
-                            graphs.refit = history.refit(
-                                view,
-                                scale,
-                                job.progress.ordinal,
-                                true,
-                                false,
-                                &job.state,
-                                &job.progress.record,
-                            );
+                            graphs.refit = triple.and_then(|pose| {
+                                observation::decision::History::new(pose, width, height).refit(
+                                    view,
+                                    scale,
+                                    job.progress.ordinal,
+                                    true,
+                                    false,
+                                    &job.state,
+                                    &job.progress.record,
+                                )
+                            });
                             graphs.retain(Box::new(job));
                         }
                         Err(stop) => {
@@ -566,6 +583,10 @@ pub(super) fn eval_rung4_lattice_chart_atlas<P: ParallelPool>(
                     graphs.started(&mut job.progress);
                     job.progress.record.resumed = inherited;
                     job.progress.record.phase = if inherited { "resume" } else { "advance" };
+                    #[cfg(feature = "observation-policy")]
+                    {
+                        job.progress.rail = detail.rail;
+                    }
                     job.progress.capture_failed =
                         trace.as_ref().is_some_and(|t| t.wants_failed_read());
                     let (start, slack) = if !charged {
@@ -584,6 +605,8 @@ pub(super) fn eval_rung4_lattice_chart_atlas<P: ParallelPool>(
                         )
                     } else {
                         crate::chart_atlas::advance_scheduled_chart(
+                            #[cfg(feature = "observation-study")]
+                            detail.study,
                             gray,
                             width,
                             height,
@@ -659,9 +682,18 @@ pub(super) fn eval_rung4_lattice_chart_atlas<P: ParallelPool>(
                     module_xy: &hit.module_xy,
                     sampling: hit.sampling,
                 };
-                if let Some(fit) =
-                    edge_fit::register(gray, width, height, input, budget, &mut review)
-                {
+                if let Some(fit) = edge_fit::review_read(
+                    gray,
+                    width,
+                    height,
+                    input,
+                    budget,
+                    &mut review,
+                    #[cfg(feature = "observation-study")]
+                    detail.study,
+                    #[cfg(feature = "observation-study")]
+                    hit.stage_tag,
+                ) {
                     if detail.geometry {
                         edge_fit = Some(fit.evidence(
                             hit.stage_tag,

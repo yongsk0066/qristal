@@ -98,6 +98,11 @@ impl Harmonics {
         let mut mass = hist[L];
         for j in 1..=L {
             let (a, b) = (hist[L + j], hist[L - j]);
+            // An empty pair contributes to neither mass nor any Fourier
+            // coefficient. Keep the radial order of all nonzero terms.
+            if a == 0. && b == 0. {
+                continue;
+            }
             mass += a + b;
             for i in 0..F {
                 re[i] += (a + b) * self.cos[j][i];
@@ -289,11 +294,11 @@ fn peaks(
     let stride = (roi.pitch_px / 3.0).round().clamp(1., 6.) as usize;
     let mut peaks = Vec::with_capacity((roi.rh * roi.rw) / (18 * stride));
     let mut count = 0;
-    for band in sensor.ridge_bands(roi) {
-        if !budget.has_time_budget() {
-            return Err(AcquisitionStop::Interrupted);
-        }
-        for sample in band {
+    for band in sensor.ridge_bands(roi, budget) {
+        for (index, sample) in band.ok_or(AcquisitionStop::Interrupted)?.iter().enumerate() {
+            if index % 512 == 0 && !budget.has_time_budget() {
+                return Err(AcquisitionStop::Interrupted);
+            }
             count += 1;
             if count < stride {
                 continue;
@@ -403,7 +408,7 @@ impl SpectralSupport {
     ) -> Result<Self, AcquisitionStop> {
         let peaks = peaks(roi, sensor, budget)?;
         let corners = CellGrid2D::build(positions, 2.65);
-        let edges = CellGrid2D::build(&peaks.iter().map(|p| p.z).collect::<Vec<_>>(), 2.);
+        let edges = CellGrid2D::from_positions(peaks.iter().map(|p| p.z), 2.);
         if !budget.has_time_budget() {
             return Err(AcquisitionStop::Interrupted);
         }
@@ -639,14 +644,17 @@ impl MetricFrame<'_> {
             bank.pitch_prior = 0.08;
         }
         let count = src.len();
-        let measure = |priors: Option<&[Matrix]>, start: usize| -> Option<Batch> {
+        let measure = |priors: Option<&[Matrix]>,
+                       start: usize,
+                       budget: &BudgetTracker<'_>|
+         -> Option<Batch> {
             let record = capture && priors.is_some();
             let mut recorded = Vec::with_capacity(if record { STRIDE } else { 0 });
             let mut cols = Vec::with_capacity(STRIDE);
             let mut obs = Vec::with_capacity(192);
             let mut scratch = Vec::with_capacity(48);
             for i in start..(start + STRIDE).min(count) {
-                if i % 8 == 0 && !budget.has_time_budget() {
+                if i % 2 == 0 && !budget.has_time_budget() {
                     return None;
                 }
                 let v = z_norm[i];
@@ -686,7 +694,7 @@ impl MetricFrame<'_> {
                         count,
                         budget,
                         pool,
-                        |i| measure(None, i),
+                        |i, window| measure(None, i, window),
                         |parts| {
                             let mut frames = Vec::with_capacity(count);
                             for b in parts.iter().flatten() {
@@ -709,7 +717,7 @@ impl MetricFrame<'_> {
             count,
             budget,
             pool,
-            |i| measure(Some(basis), i),
+            |i, window| measure(Some(basis), i, window),
             |parts| {
                 // Do not publish an alternate graph if neither axis in this
                 // view was observed. A missing local axis keeps its prior.

@@ -16,10 +16,10 @@ name = "qristal"
 path = "src/main.rs"
 
 [dependencies]
-qristal-trace = { path = "../qristal-trace", version = "0.5.0", features = ["std"] }
-qristal-hal = { path = "../qristal-hal", version = "0.5.0", features = ["std"] }
-qristal-codec = { path = "../qristal-codec", version = "0.5.0", features = ["std", "decode", "encode"] }
-qristal-vision = { path = "../qristal-vision", version = "0.5.0", features = ["std"] }
+qristal-trace = { path = "../qristal-trace", version = "0.6.0", features = ["std"] }
+qristal-hal = { path = "../qristal-hal", version = "0.6.0", features = ["std"] }
+qristal-codec = { path = "../qristal-codec", version = "0.6.0", features = ["std", "decode", "encode"] }
+qristal-vision = { path = "../qristal-vision", version = "0.6.0", features = ["std"] }
 
 [lints]
 workspace = true

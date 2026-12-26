@@ -5,9 +5,35 @@ All notable changes to `qristal` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-12-26
+
+Download native binaries, Android AARs and Web packages from the [0.6.0 release](https://github.com/yongsk0066/qristal/releases/tag/v0.6.0). See the [installation guide](docs/INTEGRATION.md) and [paired measurements](docs/BENCHMARKS.md). The default policy remains Analytic. The host and phone comparisons use Adaptive. A requested deadline is a cooperative limit.
+
+### Measurement scope
+
+On paired host inputs the 0.6.0 reader returned more matches within 42 ms on both Native and Web. The field app acquired 24 of 24 fast-moving presentations, up from 14. The same frame sequence replayed through each SDK gave 19 of 24, down from 21. A live SDK call returned late at 42.927 ms. The external photo comparison lost eight on-time matches across two passes. Fresh and Holdout lost matches in separate sweeps and gained matches in short alternating blocks. See the [remaining limitations](docs/ROADMAP.md).
+
+### Changed
+
+- Pose packing measures timing evidence on demand. Two measured finders can support a separate read when the third finder is uncertain. The codec gathers the next Reed–Solomon block directly from measured samples.
+- The finder scanner packs zero bytes in groups and enumerates run boundaries in image order. Wasm retains its SIMD comparison.
+- Adaptive lattice acquisition and metric retries share a price window with the scheduler. A compact observation that reaches the site limit and exceeds the graph conflict threshold reserves a chance to try its displaced unscaled view. The verification ledger and expiry rules still apply.
+- Independent finder sets can reach lattice recovery earlier. An alternative outer contour can propose a missing ring without shifting the shared full-resolution pose. A supported address repair competes with a speculative third acquisition using the cost of its own graph.
+- R1 priorities account for possible version retries. Local views keep independent histories of tried poses. R0 and R1 use the same projective sampler for high-order reads. Alignment search reuses samples on a half-module grid.
+- The engine checks the clock during image conversion, finder scans, pose enumeration, alignment and graph construction. Projected reads share one sampler with optional raster output. The Wasm SIMD path reduces the cost of luma extraction.
+- Pose sampling and optical calibration reuse projected measurements and fixed QR roles. Spectral blur recovery now checks the caller's clock inside transforms and discards incomplete output.
+- A direct probe and its matching lattice share queue priority. A stale continuation cannot block a new periodic probe after registration fails. The Web adapter charges input preparation against positive deadlines and preserves the raw decode ABI.
+- The Android field app observes local motion before throttling camera callbacks and distinguishes rectified samples from an available full raster.
+- Benchmark runners check the requested observation policy against the actual Native and Wasm builds. The standard Web binary remains Analytic. Arena records late calls and on-time matches for Native, Wasm and the synchronous Web call alongside the original scores.
+
+### Added
+
+- The [observation study](docs/OBSERVATION_DESIGN.md) records decision costs, ownership of interrupted work, actual optical samples and block constraints. Its replay tools flag missing prices and distinguish an interrupted attempt from a completed miss.
+- Reader-local controls compare two-finder measurements, exposure calibration and alignment proposals with the same verifier. These experiments add no public SDK trace sections.
+
 ## [0.5.0] - 2026-12-13
 
-This source milestone includes the previously unreleased 0.4 development cycle. See the [measurements and limitations](docs/BENCHMARKS.md) for the tested configuration.
+This source milestone includes the previously unreleased 0.4 development cycle. See the [measurements and limitations](docs/BENCHMARKS_0_5.md) for the tested configuration.
 
 The [release workflow](.github/workflows/release.yml) builds native archives. The Rust registry step covers six crates. `qristal-wasm` supplies the module for the Web package. The [Android AAR](packages/android/README.md) is available as a source build or through local Maven publication. A source commit does not publish those packages.
 

@@ -38,9 +38,10 @@ function verifyLean4() {
   const toolchain = readFileSync(TOOLCHAIN_FILE, 'utf8').trim();
   for (const [filename, namespace, minimum] of [
     ['GictProofs.lean', 'Qristal.GICT', 51],
-    ['Recovery.lean', 'Qristal.Recovery', 71],
+    ['Recovery.lean', 'Qristal.Recovery', 76],
     ['GraphFace.lean', 'Qristal.GraphFace', 21],
     ['ObservationOrder.lean', 'Qristal.ObservationOrder', 9],
+    ['Spatial.lean', 'Qristal.Spatial', 7],
   ]) {
     const src = readFileSync(join(FORMAL_DIR, 'lean4', filename), 'utf8');
     const body = src.replace(/\/-[\s\S]*?-\//g, '').replace(/--.*$/gm, '');

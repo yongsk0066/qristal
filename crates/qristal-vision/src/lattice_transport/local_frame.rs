@@ -99,8 +99,11 @@ fn residual_sum(
         let [x, y] = offsets[i];
         let s0 = (v[1] * x - v[0] * y) * inv_det;
         let s1 = (-u[1] * x + u[0] * y) * inv_det;
-        let r0 = s0 - s0.round();
-        let r1 = s1 - s1.round();
+        // Only the squared distance is used here. At a half-integer
+        // either tie rule gives exactly 1/4. Keep round() for *signed*
+        // jumps and bin indices, where the selected address matters.
+        let r0 = s0 - s0.round_ties_even();
+        let r1 = s1 - s1.round_ties_even();
         terms[i] = (r0 * r0 + r1 * r1).min(0.15) * weights[i];
     }
     terms.into_iter().fold(0., |sum, x| sum + x)

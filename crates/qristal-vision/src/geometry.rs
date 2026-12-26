@@ -10,6 +10,14 @@ use qristal_codec::{
 use qristal_trace::Point2f;
 
 use crate::llr_sampler::RectifiedGeom;
+
+/// The enclosing square rejects distant candidates before the circle
+/// test. Keep the original Euclidean comparison, including the boundary.
+#[inline]
+pub(crate) fn inside_radius(dx: f64, dy: f64, radius: f64) -> bool {
+    dx.abs() <= radius && dy.abs() <= radius && dx.hypot(dy) < radius
+}
+
 use crate::pose_graph::{
     compute_dlt_homography, invert_3x3, map_homography, resolve_rectified_pitch, sort_corners_ccw,
 };
@@ -45,7 +53,7 @@ impl ThreeFinderPose {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PlanarHomography {
     pub version: Version,
     pub geom: RectifiedGeom,
@@ -160,7 +168,7 @@ pub fn combine_finder_evidence(
             };
 
             if let Some(ex) = cands.iter_mut().find(|e| {
-                (e.cx - cx).hypot(e.cy - cy) < e.size.max(size) * 0.34
+                inside_radius(e.cx - cx, e.cy - cy, e.size.max(size) * 0.34)
                     && (e.size - size).abs() < e.size.max(size) * 0.50
             }) {
                 if corners.is_some() && ex.corners.is_none() {
@@ -199,7 +207,7 @@ pub fn combine_finder_evidence(
         }
         if let Some(ex) = cands
             .iter_mut()
-            .find(|e| (e.cx - rx).hypot(e.cy - ry) < e.size.max(rw) * 0.38)
+            .find(|e| inside_radius(e.cx - rx, e.cy - ry, e.size.max(rw) * 0.38))
         {
             ex.run_confirmed = true;
             ex.score = (ex.score + 0.12).min(1.0);
@@ -775,10 +783,11 @@ pub(crate) fn select_top_three_finder_poses_with_frame_until(
     let mut scored: Vec<(f64, ThreeFinderPose, Option<ThreeFinderPose>, f64)> = Vec::new();
     for i in 0..m {
         for j in (i + 1)..m {
-            if budget.is_some_and(|b| !b.has_time_budget()) {
-                return Vec::new();
-            }
             for k in (j + 1)..m {
+                // Each triple runs independent projective and photometric tests.
+                if budget.is_some_and(|b| !b.has_time_budget()) {
+                    return Vec::new();
+                }
                 let trio = [cands[i], cands[j], cands[k]];
                 let min_s = trio[0].size.min(trio[1].size).min(trio[2].size);
                 let max_s = trio[0].size.max(trio[1].size).max(trio[2].size);
@@ -874,17 +883,21 @@ pub(crate) fn orient_finder_quad_corners(
         (u_dir.0 + v_dir.0, u_dir.1 + v_dir.1),
         (-u_dir.0 + v_dir.0, -u_dir.1 + v_dir.1),
     ];
+    // Each cyclic assignment reuses the same four radii. Opposite
+    // target directions have identical lengths. Preserve the original
+    // dot order and denominator (normalizing first changes close ties).
+    let deltas = ccw.map(|(x, y)| {
+        let (dx, dy) = (x - f.cx, y - f.cy);
+        (dx, dy, dx.hypot(dy).max(1e-6))
+    });
+    let lengths = [targets[0], targets[1]].map(|(x, y)| x.hypot(y).max(1e-6));
     let mut best_rot = 0usize;
     let mut best_dot = f64::NEG_INFINITY;
     for rot in 0..4usize {
         let mut dot_sum = 0.0;
-        for k in 0..4usize {
-            let pt = ccw[(rot + k) & 3];
-            let dx = pt.0 - f.cx;
-            let dy = pt.1 - f.cy;
-            let d = dx.hypot(dy).max(1e-6);
-            let td = targets[k].0.hypot(targets[k].1).max(1e-6);
-            dot_sum += (dx * targets[k].0 + dy * targets[k].1) / (d * td);
+        for (k, &(x, y)) in targets.iter().enumerate() {
+            let (dx, dy, d) = deltas[(rot + k) & 3];
+            dot_sum += (dx * x + dy * y) / (d * lengths[k & 1]);
         }
         if dot_sum > best_dot {
             best_dot = dot_sum;
@@ -1075,7 +1088,18 @@ pub fn build_center_alignment_homography(
 /// patterns on a rectified image (`V1..V6` or non-Golay-locked poses).
 pub fn measure_rectified_version(rectified: &[u8], geom: RectifiedGeom) -> Option<Version> {
     let side = geom.output_size;
-    if side < 32 || rectified.len() < side * side || geom.qr_size < 21 {
+    if rectified.len() < side.checked_mul(side)? {
+        return None;
+    }
+    measure_version_on(|x, y| rectified[y * side + x], geom)
+}
+
+pub(crate) fn measure_version_on(
+    pixel: impl Fn(usize, usize) -> u8,
+    geom: RectifiedGeom,
+) -> Option<Version> {
+    let side = geom.output_size;
+    if side < 32 || geom.qr_size < 21 {
         return None;
     }
     let pitch = geom.module_pitch;
@@ -1089,10 +1113,8 @@ pub fn measure_rectified_version(rectified: &[u8], geom: RectifiedGeom) -> Optio
         let iy = (py as usize).min(side - 2);
         let tx = px - ix as f64;
         let ty = py - iy as f64;
-        let r0 = iy * side + ix;
-        let r1 = r0 + side;
-        let top = f64::from(rectified[r0]) * (1.0 - tx) + f64::from(rectified[r0 + 1]) * tx;
-        let bot = f64::from(rectified[r1]) * (1.0 - tx) + f64::from(rectified[r1 + 1]) * tx;
+        let top = f64::from(pixel(ix, iy)) * (1.0 - tx) + f64::from(pixel(ix + 1, iy)) * tx;
+        let bot = f64::from(pixel(ix, iy + 1)) * (1.0 - tx) + f64::from(pixel(ix + 1, iy + 1)) * tx;
         top * (1.0 - ty) + bot * ty
     };
 
@@ -1114,9 +1136,9 @@ pub fn measure_rectified_version(rectified: &[u8], geom: RectifiedGeom) -> Optio
         let fixed = (off + 6.5 * pitch).round().clamp(0.0, (side - 1) as f64) as usize;
         // Timing pattern starts on white separator module 7 (`state = false` => light)
         let v0 = if horiz {
-            f64::from(rectified[fixed * side + start_px])
+            f64::from(pixel(start_px, fixed))
         } else {
-            f64::from(rectified[start_px * side + fixed])
+            f64::from(pixel(fixed, start_px))
         };
         let mut is_dark = v0 < 0.5 * (dark + light);
         let mut transitions = 0usize;
@@ -1125,9 +1147,9 @@ pub fn measure_rectified_version(rectified: &[u8], geom: RectifiedGeom) -> Optio
 
         for p in (start_px + 1)..=end_px {
             let lum = if horiz {
-                f64::from(rectified[fixed * side + p])
+                f64::from(pixel(p, fixed))
             } else {
-                f64::from(rectified[p * side + fixed])
+                f64::from(pixel(fixed, p))
             };
             if is_dark && lum > hi_thr && p - last_flip >= min_run {
                 is_dark = false;
@@ -1685,7 +1707,11 @@ pub fn refine_outer_quad_by_projection_with_budget(
             return (f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
         };
         let mip = resolve_mip_samples(p1, p2, p3, cand, ws);
-        let sc = score_projection_on_slice(gray, width, height, generation, &u2i, ws, mip);
+        let Some(sc) =
+            score_projection_on_slice(gray, (width, height), generation, &u2i, ws, mip, budget)
+        else {
+            return (f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+        };
         let res = (sc[0], sc[1], sc[0] + sc[1]);
         visited_q4.borrow_mut().push((kx, ky, ws, res));
         res
@@ -1896,14 +1922,27 @@ pub fn refine_outer_quad_by_projection_with_budget(
     Some([p1, p2, best_p4, p3])
 }
 
-/// Locates the bottom-right Annex E `5x5` alignment pattern `(N - 6.5, N - 6.5)` on a rectified image (`V2..V40`),
-/// using locally adaptive `5x5` stencil polarity (`>= 21/25` matches) so curved-bottle shading, blur, and glare never drop it!
+/// Locates the bottom-right Annex E alignment pattern. Each candidate
+/// is tested against a locally thresholded 5 by 5 module stencil.
 pub fn locate_bottom_right_alignment(
     rectified: &[u8],
     geom: RectifiedGeom,
     version: Version,
 ) -> Option<((f64, f64), (f64, f64))> {
-    if version.0 < 2 {
+    let side = geom.output_size;
+    if rectified.len() < side.checked_mul(side)? {
+        return None;
+    }
+    alignment_on(|x, y| rectified[y * side + x], geom, version, None)
+}
+
+pub(crate) fn alignment_on(
+    pixel: impl Fn(usize, usize) -> u8,
+    geom: RectifiedGeom,
+    version: Version,
+    budget: Option<&qristal_hal::BudgetTracker<'_>>,
+) -> Option<((f64, f64), (f64, f64))> {
+    if version.0 < 2 || geom.output_size < 3 {
         return None;
     }
     let centers = version.alignment_centers();
@@ -1921,26 +1960,14 @@ pub fn locate_bottom_right_alignment(
         let iy = py as usize;
         let tx = px - ix as f64;
         let ty = py - iy as f64;
-        let r0 = iy * side + ix;
-        let r1 = r0 + side;
-        let top = f64::from(rectified[r0]) * (1.0 - tx) + f64::from(rectified[r0 + 1]) * tx;
-        let bot = f64::from(rectified[r1]) * (1.0 - tx) + f64::from(rectified[r1 + 1]) * tx;
+        let top = f64::from(pixel(ix, iy)) * (1.0 - tx) + f64::from(pixel(ix + 1, iy)) * tx;
+        let bot = f64::from(pixel(ix, iy + 1)) * (1.0 - tx) + f64::from(pixel(ix + 1, iy + 1)) * tx;
         Some(top * (1.0 - ty) + bot * ty)
     };
 
     let search_mods = (geom.qr_size as f64 * 0.11).clamp(6.5, 15.0);
-    let eval_align = |mu: f64, mv: f64| -> Option<f64> {
-        let mut grid = [0.0_f64; 25];
-        let mut sum = 0.0_f64;
-        let mut idx = 0usize;
-        for dy in -2isize..=2 {
-            for dx in -2isize..=2 {
-                let v = sample(mu + dx as f64, mv + dy as f64)?;
-                grid[idx] = v;
-                sum += v;
-                idx += 1;
-            }
-        }
+    let score = |grid: &[f64; 25], mu: f64, mv: f64| -> Option<f64> {
+        let sum: f64 = grid.iter().sum();
         let local_mid = sum / 25.0;
         let c0 = grid[12];
         if c0 >= local_mid - 2.0 {
@@ -1981,26 +2008,20 @@ pub fn locate_bottom_right_alignment(
         Some(contrast - 0.65 * dist)
     };
 
-    // Pass 1: Coarse 0.25-module sweep across `[-search_mods .. +search_mods]`
-    let coarse_steps = (search_mods * 4.0).round() as isize;
-    let mut best_sc = 8.0_f64;
-    let mut best_mu = last_c;
-    let mut best_mv = last_c;
-
-    for oy_i in (-coarse_steps..=coarse_steps).step_by(2) {
-        let mv = last_c + (oy_i as f64) * 0.25;
-        for ox_i in (-coarse_steps..=coarse_steps).step_by(2) {
-            let mu = last_c + (ox_i as f64) * 0.25;
-            if let Some(sc) = eval_align(mu, mv) {
-                if sc > best_sc {
-                    best_sc = sc;
-                    best_mu = mu;
-                    best_mv = mv;
-                }
+    // Coarse centers are half a module apart, even when the initial
+    // offset is a quarter module. The 25 values of adjacent stencils
+    // lie on one lattice. Keep the nine half-step rows spanning it.
+    let steps = (search_mods * 4.0).round() as usize;
+    let (mut best_sc, mut best_mu, mut best_mv) = (8.0, last_c, last_c);
+    alignment_stencils(last_c, steps, budget, sample, |grid, mu, mv| {
+        if let Some(sc) = score(grid, mu, mv) {
+            if sc > best_sc {
+                best_sc = sc;
+                best_mu = mu;
+                best_mv = mv;
             }
         }
-    }
-
+    })?;
     if best_sc <= 8.0 {
         return None;
     }
@@ -2009,10 +2030,25 @@ pub fn locate_bottom_right_alignment(
     let seed_mu = best_mu;
     let seed_mv = best_mv;
     for oy_i in -6isize..=6 {
+        if budget.is_some_and(|b| !b.has_time_budget()) {
+            return None;
+        }
         let mv = seed_mv + (oy_i as f64) * 0.125;
         for ox_i in -6isize..=6 {
             let mu = seed_mu + (ox_i as f64) * 0.125;
-            if let Some(sc) = eval_align(mu, mv) {
+            let mut grid = [0.; 25];
+            let mut valid = true;
+            for (i, cell) in grid.iter_mut().enumerate() {
+                let Some(v) = sample(mu + (i % 5) as f64 - 2., mv + (i / 5) as f64 - 2.) else {
+                    valid = false;
+                    break;
+                };
+                *cell = v;
+            }
+            if !valid {
+                continue;
+            }
+            if let Some(sc) = score(&grid, mu, mv) {
                 if sc > best_sc {
                     best_sc = sc;
                     best_mu = mu;
@@ -2026,6 +2062,95 @@ pub fn locate_bottom_right_alignment(
         geom.content_offset + best_mv * pitch,
     );
     Some((rect_pt, (last_c, last_c)))
+}
+
+fn alignment_stencils(
+    center: f64,
+    steps: usize,
+    budget: Option<&qristal_hal::BudgetTracker<'_>>,
+    mut sample: impl FnMut(f64, f64) -> Option<f64>,
+    mut visit: impl FnMut(&[f64; 25], f64, f64),
+) -> Option<()> {
+    // Maximum radius is 15 modules. Each axis has 2*15*2 + 1
+    // possible centers, plus a two-module halo at either end.
+    const ROWS: usize = 9;
+    const MAX_WIDTH: usize = 69;
+    let width = steps + ROWS;
+    debug_assert!(width <= MAX_WIDTH);
+    let origin = center - steps as f64 * 0.25;
+    let coord = |i: usize| origin + 0.5 * i as f64;
+    let mut stripe = [[0.0; MAX_WIDTH]; ROWS];
+    for y in 0..width {
+        if y % 4 == 0 && budget.is_some_and(|b| !b.has_time_budget()) {
+            return None;
+        }
+        for (x, v) in stripe[y % ROWS][..width].iter_mut().enumerate() {
+            // A bilinear gray value is in [0,255]. Negative denotes
+            // an unobserved location, never a valid black sample.
+            *v = sample(coord(x) - 2., coord(y) - 2.).unwrap_or(-1.);
+        }
+        if y < 8 {
+            continue;
+        }
+        let sy = y - 8;
+        let rows = [0, 2, 4, 6, 8].map(|dy| &stripe[(sy + dy) % ROWS]);
+        'window: for x in 0..=steps {
+            let mut grid = [0.; 25];
+            for (out, src) in grid.chunks_exact_mut(5).zip(rows) {
+                for (i, dst) in out.iter_mut().enumerate() {
+                    let val = src[x + 2 * i];
+                    if val < 0. {
+                        continue 'window;
+                    }
+                    *dst = val;
+                }
+            }
+            visit(&grid, coord(x), coord(sy));
+        }
+    }
+    Some(())
+}
+
+#[cfg(test)]
+#[test]
+fn cached_alignment_stencils_match_the_original_search_including_clipped_samples() {
+    let center = 38.5;
+    for steps in 26..=60 {
+        let sample = |u: f64, v: f64| (u <= 45. && v >= 27.).then_some((3. * u + 7. * v) % 255.);
+        let (mut n, mut cached) = (0, Vec::new());
+        alignment_stencils(
+            center,
+            steps,
+            None,
+            |u, v| {
+                n += 1;
+                sample(u, v)
+            },
+            |g, u, v| cached.push((u, v, *g)),
+        )
+        .unwrap();
+        assert_eq!(n, (steps + 9).pow(2));
+        let mut observed = cached.iter();
+        let s = steps as isize;
+        for iy in (-s..=s).step_by(2) {
+            'candidate: for ix in (-s..=s).step_by(2) {
+                let u = center + ix as f64 * 0.25;
+                let v = center + iy as f64 * 0.25;
+                let mut g = [0.; 25];
+                for (i, entry) in g.iter_mut().enumerate() {
+                    let Some(x) = sample(
+                        u + (i as isize % 5 - 2) as f64,
+                        v + (i as isize / 5 - 2) as f64,
+                    ) else {
+                        continue 'candidate;
+                    };
+                    *entry = x;
+                }
+                assert_eq!(observed.next(), Some(&(u, v, g)));
+            }
+        }
+        assert_eq!(observed.next(), None);
+    }
 }
 
 pub(crate) type DirectHit = (DecodedQrPayload, PlanarHomography, SoftGrid, Vec<[f64; 2]>);
@@ -2069,6 +2194,51 @@ fn verify_center_grid(
     })
 }
 
+#[derive(Clone, Copy)]
+enum MissingProjection {
+    Reject,
+    Erase,
+}
+
+// Both direct seed paths use the same projection and calibration. The
+// narrow probe requires a valid homography at every point. The landmark
+// probe may submit a missing projection as an unobserved module.
+// Only a trace consumer needs the coordinate buffer. It gets precisely
+// the coordinates used for sampling, including the invalid sentinel.
+fn projected_grid(
+    hom: &PlanarHomography,
+    gray: &[u8],
+    width: usize,
+    height: usize,
+    budget: Option<&qristal_hal::BudgetTracker<'_>>,
+    collect: bool,
+    missing: MissingProjection,
+) -> Option<(SoftGrid, Vec<[f64; 2]>)> {
+    let n = hom.geom.qr_size;
+    let mut points = Vec::with_capacity(if collect { n * n } else { 0 });
+    let mut raw = Vec::with_capacity(n * n);
+    let center = |i: usize| hom.geom.content_offset + (i as f64 + 0.5) * hom.geom.module_pitch;
+    for r in 0..n {
+        if r % 8 == 0 && budget.is_some_and(|b| !b.has_time_budget()) {
+            return None;
+        }
+        let y = center(r);
+        for c in 0..n {
+            let p = match map_homography(&hom.rect_to_img, center(c), y) {
+                Some((x, y)) if x.is_finite() && y.is_finite() => [x, y],
+                _ if matches!(missing, MissingProjection::Erase) => [f64::NAN; 2],
+                _ => return None,
+            };
+            raw.push(crate::chart_atlas::sample_luma(gray, width, height, p));
+            if collect {
+                points.push(p);
+            }
+        }
+    }
+    let soft = crate::chart_atlas::calibrate_projected(&raw, n, budget)?;
+    Some((soft, points))
+}
+
 /// Sample the projected module centers once before an expensive raster.
 /// Preserve the measured centers in the same order as the winning LLRs.
 pub(crate) fn sample_projective_seed(
@@ -2083,18 +2253,15 @@ pub(crate) fn sample_projective_seed(
     if !budget.can_afford_us(100 + (n * n / 12) as u64) {
         return None;
     }
-    let mut xy = Vec::with_capacity(n * n);
-    let center = |i: usize| hom.geom.content_offset + (i as f64 + 0.5) * hom.geom.module_pitch;
-    for r in 0..n {
-        for c in 0..n {
-            let (x, y) = map_homography(&hom.rect_to_img, center(c), center(r))?;
-            if !(x.is_finite() && y.is_finite()) {
-                return None;
-            }
-            xy.push([x, y]);
-        }
-    }
-    let soft = crate::chart_atlas::sample_adaptive_soft_grid(gray, width, height, &xy, n, None);
+    let (soft, xy) = projected_grid(
+        hom,
+        gray,
+        width,
+        height,
+        Some(budget),
+        collect,
+        MissingProjection::Reject,
+    )?;
     let (m, t) = soft.structure_match_ratio(0.2);
     if t == 0 || 5 * m < 3 * t || !probe_format_plausibility(&soft) {
         return None;
@@ -2102,7 +2269,7 @@ pub(crate) fn sample_projective_seed(
     let ctx =
         ModuleOpticalContext::with_ledger(&soft, Some(budget.verification_ledger())).bounded_only();
     let dec = decode_soft_grid_with_budget(&ctx, false, Some(budget))?;
-    Some((dec, soft, if collect { xy } else { Vec::new() }))
+    Some((dec, soft, xy))
 }
 
 fn sampled_centers(
@@ -2124,7 +2291,18 @@ pub fn try_landmark_fast_path(
     width: usize,
     height: usize,
 ) -> Option<(DecodedQrPayload, PlanarHomography, SoftGrid)> {
-    try_landmark_fast_path_with_budget(pose, gray, width, height, None, false, false).map(|read| {
+    try_landmark_fast_path_with_budget(
+        pose,
+        gray,
+        width,
+        height,
+        None,
+        false,
+        false,
+        #[cfg(feature = "observation-study")]
+        None,
+    )
+    .map(|read| {
         let (d, h, s, _) = read.hit;
         (d, h, s)
     })
@@ -2165,30 +2343,31 @@ fn try_axial_phase_step(
     let n = grid.size;
     let ver = Version::from_matrix_size(n)?;
     let mut scores = vec![[0i32; 4]; n];
-    for r in 1..n - 1 {
-        for c in 1..n - 1 {
-            if (r < 8 && (c < 8 || c + 8 >= n)) || (c < 8 && r + 8 >= n) {
-                continue;
-            }
-            let Some(bit) = qristal_codec::tables::fixed_function_bit(ver, r, c) else {
-                continue;
-            };
-            let agreement = |l: f32| {
-                if l.abs() < 0.2 {
-                    0
-                } else if u8::from(l < 0.) == bit {
-                    1
-                } else {
-                    -1
-                }
-            };
-            let i = r * n + c;
-            let base = agreement(grid.llr[i]);
-            for (dir, neighbor) in [i - 1, i + 1, i - n, i + n].into_iter().enumerate() {
-                scores[if dir >= 2 { r } else { c }][dir] += agreement(grid.llr[neighbor]) - base;
-            }
+    qristal_codec::tables::visit_fixed_function_bits(ver, |r, c, bit| {
+        if r == 0
+            || c == 0
+            || r + 1 == n
+            || c + 1 == n
+            || (r < 8 && (c < 8 || c + 8 >= n))
+            || (c < 8 && r + 8 >= n)
+        {
+            return;
         }
-    }
+        let agreement = |l: f32| {
+            if l.abs() < 0.2 {
+                0
+            } else if u8::from(l < 0.) == bit {
+                1
+            } else {
+                -1
+            }
+        };
+        let i = r * n + c;
+        let base = agreement(grid.llr[i]);
+        for (dir, neighbor) in [i - 1, i + 1, i - n, i + n].into_iter().enumerate() {
+            scores[if dir >= 2 { r } else { c }][dir] += agreement(grid.llr[neighbor]) - base;
+        }
+    });
     let mut trials = Vec::new();
     for dir in 0..4 {
         let mut sum = 0;
@@ -2251,23 +2430,61 @@ impl PhaseBudget {
     }
 }
 
-// Tiles are disjoint. Prepare the two order statistics in fixed scratch
-// and overwrite each tile after its last use, keeping the original arithmetic.
+// Each tile uses its own samples and a single frame-wide pair of extrema.
+// Compile the read set of the two rejection tests once per size. A rejected
+// phase need never calibrate the data-only tiles. A candidate which goes to
+// the codec always completes the complementary set first.
+const SIDE: usize = 7;
+const TILE_ROWS: usize = 177usize.div_ceil(SIDE);
+struct PhaseTiles {
+    gate: [u32; TILE_ROWS],
+    data: [u32; TILE_ROWS],
+}
+
+impl PhaseTiles {
+    fn new(version: Version) -> Self {
+        use qristal_codec::tables::{
+            format_copy2_coord, visit_fixed_function_bits, FORMAT_COPY1_COORDS,
+        };
+        let mut gate = [0; TILE_ROWS];
+        let n = version.matrix_size();
+        let mut mark = |r: usize, c: usize| gate[r / SIDE] |= 1 << (c / SIDE);
+        visit_fixed_function_bits(version, |r, c, _| mark(r, c));
+        for (i, &first) in FORMAT_COPY1_COORDS.iter().enumerate() {
+            for (r, c) in [first, format_copy2_coord(n, i)] {
+                // The format probe also checks the mirrored orientation.
+                mark(r, c);
+                mark(c, r);
+            }
+        }
+        let all = (1u32 << n.div_ceil(SIDE)) - 1;
+        let data = gate.map(|row| all & !row);
+        Self { gate, data }
+    }
+}
+
 fn calibrate_tiles(
     raw: &mut [f32],
     n: usize,
     lo: f32,
     hi: f32,
+    rows: &[u32; TILE_ROWS],
     budget: Option<&qristal_hal::BudgetTracker<'_>>,
 ) -> Option<()> {
-    const SIDE: usize = 7;
     let mut tile = [0f32; SIDE * SIDE];
-    for y in (0..n).step_by(SIDE) {
+    for (row, &mask) in rows[..n.div_ceil(SIDE)].iter().enumerate() {
+        if mask == 0 {
+            continue;
+        }
         if budget.is_some_and(|b| !b.has_time_budget()) {
             return None;
         }
+        let y = row * SIDE;
         let end = (y + SIDE).min(n);
-        for x in (0..n).step_by(SIDE) {
+        let mut todo = mask;
+        while todo != 0 {
+            let x = todo.trailing_zeros() as usize * SIDE;
+            todo &= todo - 1;
             let width = (n - x).min(SIDE);
             let mut len = 0;
             for r in y..end {
@@ -2275,8 +2492,15 @@ fn calibrate_tiles(
                 len += width;
             }
             let values = &mut tile[..len];
-            values.sort_unstable_by(f32::total_cmp);
-            let (a, b) = (values[len / 6], values[len * 5 / 6]);
+            // Only these two ranks affect the optical calibration. Keep the
+            // original total order even for a clipped singleton at the border.
+            let (a, b) = if len == 1 {
+                (values[0], values[0])
+            } else {
+                let (left, hi, _) = values.select_nth_unstable_by(len * 5 / 6, f32::total_cmp);
+                let (_, lo, _) = left.select_nth_unstable_by(len / 6, f32::total_cmp);
+                (*lo, *hi)
+            };
             let (a, b) = if b - a >= 10. { (a, b) } else { (lo, hi) };
             let mid = 0.5 * (a + b);
             let half = (0.5 * (b - a)).max(3.);
@@ -2298,6 +2522,7 @@ pub(crate) fn try_landmark_fast_path_with_budget(
     budget: Option<&qristal_hal::BudgetTracker<'_>>,
     collect_centers: bool,
     competing: bool,
+    #[cfg(feature = "observation-study")] captured: Option<&mut Option<Vec<f32>>>,
 ) -> Option<ProjectedRead> {
     if !(pose.tl.corners.is_some() && pose.tr.corners.is_some() && pose.bl.corners.is_some())
         && !(pose.tl.run_confirmed && pose.tr.run_confirmed && pose.bl.run_confirmed)
@@ -2344,20 +2569,15 @@ pub(crate) fn try_landmark_fast_path_with_budget(
         // A displaced alignment marker can bias the four-point homography.
         // Test the finder-only chart before the alignment and subpixel sweeps.
         if budget.is_none_or(|b| b.can_afford_us(850)) {
-            let center = |c: usize, r: usize| {
-                let geom = seed_hom.geom;
-                map_homography(
-                    &seed_hom.rect_to_img,
-                    geom.content_offset + (c as f64 + 0.5) * geom.module_pitch,
-                    geom.content_offset + (r as f64 + 0.5) * geom.module_pitch,
-                )
-            };
-            let points: Vec<_> = (0..n * n)
-                .map(|i| center(i % n, i / n).map_or([f64::NAN; 2], |(x, y)| [x, y]))
-                .collect();
-            let soft = crate::chart_atlas::sample_adaptive_soft_grid(
-                gray, width, height, &points, n, None,
-            );
+            let (soft, points) = projected_grid(
+                &seed_hom,
+                gray,
+                width,
+                height,
+                budget,
+                collect_centers,
+                MissingProjection::Erase,
+            )?;
             if soft.corner_finder_match_ratio(0.2) >= 0.85 && probe_format_plausibility(&soft) {
                 if let Some(read) =
                     verify_center_grid(seed_hom, soft, points, budget, collect_centers)
@@ -2491,6 +2711,7 @@ pub(crate) fn try_landmark_fast_path_with_budget(
         }
         try_homs.push(seed_hom);
 
+        let tiles = PhaseTiles::new(ver);
         for hom in try_homs {
             for (du, dv) in [
                 (0.0_f64, 0.0_f64),
@@ -2540,11 +2761,15 @@ pub(crate) fn try_landmark_fast_path_with_budget(
                 if g_hi - g_lo < 18.0 {
                     break;
                 }
-                calibrate_tiles(&mut raw_mod, n, g_lo, g_hi, budget)?;
+                // Calibration consumes the measured array. Only an enrolled
+                // reader needs this copy, and only the winner may retain it.
+                #[cfg(feature = "observation-study")]
+                let original = captured.as_ref().map(|_| raw_mod.clone());
+                calibrate_tiles(&mut raw_mod, n, g_lo, g_hi, &tiles.gate, budget)?;
                 if budget.is_some_and(|b| !b.has_time_budget()) {
                     return None;
                 }
-                let Some(soft) = SoftGrid::new(n, raw_mod) else {
+                let Some(mut soft) = SoftGrid::new(n, raw_mod) else {
                     continue;
                 };
                 if !probe_format_plausibility(&soft) {
@@ -2553,6 +2778,10 @@ pub(crate) fn try_landmark_fast_path_with_budget(
                 let (st_m, st_tot) = soft.structure_match_ratio(0.2);
                 if st_tot == 0 || (st_m as f64) < (st_tot as f64) * 0.68 {
                     continue;
+                }
+                calibrate_tiles(&mut soft.llr, n, g_lo, g_hi, &tiles.data, budget)?;
+                if budget.is_some_and(|b| !b.has_time_budget()) {
+                    return None;
                 }
                 let ctx = ModuleOpticalContext::with_ledger(
                     &soft,
@@ -2592,6 +2821,10 @@ pub(crate) fn try_landmark_fast_path_with_budget(
                         None
                     }
                 }) {
+                    #[cfg(feature = "observation-study")]
+                    if let Some(to) = captured {
+                        *to = original;
+                    }
                     return Some(ProjectedRead {
                         aperture: None,
                         hit: (dec, hom, soft, centers()),
@@ -2848,6 +3081,9 @@ pub(crate) fn try_nyquist_direct_lattice_with_budget(
         let mut raw_mod = vec![0.0_f32; qr_n * qr_n];
         let mut llr = vec![0.0_f32; qr_n * qr_n];
         for r in 0..qr_n {
+            if r % 8 == 0 && budget.is_some_and(|b| !b.has_time_budget()) {
+                return None;
+            }
             for c in 0..qr_n {
                 let lum = smp(c as f64 + 0.5, r as f64 + 0.5);
                 raw_mod[r * qr_n + c] = lum;
@@ -2857,11 +3093,15 @@ pub(crate) fn try_nyquist_direct_lattice_with_budget(
         let Some(base_soft) = SoftGrid::new(qr_n, llr) else {
             continue;
         };
-        let tobit_soft = crate::llr_sampler::calibrate_raw_modules_to_llr(&raw_mod, qr_n, 1);
-        let psf_opt =
-            crate::llr_sampler::estimate_module_psf_5x5_and_reflectance(&raw_mod, qr_n, true);
+        let tobit_soft = crate::llr_sampler::calibrate_until(&raw_mod, qr_n, 1, budget);
+        // Blur is only used by the deep verifier on small symbols. Both
+        // optical hypotheses share the same measurement, including None.
+        let mut psf = None;
 
         for cand_soft in [tobit_soft, Some(base_soft)].into_iter().flatten() {
+            if budget.is_some_and(|b| !b.has_time_budget()) {
+                return None;
+            }
             if !probe_format_plausibility(&cand_soft) {
                 continue;
             }
@@ -2885,7 +3125,15 @@ pub(crate) fn try_nyquist_direct_lattice_with_budget(
                 && (st_m as f64) >= (st_tot as f64) * 0.68
                 && cand_soft.corner_finder_match_ratio(0.2) >= 0.66
             {
-                let ctx = if let Some((ref y_obs, ref psf)) = psf_opt {
+                if budget.is_some_and(|b| !b.has_time_budget()) {
+                    return None;
+                }
+                let measured = psf.get_or_insert_with(|| {
+                    crate::llr_sampler::estimate_module_psf_5x5_and_reflectance(
+                        &raw_mod, qr_n, true,
+                    )
+                });
+                let ctx = if let Some((y_obs, psf)) = measured.as_ref() {
                     ModuleOpticalContext::with_optical(
                         &cand_soft,
                         Some(y_obs),
@@ -4371,6 +4619,116 @@ mod phase_tests {
     use super::*;
 
     #[test]
+    fn enclosing_square_preserves_strict_circle_membership() {
+        for (x, y) in [
+            (3.0_f64, 4.0_f64),
+            (-5., 0.),
+            (0., 0.),
+            (0.25, -6.125),
+            (1020.2, -319.7),
+        ] {
+            let d = x.hypot(y);
+            for bits in d.to_bits().saturating_sub(1)..=d.to_bits() + 1 {
+                let r = f64::from_bits(bits);
+                assert_eq!(inside_radius(x, y, r), d < r);
+                assert_eq!(inside_radius(-y, x, r), d < r);
+            }
+        }
+    }
+
+    #[test]
+    fn cyclic_alignment_preserves_first_maximum_even_for_ties() {
+        let q = [(1., -3.), (2., 0.), (0., 5.), (-4., 0.)];
+        for skew in [-1., 0., 1., 1. + f64::EPSILON] {
+            let (u, v) = ((1., skew), (skew, 1.));
+            let t = [
+                (-u.0 - v.0, -u.1 - v.1),
+                (u.0 - v.0, u.1 - v.1),
+                (u.0 + v.0, u.1 + v.1),
+                (v.0 - u.0, v.1 - u.1),
+            ];
+            for cx in [0., 1., 2.] {
+                let f = FinderObs {
+                    cx,
+                    cy: 0.,
+                    size: 6.,
+                    score: 1.,
+                    polarity: 0,
+                    corners: Some(q),
+                    run_confirmed: false,
+                };
+                let (mut best, mut offset) = (f64::NEG_INFINITY, 0);
+                for rot in 0..4 {
+                    let mut sum = 0.;
+                    for (j, (x, y)) in t.into_iter().enumerate() {
+                        let (a, b) = q[(rot + j) & 3];
+                        sum += ((a - cx) * x + b * y)
+                            / ((a - cx).hypot(b).max(1e-6) * x.hypot(y).max(1e-6));
+                    }
+                    if sum > best {
+                        best = sum;
+                        offset = rot;
+                    }
+                }
+                let mut expected = q;
+                expected.rotate_left(offset);
+                assert_eq!(orient_finder_quad_corners(&f, u, v), Some(expected));
+            }
+        }
+    }
+
+    #[test]
+    fn streamed_samples_match_explicit_coordinates_with_or_without_a_trace() {
+        const W: usize = 193;
+        let plane: Vec<_> = (0..W * W).map(|i| (i * 43 + i / W * 19) as u8).collect();
+        let id = [1., 0., 0., 0., 1., 0., 0., 0., 1.];
+        for version in [Version(1), Version(10), Version(40)] {
+            let n = version.matrix_size();
+            let mut hom = PlanarHomography {
+                version,
+                geom: RectifiedGeom {
+                    output_size: W,
+                    content_offset: 3.25,
+                    module_pitch: 1.15,
+                    qr_size: n,
+                },
+                img_to_rect: id,
+                rect_to_img: [1.12, -0.03, 0.47, 0.15, 1.1, -1.28, 0.0004, 0.0005, 1.],
+                source_quad: [(0., 0.); 4],
+            };
+            for missing in [MissingProjection::Reject, MissingProjection::Erase] {
+                let (measured, xy) =
+                    projected_grid(&hom, &plane, W, W, None, true, missing).unwrap();
+                let refs: Vec<_> = (0..n * n)
+                    .map(|i| {
+                        let c = |k: usize| {
+                            hom.geom.content_offset + (k as f64 + 0.5) * hom.geom.module_pitch
+                        };
+                        let (x, y) = map_homography(&hom.rect_to_img, c(i % n), c(i / n)).unwrap();
+                        [x, y]
+                    })
+                    .collect();
+                let expected =
+                    crate::chart_atlas::sample_adaptive_soft_grid(&plane, W, W, &refs, n, None);
+                assert_eq!(xy, refs);
+                assert_eq!(measured.llr, expected.llr);
+                let (silent, empty) =
+                    projected_grid(&hom, &plane, W, W, None, false, missing).unwrap();
+                assert!(empty.is_empty());
+                assert_eq!(silent.llr, expected.llr);
+            }
+            hom.rect_to_img = [0.; 9];
+            assert!(
+                projected_grid(&hom, &plane, W, W, None, true, MissingProjection::Reject).is_none()
+            );
+            let (soft, points) =
+                projected_grid(&hom, &plane, W, W, None, true, MissingProjection::Erase).unwrap();
+            assert!(points.iter().flatten().all(|v| v.is_nan()));
+            assert!(soft.llr.iter().all(|v| *v == 0.));
+        }
+    }
+
+    #[test]
     fn competing_does_not_cancel_first_strong_unshifted_soft_read() {
         let mut plan = PhaseBudget::default();
         assert!(plan.bounded(true, false, || panic!()));
@@ -4382,7 +4740,8 @@ mod phase_tests {
 
     #[test]
     fn phase_tiles_match_sorted_percentiles_including_partial_tiles() {
-        for n in [21, 25, 29, 33, 37, 41, 45, 57, 101, 177] {
+        for ver in 1..=40 {
+            let n = Version(ver).matrix_size();
             let old: Vec<_> = (0..n * n)
                 .map(|i| {
                     if i % n < 7 {
@@ -4393,7 +4752,29 @@ mod phase_tests {
                 })
                 .collect();
             let mut new = old.clone();
-            calibrate_tiles(&mut new, n, 0., 255., None).unwrap();
+            let tiles = PhaseTiles::new(Version(ver));
+            calibrate_tiles(&mut new, n, 0., 255., &tiles.gate, None).unwrap();
+            let partial = SoftGrid::new(n, new.clone()).unwrap();
+            let gate = (
+                probe_format_plausibility(&partial),
+                partial.structure_match_ratio(0.2),
+            );
+            calibrate_tiles(&mut new, n, 0., 255., &tiles.data, None).unwrap();
+            let full = SoftGrid::new(n, new.clone()).unwrap();
+            assert_eq!(
+                gate,
+                (
+                    probe_format_plausibility(&full),
+                    full.structure_match_ratio(0.2)
+                )
+            );
+            use qristal_codec::tables::{format_copy2_coord, FORMAT_COPY1_COORDS};
+            for (i, &first) in FORMAT_COPY1_COORDS.iter().enumerate() {
+                for (r, c) in [first, format_copy2_coord(n, i)] {
+                    assert_ne!(tiles.gate[r / SIDE] & (1 << (c / SIDE)), 0);
+                    assert_ne!(tiles.gate[c / SIDE] & (1 << (r / SIDE)), 0);
+                }
+            }
             for y in (0..n).step_by(7) {
                 for x in (0..n).step_by(7) {
                     let ids = (y..(y + 7).min(n))

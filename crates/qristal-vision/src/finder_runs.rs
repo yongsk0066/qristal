@@ -136,12 +136,51 @@ fn pack_row_dark_bits(row: &[u8], words: &mut [u64]) {
 #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
 #[inline]
 fn pack_row_dark_bits(row: &[u8], words: &mut [u64]) {
-    words.fill(0);
-    for (x, &px) in row.iter().enumerate() {
-        if px == 0 {
-            words[x >> 6] |= 1u64 << (x & 63);
+    // Mark *exactly* the zero bytes. Masking off each high bit lets the
+    // addition run without carries between lanes. The multiply gathers
+    // the low bit of lane i into bit 56+i, in little-endian pixel order.
+    const LOW: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+    for (word, pixels) in words.iter_mut().zip(row.chunks(64)) {
+        let mut packed = 0;
+        let mut chunks = pixels.chunks_exact(8);
+        for (i, bytes) in chunks.by_ref().enumerate() {
+            let x = u64::from_le_bytes(bytes.try_into().unwrap());
+            let zeros = !(((x & LOW) + LOW) | x | LOW);
+            let mask = (zeros >> 7).wrapping_mul(0x0102_0408_1020_4080) >> 56;
+            packed |= mask << (i * 8);
         }
+        let tail = chunks.remainder();
+        let offset = pixels.len() - tail.len();
+        for (i, &x) in tail.iter().enumerate() {
+            packed |= u64::from(x == 0) << (offset + i);
+        }
+        *word = packed;
     }
+}
+
+/// Exclusive run ends, including the last run even if the word is full.
+/// The carry at the left boundary is the first pixel, so zero is never
+/// a run. The padded bits beyond the last source pixel are immaterial.
+#[inline]
+fn run_ends(words: &[u64], width: usize) -> impl Iterator<Item = usize> + '_ {
+    let mut previous = words[0] & 1;
+    words
+        .iter()
+        .enumerate()
+        .flat_map(move |(i, &word)| {
+            let mut changes = word ^ ((word << 1) | previous);
+            previous = word >> 63;
+            core::iter::from_fn(move || {
+                if changes == 0 {
+                    return None;
+                }
+                let pos = i * 64 + changes.trailing_zeros() as usize;
+                changes &= changes - 1;
+                Some(pos)
+            })
+        })
+        .take_while(move |&p| p < width)
+        .chain(core::iter::once(width))
 }
 
 impl RunScanner {
@@ -167,8 +206,9 @@ impl RunScanner {
 
         let stride = (height / 420).max(1);
         let mut y = 0;
+        let mut rows = crate::scan::ScanBatch::linear(width);
         while y < height {
-            if y % 16 == 0 && budget.is_some_and(|b| !b.has_time_budget()) {
+            if rows.starts_stripe() && budget.is_some_and(|b| !b.has_time_budget()) {
                 self.found.clear();
                 return 0;
             }
@@ -183,92 +223,70 @@ impl RunScanner {
             let mut c = 0usize;
             let mut d = 0usize;
             let mut run_start = 0usize;
-            let mut pos = 0usize;
             let mut cur_dark = (self.row_words[0] & 1) != 0;
-
-            while pos < width {
-                let word_idx = pos >> 6;
-                let bit_off = pos & 63;
-                let w = self.row_words[word_idx] >> bit_off;
-                let rem = (64 - bit_off).min(width - pos);
-                let step_bits = if cur_dark {
-                    (w.trailing_ones() as usize).min(rem)
-                } else {
-                    (w.trailing_zeros() as usize).min(rem)
-                };
-                pos += step_bits;
-
-                let run_ended = if pos >= width {
-                    true
-                } else {
-                    let next_dark = ((self.row_words[pos >> 6] >> (pos & 63)) & 1) != 0;
-                    next_dark != cur_dark
-                };
-
-                if run_ended {
-                    let e = pos - run_start;
-                    if cur_dark && a > 0 && matches_ratio(a, b, c, d, e) {
-                        let cx_f = (pos - e - d) as f64 - ((c + 1) as f64) * 0.5;
-                        let cx = cx_f.round() as isize;
-                        if cx >= 0 && (cx as usize) < width {
-                            let ux = cx as usize;
-                            let span = a + b + c + d + e;
-                            if let Some((v_shift, v_width)) = cross_section(
-                                binary,
-                                (row_off + ux) as isize,
-                                width as isize,
-                                y,
-                                height - y - 1,
-                                span * 2,
-                            ) {
-                                let ratio = v_width / (span as f64);
-                                if ratio > 0.45 && ratio < 2.2 {
-                                    let cy = (y as f64 + v_shift).round() as isize;
-                                    if cy >= 0 && (cy as usize) < height {
-                                        let uy = cy as usize;
-                                        if let Some((h_shift, h_width)) = cross_section(
-                                            binary,
-                                            (uy * width + ux) as isize,
-                                            1,
-                                            ux,
-                                            width - ux - 1,
-                                            span * 2,
-                                        ) {
-                                            let px = (ux as f64) + h_shift;
-                                            let py = (y as f64) + v_shift;
-                                            let size = (v_width + h_width) * 0.5;
-                                            if let Some(old) = self.found.iter_mut().find(|p| {
-                                                (p.x - px).abs() < size * 0.2
-                                                    && (p.y - py).abs() < size * 0.2
-                                                    && (p.width - size).abs() < size * 0.55
-                                            }) {
-                                                old.hits += 1;
-                                                let inv = 1.0 / f64::from(old.hits);
-                                                old.x += (px - old.x) * inv;
-                                                old.y += (py - old.y) * inv;
-                                                old.width += (size - old.width) * inv;
-                                            } else if self.found.len() < MAX_RAW_FINDERS {
-                                                self.found.push(RawRunFinder {
-                                                    x: px,
-                                                    y: py,
-                                                    width: size,
-                                                    hits: 1,
-                                                    from_hv: true,
-                                                });
-                                            }
+            for pos in run_ends(&self.row_words[..word_count], width) {
+                let e = pos - run_start;
+                if cur_dark && a > 0 && matches_ratio(a, b, c, d, e) {
+                    let cx_f = (pos - e - d) as f64 - ((c + 1) as f64) * 0.5;
+                    let cx = cx_f.round() as isize;
+                    if cx >= 0 && (cx as usize) < width {
+                        let ux = cx as usize;
+                        let span = a + b + c + d + e;
+                        if let Some((v_shift, v_width)) = cross_section(
+                            binary,
+                            (row_off + ux) as isize,
+                            width as isize,
+                            y,
+                            height - y - 1,
+                            span * 2,
+                        ) {
+                            let ratio = v_width / (span as f64);
+                            if ratio > 0.45 && ratio < 2.2 {
+                                let cy = (y as f64 + v_shift).round() as isize;
+                                if cy >= 0 && (cy as usize) < height {
+                                    let uy = cy as usize;
+                                    if let Some((h_shift, h_width)) = cross_section(
+                                        binary,
+                                        (uy * width + ux) as isize,
+                                        1,
+                                        ux,
+                                        width - ux - 1,
+                                        span * 2,
+                                    ) {
+                                        let px = (ux as f64) + h_shift;
+                                        let py = (y as f64) + v_shift;
+                                        let size = (v_width + h_width) * 0.5;
+                                        if let Some(old) = self.found.iter_mut().find(|p| {
+                                            (p.x - px).abs() < size * 0.2
+                                                && (p.y - py).abs() < size * 0.2
+                                                && (p.width - size).abs() < size * 0.55
+                                        }) {
+                                            old.hits += 1;
+                                            let inv = 1.0 / f64::from(old.hits);
+                                            old.x += (px - old.x) * inv;
+                                            old.y += (py - old.y) * inv;
+                                            old.width += (size - old.width) * inv;
+                                        } else if self.found.len() < MAX_RAW_FINDERS {
+                                            self.found.push(RawRunFinder {
+                                                x: px,
+                                                y: py,
+                                                width: size,
+                                                hits: 1,
+                                                from_hv: true,
+                                            });
                                         }
                                     }
                                 }
                             }
                         }
                     }
-                    a = b;
-                    b = c;
-                    c = d;
-                    d = e;
-                    run_start = pos;
-                    cur_dark = !cur_dark;
                 }
+                a = b;
+                b = c;
+                c = d;
+                d = e;
+                run_start = pos;
+                cur_dark = !cur_dark;
             }
             y += stride;
         }
@@ -280,8 +298,9 @@ impl RunScanner {
         let step_main = (width + 1) as isize;
         let step_anti = (width - 1) as isize;
         let mut d_idx = 0usize;
+        let mut diagonals = crate::scan::ScanBatch::filtered(width.min(height));
         while d_idx < total_diags {
-            if d_idx % 8 == 0 && budget.is_some_and(|b| !b.has_time_budget()) {
+            if diagonals.starts_stripe() && budget.is_some_and(|b| !b.has_time_budget()) {
                 self.found.clear();
                 return 0;
             }
@@ -479,6 +498,39 @@ thread_local! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packed_runs_agree_with_byte_scans_at_every_word_boundary() {
+        for width in 1_usize..=257 {
+            for seed in 0..8 {
+                let mut x = 1u32;
+                let row: Vec<_> = (0..width)
+                    .map(|i| {
+                        x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+                        match seed {
+                            0 => 0,
+                            1 => 255,
+                            2 => (i & 1) as u8,
+                            3 => ((i / 64) & 1) as u8,
+                            4 => ((i / 8) & 1) as u8,
+                            5 => (x >> 31) as u8,
+                            6 => i as u8,
+                            _ => (x >> 24) as u8,
+                        }
+                    })
+                    .collect();
+                let mut words = vec![u64::MAX; width.div_ceil(64)];
+                pack_row_dark_bits(&row, &mut words);
+                for (i, &v) in row.iter().enumerate() {
+                    assert_eq!(words[i / 64] >> (i % 64) & 1, u64::from(v == 0));
+                }
+                let expected = (1..width)
+                    .filter(|&i| (row[i - 1] == 0) != (row[i] == 0))
+                    .chain(core::iter::once(width));
+                assert!(run_ends(&words, width).eq(expected), "{width} {seed}");
+            }
+        }
+    }
 
     #[test]
     fn bit_packed_scanner_detects_cross_word_finder() {

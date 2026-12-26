@@ -5,7 +5,7 @@ plugins {
 }
 
 group = "dev.qristal"
-version = "0.5.0"
+version = "0.6.0"
 
 android {
     namespace = "dev.qristal.android"
@@ -63,6 +63,12 @@ dependencies {
 }
 
 val repoRoot = projectDir.resolve("../..").canonicalFile
+// Independent development AARs for observation experiments. The
+// normal release keeps the reference order and the same wire contract.
+val railObservation = providers.gradleProperty("qristalRailObservation")
+    .map { it.toBooleanStrict() }.orElse(false)
+val pairObservation = providers.gradleProperty("qristalPairObservation")
+    .map { it.toBooleanStrict() }.orElse(false)
 val learnedLattice = providers.gradleProperty("qristalLearnedLattice")
     .map { it.toBooleanStrict() }.orElse(false)
 // Keep developer paths out of panic locations in the distributed native library.
@@ -83,12 +89,16 @@ val nativeArchives = listOf("aarch64-linux-android", "armv7-linux-androideabi", 
         environment("CARGO_ENCODED_RUSTFLAGS", flags)
         inputs.property("rustFlags", flags)
         inputs.property("qristalLearnedLattice", learnedLattice)
+        inputs.property("qristalPairObservation", pairObservation)
+        inputs.property("qristalRailObservation", railObservation)
         inputs.files(fileTree(repoRoot.resolve("crates")) { include("**/src/**", "**/Cargo.toml", "**/build.rs") })
         inputs.files(repoRoot.resolve("Cargo.toml"), repoRoot.resolve("Cargo.lock"))
         outputs.file(repoRoot.resolve("target/$triple/release/libqristal_ffi.a"))
         commandLine("cargo", "rustc", "--locked", "--release", "-p", "qristal-ffi",
                     "--target", triple, "--crate-type", "staticlib")
         if (learnedLattice.get()) args("--features", "learned-lattice")
+        if (pairObservation.get()) args("--features", "pair-observation")
+        if (railObservation.get()) args("--features", "rail-observation")
     }
 }
 tasks.matching { it.name.startsWith("configureCMake") || it.name.startsWith("buildCMake") }.configureEach {

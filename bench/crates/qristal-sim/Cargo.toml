@@ -8,4 +8,4 @@ publish.workspace = true
 description = "Zero-dependency 3D non-planar & radiometric optical QR scene simulator and theoretical ablation suite"
 
 [dependencies]
-qristal-codec = { path = "../../../crates/qristal-codec", version = "0.5.0" }
+qristal-codec = { path = "../../../crates/qristal-codec", version = "0.6.0" }

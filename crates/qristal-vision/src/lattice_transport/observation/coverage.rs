@@ -76,7 +76,7 @@ impl Coverage {
         self,
         attempts: u8,
         size: (usize, usize),
-        anchors: [crate::geometry::FinderObs; 3],
+        anchors: &[(u8, crate::geometry::FinderObs)],
         view: View,
     ) -> Result<Peer, &'static str> {
         if self.includes(view) {
@@ -144,7 +144,13 @@ mod tests {
             [at(0., 0.), at(18., 0.), at(0., 18.)]
         };
         let peer = |c: Coverage, attempts, pitch| {
-            c.independent_detail(attempts, (640, 640), anchors(pitch), View::Compact)
+            let [a, b, d] = anchors(pitch);
+            c.independent_detail(
+                attempts,
+                (640, 640),
+                &[(0, a), (1, b), (2, d)],
+                View::Compact,
+            )
         };
         let mut c = Coverage::default();
         c.begin(View::Medium);

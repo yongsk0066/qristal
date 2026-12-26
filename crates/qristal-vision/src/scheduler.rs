@@ -267,7 +267,66 @@ pub(crate) fn rectification_cost_us(geom: RectifiedGeom, bicubic: bool) -> u64 {
     150 + px.saturating_mul(px) / if bicubic { 50 } else { 120 } + sampling_cost_us(geom)
 }
 
+/// A related probe shares a time slice with its own geometric continuation.
+/// Its depth of verification differs from a competing, unrelated seed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProbeScope {
+    Independent,
+    Precursor,
+    Competing,
+}
+
 impl HypothesisTask {
+    /// Initial R1 fan-out. A new measurement may insert one additional version.
+    pub(crate) const fn initial_version_limit(locked: bool) -> usize {
+        if locked {
+            2
+        } else {
+            4
+        }
+    }
+
+    /// Estimate work to rank a chain, independently of the cost to admit
+    /// its first probe. A run-only pose has weak support for the version.
+    /// Interpolate between one raster and the initial search list using
+    /// the current miss score. This is a priority heuristic, not a charge
+    /// against the evaluation count, deadline, or verification ledger.
+    fn ranking_cost_us(&self, first: u64) -> f64 {
+        let first = first as f64;
+        if self.rung != HypothesisRung::Rung1ProjectiveAndAlign
+            || self.golay_locked
+            || self.collinear_seed.is_some()
+            || self.window.is_some()
+        {
+            return first;
+        }
+        let (HypothesisKind::ThreeFinder(pose), Some(h)) = (&self.kind, self.best_hom) else {
+            return first;
+        };
+        if [&pose.tl, &pose.tr, &pose.bl]
+            .iter()
+            .filter(|f| f.corners.is_some())
+            .count()
+            >= 2
+        {
+            return first;
+        }
+        let extra = (Self::initial_version_limit(false) - 1) as f64;
+        let rasters = 1.0 + extra * (1.0 - self.hit_prob.clamp(0.0, 1.0));
+        first.max(rasters * rectification_cost_us(h.geom, false) as f64)
+    }
+
+    fn direct_probe_of(&self, graph: &Self) -> bool {
+        self.rung == HypothesisRung::Rung0SeedProbe
+            && graph.rung == HypothesisRung::Rung4LatticeChartAtlas
+            && self.window.is_none()
+            && graph.window.is_none()
+            && self.best_hom.is_none()
+            && self.plane == graph.plane
+            && matches!((&self.kind, &graph.kind),
+                (HypothesisKind::ThreeFinder(a), HypothesisKind::ThreeFinder(b)) if a == b)
+    }
+
     /// A two-finder job first reads n² physical samples. Only the queued
     /// raster fallback and direct chart pay for the whole output area.
     fn estimated_cost_us(&self) -> u64 {
@@ -415,6 +474,24 @@ pub(crate) struct Offer {
     pub eval_limit: u64,
 }
 
+impl Offer {
+    /// Price a second full observation inside the reader's calibrated
+    /// acquisition window. The short queue prefix admits a seed, not a
+    /// complete portfolio. After the window expires, unlock the extension.
+    pub(crate) fn choice_us(self, elapsed: u64, remaining: u64, preparation_us: u64) -> u64 {
+        // Both the offer and elapsed time use engine-relative microseconds.
+        // Translate the reference boundary too. The physical remainder was
+        // already shortened by the caller and must not be debited again.
+        let realtime = crate::engine::search_window_us(BudgetPolicy::realtime_42ms().deadline_us)
+            .saturating_sub(preparation_us);
+        if self.horizon_us != 0 && self.horizon_us <= realtime && elapsed < realtime {
+            remaining.min(realtime - elapsed)
+        } else {
+            remaining
+        }
+    }
+}
+
 /// Deterministic Max-Utility Anytime Scheduler shared across single-QR, multi-QR, realtime, and offline modes.
 pub struct AnytimeScheduler {
     frame_cost_scale: f64,
@@ -498,11 +575,26 @@ impl AnytimeScheduler {
     /// Reweight raw and inverted discovery after observing a ring on a
     /// coarse plane. This bounded scheduling preference does not eliminate
     /// either polarity or discount its actual admission cost.
-    pub(crate) fn observe_polarity(&mut self, evidence: f64) {
+    pub(crate) fn observe_findings(&mut self, evidence: f64, needs_native: bool) {
         let delta = evidence.clamp(-0.9, 0.9);
         if delta == 0. || !delta.is_finite() {
             return;
         }
+        // Re-price the one existing raw observation against refinements
+        // of the same partially measured axes. Grant no new evaluation or time.
+        // A deferred job stays deferred until its original horizon expands.
+        let discovery = if needs_native && delta > 0. {
+            self.heap
+                .iter()
+                .chain(&self.deferred)
+                .filter_map(|q| {
+                    matches!(q.action, ScheduledAction::EvaluateHypothesis(_)).then_some(q.utility)
+                })
+                .fold(0., f64::max)
+                * (1. + f64::EPSILON)
+        } else {
+            0.
+        };
         // A confirmed polarity distinguishes the two alternatives but
         // need not outperform independent evidence on the same exposure.
         // Keep the same raw:inverted odds without increasing either offer.
@@ -511,7 +603,7 @@ impl AnytimeScheduler {
         for entry in queue.iter_mut().chain(&mut self.deferred) {
             match entry.action {
                 ScheduledAction::ExpandChannel(SensorChannel::FineL0Raw) => {
-                    entry.utility *= (1. + delta) / normalizer
+                    entry.utility = (entry.utility * ((1. + delta) / normalizer)).max(discovery)
                 }
                 ScheduledAction::ExpandChannel(SensorChannel::InvertedFast) => {
                     entry.utility *= (1. - delta) / normalizer
@@ -608,8 +700,9 @@ impl AnytimeScheduler {
         self.enqueue_hypothesis(task, None);
     }
 
-    /// Give an independently supported folded lattice one turn after the best queued
-    /// planar seed. Multiple similar planar seeds otherwise consume the time needed
+    /// Rank the direct read and its lattice as one observation. Keeping
+    /// the read first must not demote both behind unrelated refinements.
+    /// Multiple similar planar seeds otherwise consume the time needed
     /// by the geometric alternative. A large, poorly resolved window may need
     /// several octaves, so keep its original cost-based priority. When the
     /// native plane already resolves the lattice, charge the full module count
@@ -622,18 +715,33 @@ impl AnytimeScheduler {
             self.enqueue_hypothesis(task, None);
             return;
         }
-        let top_seed = self
-            .heap
-            .iter()
-            .filter_map(|entry| match &entry.action {
-                ScheduledAction::EvaluateHypothesis(h)
-                    if h.rung == HypothesisRung::Rung0SeedProbe =>
-                {
-                    Some(entry.utility)
+        let mut top_seed: Option<f64> = None;
+        let mut precursor: Option<&QueueEntry> = None;
+        for entry in &self.heap {
+            let ScheduledAction::EvaluateHypothesis(h) = &entry.action else {
+                continue;
+            };
+            if h.rung != HypothesisRung::Rung0SeedProbe {
+                continue;
+            }
+            top_seed = Some(top_seed.map_or(entry.utility, |u| u.max(entry.utility)));
+            if !compressed && h.direct_probe_of(&task) && precursor.is_none_or(|prev| entry > prev)
+            {
+                precursor = Some(entry);
+            }
+        }
+        if let (Some(seed), Some(top)) = (precursor, top_seed) {
+            if seed.utility < top {
+                // Reuse the backing storage. Only change the rank. Keep
+                // FIFO sequence, admission estimate and verification cost.
+                let seq = seed.seq;
+                let mut entries = core::mem::take(&mut self.heap).into_vec();
+                if let Some(e) = entries.iter_mut().find(|e| e.seq == seq) {
+                    e.utility = top;
                 }
-                _ => None,
-            })
-            .max_by(f64::total_cmp);
+                self.heap = entries.into();
+            }
+        }
         self.enqueue_hypothesis(
             task,
             top_seed.map(|utility| {
@@ -646,10 +754,53 @@ impl AnytimeScheduler {
         );
     }
 
+    pub(crate) fn probe_scope(&self, seed: &HypothesisTask) -> ProbeScope {
+        let mut scope = ProbeScope::Independent;
+        for (graph, pose) in self.ready_graphs() {
+            // Native sampling supports shifted phase verification. Preserve
+            // the cheap probe for under-resolved triples to fund the lattice.
+            if pose.resolves_native_lattice() && seed.direct_probe_of(graph) {
+                return ProbeScope::Precursor;
+            }
+            scope = ProbeScope::Competing;
+        }
+        scope
+    }
+
+    /// The native observation may still provide a third real finder.
+    /// Preserve its place. Equal utility retains FIFO priority for the
+    /// existing raw sweep and leaves admission and the actual cost intact.
+    pub(crate) fn push_after_native(&mut self, task: HypothesisTask) {
+        let utility = self.heap.iter().chain(&self.deferred).find_map(|q| {
+            matches!(
+                q.action,
+                ScheduledAction::ExpandChannel(SensorChannel::FineL0Raw)
+            )
+            .then_some(q.utility)
+        });
+        self.enqueue_hypothesis(task, utility);
+    }
+
     /// A run-only two-finder guess cannot justify taking time away
     /// from a three-finder seed.
-    pub(crate) fn lattice_waiting(&self) -> bool {
-        self.heap.iter().any(|q|matches!(&q.action,ScheduledAction::EvaluateHypothesis(t) if t.rung==HypothesisRung::Rung4LatticeChartAtlas && matches!(t.kind,HypothesisKind::ThreeFinder(_))))
+    /// Only an executable observation can replace missing evidence.
+    /// A held lattice must not block a cheaper way to acquire it now.
+    fn ready_graphs(&self) -> impl Iterator<Item = (&HypothesisTask, &ThreeFinderPose)> {
+        self.heap.iter().filter_map(|entry| match &entry.action {
+            ScheduledAction::EvaluateHypothesis(task)
+                if task.rung == HypothesisRung::Rung4LatticeChartAtlas =>
+            {
+                match &task.kind {
+                    HypothesisKind::ThreeFinder(pose) => Some((task, pose)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        })
+    }
+
+    pub(crate) fn ready_triples(&self) -> impl Iterator<Item = &ThreeFinderPose> {
+        self.ready_graphs().map(|(_, pose)| pose)
     }
 
     /// A stationary, locally rechecked proposal can resume ahead of full-frame discovery.
@@ -659,7 +810,8 @@ impl AnytimeScheduler {
 
     fn enqueue_hypothesis(&mut self, task: HypothesisTask, priority: Option<f64>) {
         let cost = task.estimated_cost_us();
-        let utility = priority.unwrap_or_else(|| task.hit_prob.clamp(1e-4, 1.0) / cost as f64);
+        let utility =
+            priority.unwrap_or_else(|| task.hit_prob.clamp(1e-4, 1.0) / task.ranking_cost_us(cost));
         let seq = self.next_seq;
         self.next_seq += 1;
         self.heap.push(QueueEntry {
@@ -674,12 +826,13 @@ impl AnytimeScheduler {
     /// These are absolute admission windows. An admitted observation uses
     /// the frame clock through verification and is not cancelled at the
     /// intermediate boundary. This is not wall-clock monotonicity.
-    pub(crate) fn protect(&mut self, contract: BudgetPolicy) {
+    pub(crate) fn protect(&mut self, contract: BudgetPolicy, preparation_us: u64) {
         let mut active = [BudgetPolicy::realtime_16ms(), BudgetPolicy::realtime_42ms()]
             .into_iter()
             .filter(|p| p.deadline_us < contract.deadline_us)
             .map(|p| BudgetPolicy {
-                deadline_us: crate::engine::search_window_us(p.deadline_us),
+                deadline_us: crate::engine::search_window_us(p.deadline_us)
+                    .saturating_sub(preparation_us),
                 ..p
             });
         self.horizons = [active.next(), active.next()];
@@ -911,7 +1064,7 @@ mod tests {
         let clock = TestClock(AtomicU64::new(0));
         let policy = BudgetPolicy::from_deadline_ms(deadline, 1);
         if protect {
-            queue.protect(policy);
+            queue.protect(policy, 0);
         }
         let b = BudgetTracker::new(
             &clock,
@@ -939,6 +1092,70 @@ mod tests {
         }
         assert!(queue.deferred.is_empty());
         (sequence, log.0)
+    }
+
+    #[test]
+    fn changing_the_input_clock_origin_preserves_nested_prices() {
+        for paid in [1_u64, 2_500, 12_000, 20_000, 38_999] {
+            for high in [14_667_u64, 39_000, 40_000, 57_000] {
+                if paid >= high {
+                    continue;
+                }
+                let original = Offer {
+                    horizon_us: high,
+                    ..Default::default()
+                };
+                let shifted = Offer {
+                    horizon_us: high - paid,
+                    ..original
+                };
+                for at in [
+                    29_099, 29_100, 29_101, 32_999, 33_000, 33_001, 38_999, 39_000, 39_001,
+                ] {
+                    if at >= paid {
+                        for left in [57_000 - at, 21, 0] {
+                            assert_eq!(
+                                shifted.choice_us(at - paid, left, paid),
+                                original.choice_us(at, left, 0)
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_nested_view_price_cannot_preempt_an_admitted_repair() {
+        let realtime = crate::engine::search_window_us(BudgetPolicy::realtime_42ms().deadline_us);
+        let short = crate::engine::search_window_us(BudgetPolicy::realtime_16ms().deadline_us);
+        assert_eq!(realtime, 39_000);
+        for horizon_us in [short, realtime] {
+            let offer = Offer {
+                horizon_us,
+                ..Default::default()
+            };
+            // A larger physical clock cannot buy the competing action
+            // before the current portfolio has had a chance to finish.
+            for entry in [6_000, 9_900] {
+                for d in [0, 1, 2] {
+                    let slack = entry - 1 + d;
+                    let at = realtime - slack;
+                    assert_eq!(offer.choice_us(at, 57_000 - at, 0), slack);
+                    assert_eq!(offer.choice_us(at, slack / 2, 0), slack / 2);
+                }
+            }
+            assert_eq!(offer.choice_us(realtime, 18_000, 0), 18_000);
+            assert_eq!(offer.choice_us(realtime + 1, 17_999, 0), 17_999);
+        }
+        // No active short offer, or a new action in an extended window.
+        for horizon_us in [0, 57_000] {
+            let offer = Offer {
+                horizon_us,
+                ..Default::default()
+            };
+            assert_eq!(offer.choice_us(33_001, 23_999, 0), 23_999);
+        }
     }
 
     #[test]
@@ -1028,7 +1245,7 @@ mod tests {
         let stop = AtomicBool::new(false);
         let clock = TestClock(AtomicU64::new(0));
         let budget = BudgetTracker::with_abort(&clock, policy, Some(&stop));
-        queue.protect(policy);
+        queue.protect(policy, 0);
         queue.push_channel_for_pixels(SensorChannel::FineL0Raw, 0.95, 9_000_000);
         queue.push_channel(SensorChannel::InvertedFast, 0.01);
         queue.pop_next_affordable(&budget).unwrap();
@@ -1036,9 +1253,9 @@ mod tests {
         assert!(!queue.is_empty());
         assert_eq!(queue.len(), 1);
         let held = queue.deferred[0].utility;
-        queue.observe_polarity(0.25);
+        queue.observe_findings(0.25, false);
         assert_eq!(queue.deferred[0].utility, held);
-        queue.observe_polarity(-0.25);
+        queue.observe_findings(-0.25, false);
         assert_eq!(queue.deferred[0].utility, held * (0.75 / 1.25));
         stop.store(true, AtomicOrdering::Relaxed);
         assert!(queue.pop_next_affordable(&budget).is_none());
@@ -1103,6 +1320,32 @@ mod tests {
     }
 
     #[test]
+    fn unresolved_normal_pair_reorders_one_existing_raw_sweep() {
+        for (delta, pair, raw_first) in [
+            (0.8, true, true),
+            (0.8, false, false),
+            (-0.8, true, false),
+            (0., true, false),
+        ] {
+            let clock = TestClock(AtomicU64::new(0));
+            let budget = BudgetTracker::new(&clock, BudgetPolicy::realtime_42ms());
+            let mut q = AnytimeScheduler::new();
+            q.push_channel_for_pixels(SensorChannel::FineL0Raw, 0.42, 720 * 720);
+            q.push_hypothesis(dummy_task(0.9, HypothesisRung::Rung0SeedProbe));
+            q.observe_findings(delta, pair);
+            let raw = |action| {
+                matches!(
+                    action,
+                    Some(ScheduledAction::ExpandChannel(SensorChannel::FineL0Raw))
+                )
+            };
+            assert_eq!(raw(q.pop_next_affordable(&budget)), raw_first);
+            assert_eq!(raw(q.pop_next_affordable(&budget)), !raw_first);
+            assert!(q.pop_next_affordable(&budget).is_none());
+        }
+    }
+
+    #[test]
     fn shared_field_credit_requires_observed_triples_and_available_slots() {
         let first = |triples, slots, us| {
             let clock = TestClock(AtomicU64::new(0));
@@ -1128,11 +1371,7 @@ mod tests {
         assert!(!first(32, 64, 20_000));
     }
 
-    #[test]
-    fn large_window_competes_before_refinement_but_still_pays_for_every_module() {
-        let clock = TestClock(AtomicU64::new(0));
-        let budget = BudgetTracker::new(&clock, BudgetPolicy::realtime_42ms());
-        let mut queue = AnytimeScheduler::new();
+    fn chart_task() -> HypothesisTask {
         let finder = |cx, cy| FinderObs {
             cx,
             cy,
@@ -1150,6 +1389,112 @@ mod tests {
             avg_finder_px: 84.,
             est_version: Version(7),
         });
+        chart
+    }
+
+    #[test]
+    fn a_direct_probe_lifts_with_its_graph_without_repricing_or_changing_fifo() {
+        let mut queue = AnytimeScheduler::new();
+        let mut own = chart_task();
+        own.rung = HypothesisRung::Rung0SeedProbe;
+        own.channel = "own";
+        let mut rival = own.clone();
+        rival.channel = "rival";
+        let HypothesisKind::ThreeFinder(ref mut p) = rival.kind else {
+            unreachable!()
+        };
+        p.est_version = Version(1);
+        let cost = own.estimated_cost_us();
+        assert!(rival.estimated_cost_us() < cost);
+        queue.push_hypothesis(own.clone());
+        queue.push_hypothesis(rival.clone());
+        assert_eq!(queue.probe_scope(&own), ProbeScope::Independent);
+        let mut graph = chart_task();
+        graph.channel = "graph";
+        queue.push_competing_lattice(graph, false);
+        let first = queue.heap.peek().unwrap();
+        assert_eq!((first.seq, first.est_cost_us), (0, cost));
+        assert_eq!(queue.probe_scope(&own), ProbeScope::Precursor);
+        assert_eq!(queue.probe_scope(&rival), ProbeScope::Competing);
+        own.plane = SamplePlane::InvertedL0;
+        assert_eq!(queue.probe_scope(&own), ProbeScope::Competing);
+        own.plane = SamplePlane::RawL0;
+        let budget = BudgetTracker::new(&qristal_hal::FixedClock(0), BudgetPolicy::realtime_42ms());
+        for name in ["own", "rival", "graph"] {
+            let Some(ScheduledAction::EvaluateHypothesis(task)) =
+                queue.pop_next_affordable(&budget)
+            else {
+                panic!("missing task")
+            };
+            assert_eq!(task.channel, name);
+        }
+        assert_eq!(queue.probe_scope(&own), ProbeScope::Independent);
+    }
+
+    #[test]
+    fn staging_time_is_charged_once_to_each_protected_horizon() {
+        let mut queue = AnytimeScheduler::new();
+        for paid in [0, 4001, 20000, u64::MAX] {
+            queue.protect(BudgetPolicy::from_deadline_ms(60, 1), paid);
+            let [Some(first), Some(second)] = queue.horizons else {
+                panic!("missing prefix")
+            };
+            assert_eq!(first.deadline_us, 14667u64.saturating_sub(paid));
+            assert_eq!(second.deadline_us, 39000u64.saturating_sub(paid));
+            assert_eq!(
+                (
+                    first.max_hypothesis_evaluations,
+                    second.max_hypothesis_evaluations
+                ),
+                (18, 36)
+            );
+        }
+    }
+
+    #[test]
+    fn a_graph_follows_its_own_untried_optical_seed() {
+        let budget = BudgetTracker::new(&qristal_hal::FixedClock(0), BudgetPolicy::realtime_42ms());
+        for (same_plane, compressed, expected) in [
+            (true, false, ["small", "own", "graph"]),
+            (false, false, ["small", "graph", "own"]),
+            (true, true, ["graph", "small", "own"]),
+        ] {
+            let mut queue = AnytimeScheduler::new();
+            let mut small = chart_task();
+            small.channel = "small";
+            small.rung = HypothesisRung::Rung0SeedProbe;
+            let HypothesisKind::ThreeFinder(ref mut pose) = small.kind else {
+                unreachable!()
+            };
+            pose.est_version = Version(1);
+            queue.push_hypothesis(small);
+            let mut own = chart_task();
+            own.channel = "own";
+            own.rung = HypothesisRung::Rung0SeedProbe;
+            if !same_plane {
+                own.plane = SamplePlane::InvertedL0;
+            }
+            queue.push_hypothesis(own);
+            let mut graph = chart_task();
+            graph.channel = "graph";
+            queue.push_competing_lattice(graph, compressed);
+            for label in expected {
+                let Some(ScheduledAction::EvaluateHypothesis(t)) =
+                    queue.pop_next_affordable(&budget)
+                else {
+                    panic!("lost hypothesis");
+                };
+                assert_eq!(t.channel, label);
+            }
+        }
+    }
+
+    #[test]
+    fn large_window_competes_before_refinement_but_still_pays_for_every_module() {
+        let clock = TestClock(AtomicU64::new(0));
+        let budget = BudgetTracker::new(&clock, BudgetPolicy::realtime_42ms());
+        let mut queue = AnytimeScheduler::new();
+        let mut chart = chart_task();
         chart.window = Some(alloc::boxed::Box::new(qristal_trace::SearchWindow {
             plane: [2000, 1500],
             rect: [0, 0, 720, 720],
@@ -1248,8 +1593,7 @@ mod tests {
         assert!(sched.pop_next_affordable(&budget).is_none());
     }
 
-    #[test]
-    fn a_resolved_window_budgets_alignment_in_addition_to_both_reads() {
+    fn planar_task() -> HypothesisTask {
         let mut task = dummy_task(0.9, HypothesisRung::Rung1ProjectiveAndAlign);
         let finder = crate::geometry::FinderObs {
             cx: 64.,
@@ -1281,6 +1625,57 @@ mod tests {
             rect_to_img: identity,
             source_quad: [(0., 0.), (296., 0.), (296., 296.), (0., 296.)],
         });
+        task
+    }
+
+    #[test]
+    fn version_fanout_changes_priority_but_preserves_first_probe_admission() {
+        let mut task = planar_task();
+        task.hit_prob = 0.5;
+        let h = task.best_hom.as_mut().unwrap();
+        h.geom.qr_size = 137;
+        h.geom.output_size = 1160;
+        h.version = Version(30);
+        let HypothesisKind::ThreeFinder(p) = &mut task.kind else {
+            unreachable!()
+        };
+        p.est_version = h.version;
+        let cost = task.estimated_cost_us();
+        let price = task.ranking_cost_us(cost);
+        assert_eq!(price, 2.5 * cost as f64);
+        let mut anchored = task.clone();
+        anchored.golay_locked = true;
+        assert_eq!(anchored.ranking_cost_us(cost), cost as f64);
+        anchored.golay_locked = false;
+        let HypothesisKind::ThreeFinder(p) = &mut anchored.kind else {
+            unreachable!()
+        };
+        p.tl.corners = Some([(0., 0.); 4]);
+        p.tr.corners = p.tl.corners;
+        anchored.hit_prob = 0.3;
+        assert_eq!(anchored.ranking_cost_us(cost), cost as f64);
+        assert_eq!(anchored.estimated_cost_us(), cost);
+        let clock = TestClock(AtomicU64::new(0));
+        let budget = BudgetTracker::new(&clock, BudgetPolicy::from_deadline_ms(16, 1));
+        // The short window admits the first read, not the entire version list.
+        assert!(price * 0.65 > budget.remaining_us() as f64);
+        let mut queue = AnytimeScheduler::new();
+        queue.push_hypothesis(task);
+        queue.push_hypothesis(anchored);
+        for score in [0.3, 0.5] {
+            let Some(ScheduledAction::EvaluateHypothesis(h)) = queue.pop_next_affordable(&budget)
+            else {
+                panic!("lost an admissible read")
+            };
+            assert_eq!(h.hit_prob, score);
+        }
+        assert_eq!(budget.evaluations(), 0);
+    }
+
+    #[test]
+    fn a_resolved_window_budgets_alignment_in_addition_to_both_reads() {
+        let mut task = planar_task();
+        let geom = task.best_hom.unwrap().geom;
         let base = task.rung.estimated_cost_us();
         let warp = rectification_cost_us(geom, false);
         assert_eq!(task.estimated_cost_us(), base.max(warp));
@@ -1292,6 +1687,10 @@ mod tests {
             inverted: false,
         }));
         assert_eq!(task.estimated_cost_us(), base + 2 * warp);
+        assert_eq!(
+            task.ranking_cost_us(task.estimated_cost_us()),
+            (base + 2 * warp) as f64
+        );
     }
 
     #[test]

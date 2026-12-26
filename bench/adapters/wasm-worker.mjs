@@ -7,9 +7,9 @@ if (!parentPort) {
 }
 
 const engine = await QristalWebEngine.create(workerData?.file ? pathToFileURL(workerData.file) : undefined);
-const policy = engine.observationPolicy;
-if ((policy && workerData?.expected && policy !== workerData.expected) || (!policy && workerData?.expected === 'adaptive')) {
-  throw new Error('Arena Wasm and native policies differ. Check --wasm-file and --adaptive-lattice.');
+const policy = engine.railObservation ? `${engine.observationPolicy}+rail` : engine.observationPolicy;
+if ((policy && workerData?.expected && policy !== workerData.expected) || (!policy && workerData?.expected && workerData.expected !== 'analytic')) {
+  throw new Error('Arena Wasm and native policies differ. Check --wasm-file, --adaptive-lattice and --rail-observation.');
 }
 
 // Warm up V8 + Wasm SIMD128 Liftoff/TurboFan tiers once per worker
@@ -34,11 +34,15 @@ parentPort.on('message', (msg) => {
       deadlineMs: 0,
       maxSymbols,
     });
+    // Start immediately before staging. Keep the existing engine-only
+    // measurement separate from copying input and parsing the wire.
+    const start = performance.now();
     const rt42 = engine.decodeRgba(rgba, width, height, {
       deadlineMs: 42,
       maxSymbols,
     });
 
+    const callMs = performance.now() - start;
     parentPort.postMessage({
       type: 'result',
       jobId,
@@ -53,6 +57,7 @@ parentPort.on('message', (msg) => {
         })),
       },
       rt42: {
+        callMs,
         ms: Math.round((rt42.timings.totalUs / 1000) * 1000) / 1000,
         evaluations: rt42.hypothesisEvaluations,
         symbols: rt42.symbols.map((s) => ({

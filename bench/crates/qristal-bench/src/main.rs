@@ -30,7 +30,7 @@ const OBSERVATION: qristal_vision::LatticePolicy = qristal_vision::LatticePolicy
 const OBSERVATION: qristal_vision::LatticePolicy = qristal_vision::LatticePolicy::Analytic;
 
 fn benchmark_engine() -> VisionEngine {
-    VisionEngine::with_lattice_policy(OBSERVATION)
+    qristal_bench::configured_reader(OBSERVATION)
 }
 
 fn read_u8(r: &mut impl Read) -> io::Result<u8> {
@@ -1152,7 +1152,8 @@ fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let res = match args.first().map(String::as_str) {
         Some("observation-policy") => {
-            println!("{OBSERVATION:?}");
+            let suffix = if cfg!(feature = "rail-observation") { "+rail" } else { "" };
+            println!("{OBSERVATION:?}{suffix}");
             Ok(())
         }
         Some("stream-rgba" | "stream-qrb3") => run_stream_rgba(&args[1..]),

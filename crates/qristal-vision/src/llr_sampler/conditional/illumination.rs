@@ -6,6 +6,33 @@
 
 mod rail;
 mod visibility;
+
+/// Rank candidate erasures on one already measured chart, before inspecting
+/// parity. Use the same one-sided clipping test as the nine-tap profile.
+/// A single luma has no spatial derivatives, so this order expresses only
+/// distance to the detected rail. It never chooses or edits an optical sign.
+#[cfg(feature = "observation-policy")]
+pub(crate) fn rail_order(raw: &[f32], grid: &SoftGrid) -> Option<(bool, Vec<u8>)> {
+    if raw.len() != grid.llr.len() {
+        return None;
+    }
+    let dark = rail::Rail::order_side(raw)?;
+    // Sampled intensities have fractional precision. A tier is 1/4 of a
+    // Gray8 unit. Leave all ties intact. Cost 255 is outside the order.
+    let costs = raw
+        .iter()
+        .zip(&grid.llr)
+        .map(|(&y, &l)| {
+            let d = if dark { y } else { (255. - y).max(0.) };
+            if l == 0. || (l < 0.) != dark {
+                255
+            } else {
+                1u8.saturating_add((4. * d + 0.5) as u8)
+            }
+        })
+        .collect::<Vec<_>>();
+    costs.iter().any(|&c| c < 255).then_some((dark, costs))
+}
 use super::{aperture, fit, median, ApertureEvidence, BudgetTracker, RectifiedGeom, Row, SoftGrid};
 use crate::llr_sampler::RectifiedOutcome;
 use alloc::{boxed::Box, vec, vec::Vec};

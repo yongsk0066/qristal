@@ -17,16 +17,21 @@ mod motion;
 pub mod pose_graph;
 pub mod projection;
 pub mod rescue;
+mod scan;
 pub mod scheduler;
 pub mod spectral_cepstrum;
 pub mod spectral_tilt;
+#[cfg(feature = "observation-study")]
+pub mod study;
 pub mod surface_field;
 mod threshold;
 pub mod topo_finder;
 pub mod warp;
 pub mod warp_nonrigid;
 
-pub use engine::{DecodeConfig, DecodedSymbol, VisionDecodeResult, VisionEngine};
+pub use engine::{DecodeConfig, DecodedSymbol, FrameControl, VisionDecodeResult, VisionEngine};
+#[cfg(feature = "observation-policy")]
+pub use engine::{ObservationPlan, Pairs, RailOrder};
 pub use lattice_transport::LatticePolicy;
 pub use qristal_codec::{
     encode_bytes, encode_str, DecodedQrPayload, EcLevel, EncodeError, EncodeOptions, EncodedQr,

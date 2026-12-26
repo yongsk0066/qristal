@@ -1,8 +1,16 @@
 # qristal field capture
 
-Field app 0.2.0 uses the [Android SDK 0.5.0](../../packages/android/README.md).
+Field app 0.2.0 uses the [Android SDK 0.6.0](../../packages/android/README.md).
 
 The back camera reads QR codes on a square preview. Tap **저장** to keep the current analyzed frame or **미판독 저장** to keep an unreadable example. **자동 저장** saves the next stable encounter once. Select a row to inspect the SDK result, annotate a place or ground truth, replay the original grayscale input, or export the collection. **다른 각도 추가** starts a related manual capture.
+
+## When the camera submits a frame
+
+CameraX keeps the newest frame. The [analyzer](src/main/java/dev/qristal/field/FieldModel.kt) reads the same cropped luma plane as the SDK. Its [cadence controller](src/main/java/dev/qristal/field/Acquisition.kt) compares each callback with the last **admitted** frame. A quiet scene gets another opportunity after 85 ms. A scene change or local motion can admit a frame immediately. The motion test samples an array of 24 × 24 values and removes the mean change inside each of 64 patches. Two patches must each have a mean absolute residual of at least 32 luma levels.
+
+A change, a new or lost target, or the first unresolved hypothesis can open a 250 ms acquisition interval. A repeat of the same verified target closes it. A static unresolved search cannot extend it on its own. Rebinding the lens resets the reference. Storage and duplicate suppression still depend on [encounters](src/main/java/dev/qristal/field/Encounters.kt).
+
+The measurement log records `frameAdmission`, `throttledSincePrevious` and the sensor interval when available. A skipped callback has no SDK result. Separate time between exposures, analyzer wait and SDK wall time when measuring first acquisition.
 
 ## Build and install
 
@@ -38,7 +46,7 @@ Choose **실시간** for the result captured during detection. **원본 재분�
 
 - **원본** shows the unmodified Gray8 crop, rotated for display.
 - **판독점** plots saved module centers in orange. Tap to switch between the crop and the full frame. Exposure integration uses reference positions for a multi-pixel measurement. If centers are missing the UI labels the available rectification controls or quadrilateral. The padded live brackets are display guides. Dashed segments indicate corner-only support. A step over five times the median spacing on its axis is flagged for inspection in the point viewer. The HUD can omit an unsupported arm without altering any saved coordinate.
-- **정류** shows the raster used by a rectified sampler only. Direct lattice measurements skip this stage. Old reconstructed rasters are excluded and an unknown origin is reported explicitly.
+- **정류** shows a recorded raster when available. A direct chart can sample only the apertures in rectified coordinates. **정류 좌표계 표본** and **전체 영상 미기록** indicate that the coordinates are known and the full image was not captured. The inspector never fills in the missing image with a new warp. Direct lattice measurements can skip rectification entirely.
 - **LLR** maps the sampled floats to gray for inspection. Zero is orange and the display clips magnitudes at 1. Tap a cell to see its signed value, row, column and available source coordinates. Return to 판독점 to locate that cell. The stored tri-state threshold is a separate diagnostic.
 - **복호** shows corrected data codewords and Reed–Solomon block counts. These are the result of decoding. No payload rendering is used to reconstruct the input.
 - **경로** displays the recorded QRT2 sections. These can include unsuccessful observations, scheduler decisions and the optical support of a winning read. On registered curves, compare the original and accepted samples. The inspector accounts for the winning transpose when joining logical cells to detector-order evidence.
@@ -73,13 +81,25 @@ python3 "$app/clock_sample.py" "$work/clock-before.json"
 python3 "$app/clock_sample.py" "$work/clock-after.json"
 ```
 
+On a POSIX host, add `--stream` to both clock commands to reuse one USB shell per sample set. Keep the same method on both builds. Inspect `halfRttMs` before comparing small time differences. It describes a synchronization round trip and does not measure display latency.
+
 Stop recording and export the measurement. Copy `frames.jsonl` and `session.json` from that measurement into `$work` alongside the two clock samples and `scene-intervals.jsonl`. Pass the directory as one argument.
 
 ```sh
 python3 "$app/score_optical.py" "$work"
 ```
 
-The [local scorer](bench/score_optical.py) excludes 250 ms at both ends for frame counts. It estimates exposure time from the analyzer start when the sensor offset is unavailable. Its `firstExactAfter50ms` includes exact returns from 50 ms after onset until the final 250 ms. This statistic has no 42 ms filter. The [0.5.0 field study](../../docs/BENCHMARKS.md#saved-gray8-and-live-camera) used a separate sequence and stricter timing rule. For a digital control, the QRB3 stream command belongs to `qristal-bench`. This step reads the unique file-backed scenes in the plan. Use `--features adaptive-lattice` on the build line to compare with an Adaptive app.
+The [local scorer](bench/score_optical.py) reports three populations. Keep the plan, build, device and budget with each result.
+
+| Measure | Eligible calls |
+|---|---|
+| Frame accuracy and `onTimePresentations` | Exclude 250 ms at each end of the display. Count a single exact response within the SDK budget. |
+| `firstOnTime75Ms` | Exclude 75 ms at each end, then time the first on-time exact result from display onset to SDK return. This uses the [0.5.0 field study](../../docs/BENCHMARKS_0_5.md#saved-gray8-and-live-camera) timing rule. Report the number acquired alongside the latency distribution. |
+| `sessionSdkWallLate` | Count every SDK call, including transitions and misses. |
+
+For each presentation, `initialExposure75Ms`, `untilWinningExposure75Ms` and `winningExposureToReturn75Ms` separate the initial wait, later exposures and final processing. The times depend on clock alignment. If the camera provides no capture offset the scorer uses the analyzer time. Check `strictPrefixCoverageComplete` before interpreting `strictPrefix75Presentations`, which also requires all eligible calls through the first acquisition to meet the budget. The legacy `firstExactAfter50ms` starts at 50 ms, excludes the final 250 ms and has no deadline filter.
+
+For a digital control, the QRB3 stream command belongs to `qristal-bench`. This step reads the unique file-backed scenes in the plan. Use `--features adaptive-lattice` on the build line to compare with an Adaptive app.
 
 ```sh
 cargo build --locked --release --manifest-path bench/Cargo.toml -p qristal-bench

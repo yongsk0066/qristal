@@ -309,7 +309,9 @@ private fun JSONObject.fmt(key: String, format: String, divisor: Double = 1.0) =
     if (run.has("transposed")) Fact("배열 전치",if (run.optBoolean("transposed")) "적용" else "없음")
     if (run.has("finders")) Fact("탐색 중 기록한 후보", run.getJSONArray("finders").length().toString())
     if (run.has("sampling")) Fact("판독 입력", samplerTitle(run.optString("sampling"),symbols.optJSONObject(0)?.optString("channel").orEmpty()))
-    if (run.optString("sampling") == "RECTIFIED") Fact("실제 정류 영상", run.optInt("rectifiedSize").toString() + " px")
+    if (run.optString("sampling") == "RECTIFIED") {
+        Fact("정류 영상", rectifiedTitle(run.optInt("rectifiedSize")))
+    }
 }
 
 @Composable private fun EditRecord(context: Context, sample: Sample, close: () -> Unit,

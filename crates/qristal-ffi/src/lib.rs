@@ -127,6 +127,32 @@ pub extern "C" fn qristal_engine_create() -> *mut QristalEngine {
     qristal_engine_create_with_policy(0)
 }
 
+fn make_reader(policy: qristal_vision::LatticePolicy) -> VisionEngine {
+    #[cfg(any(feature = "pair-observation", feature = "rail-observation"))]
+    {
+        use qristal_vision::{ObservationPlan, Pairs, RailOrder};
+        VisionEngine::with_observation_plan(
+            policy,
+            ObservationPlan {
+                pairs: if cfg!(feature = "pair-observation") {
+                    Pairs::AfterNative
+                } else {
+                    Pairs::Disabled
+                },
+                rail: if cfg!(feature = "rail-observation") {
+                    RailOrder::AfterMotion
+                } else {
+                    RailOrder::Off
+                },
+            },
+        )
+    }
+    #[cfg(not(any(feature = "pair-observation", feature = "rail-observation")))]
+    {
+        VisionEngine::with_lattice_policy(policy)
+    }
+}
+
 /// Freeze the observation policy over the engine's full lifetime. Unsupported
 /// policies return null so experiments cannot silently run the wrong model.
 #[no_mangle]
@@ -145,7 +171,7 @@ pub extern "C" fn qristal_engine_create_with_policy(policy: u8) -> *mut QristalE
     std::panic::catch_unwind(|| {
         Box::into_raw(Box::new(QristalEngine {
             state: EngineState {
-                inner: VisionEngine::with_lattice_policy(policy),
+                inner: make_reader(policy),
                 clock: StdClock::new(),
                 pool: NativeWorkStealingPool::default(),
                 wire_buf: Vec::with_capacity(64 * 1024),

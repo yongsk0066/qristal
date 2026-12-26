@@ -1,6 +1,7 @@
 //! Canonical deinterleaved bit observations. No pixel coordinates, camera
 //! lifetime, previous payload or geometry assumptions live in this module.
 //! Revisions are immutable. An interrupted update cannot change the parent.
+pub mod observation;
 pub mod puncture;
 pub mod support;
 use crate::gf_rs::{compute_syndromes, try_error_and_erasure, try_error_only};

@@ -4,6 +4,8 @@
 mod focus;
 mod lattice;
 mod observations;
+mod projective;
+use projective::Rectification;
 mod surface;
 mod temporal;
 mod transport;
@@ -22,8 +24,8 @@ use qristal_hal::NativeWorkStealingPool;
 #[cfg(any(not(feature = "std"), target_arch = "wasm32"))]
 use qristal_hal::SequentialPool;
 use qristal_hal::{
-    extract_luma_roi, extract_luma_scaled_and_histogram, invert_u8_in_place, BudgetPolicy,
-    BudgetTracker, ImageView, MonotonicClock, ParallelPool,
+    extract_luma_roi, extract_luma_with_budget, invert_u8_in_place, BudgetPolicy, BudgetTracker,
+    ImageView, MonotonicClock, ParallelPool,
 };
 use qristal_trace::{
     FinderPatternTrace, FrameConditionTrace, ManifoldMeshTrace, NullTraceSink, Point2f,
@@ -39,11 +41,11 @@ use crate::finder_runs::RUNS;
 use crate::geometry::{
     build_biharmonic_tps_grid_until, build_center_alignment_homography, build_planar_homography,
     combine_finder_evidence, compute_uncollapsed_para_quad, estimate_collinear_radial_seed,
-    is_spatially_distinct_quad, locate_bottom_right_alignment, measure_rectified_version,
-    order_three_finders, probe_local_finder_golay_version, quad_to_points, rank_three_finder_poses,
-    refine_outer_quad_by_projection_with_budget, select_top_three_finder_poses_with_frame_until,
-    try_exact_integer_pixel_qr_with_budget, try_landmark_fast_path_with_budget,
-    try_nyquist_direct_lattice_with_budget, FinderObs, PlanarHomography, ThreeFinderPose,
+    is_spatially_distinct_quad, order_three_finders, probe_local_finder_golay_version,
+    quad_to_points, rank_three_finder_poses, refine_outer_quad_by_projection_with_budget,
+    select_top_three_finder_poses_with_frame_until, try_exact_integer_pixel_qr_with_budget,
+    try_landmark_fast_path_with_budget, try_nyquist_direct_lattice_with_budget, FinderObs,
+    PlanarHomography, ThreeFinderPose,
 };
 use crate::landmark_mesh::{
     build_pure_radial_barrel_grid, build_unified_landmark_mesh_until,
@@ -60,7 +62,7 @@ use crate::pose_graph::{
 use crate::rescue::{denoise_3x3_until, morph_close_dark};
 use crate::scheduler::{
     compute_posterior_hit_prob, AnytimeScheduler, HypothesisKind, HypothesisRung, HypothesisTask,
-    SamplePlane, ScheduledAction, SensorChannel,
+    ProbeScope, SamplePlane, ScheduledAction, SensorChannel,
 };
 use crate::spectral_cepstrum::CEPSTRUM;
 use crate::spectral_tilt::SpectralTiltState;
@@ -69,6 +71,16 @@ use crate::threshold::ThresholdGrid;
 use crate::topo_finder::TOPO;
 use crate::warp::warp_perspective_into;
 use crate::warp_nonrigid::{warp_bicubic_into_budgeted, warp_grid_into};
+
+/// Resources already committed to this call by a host adapter.
+/// They affect available execution time, never the nominal observation
+/// policy, verification allowance, symbol limit, or engine-only timings.
+#[derive(Clone, Copy, Default)]
+pub struct FrameControl<'a> {
+    pub abort_flag: Option<&'a core::sync::atomic::AtomicBool>,
+    /// Elapsed time from the start of staging through the host pixel copy.
+    pub preparation_us: u64,
+}
 
 /// Configuration for a single-frame or multi-symbol QR vision decode pass.
 #[derive(Clone, Copy, Debug)]
@@ -187,7 +199,7 @@ pub(crate) fn search_window_us(requested: u64) -> u64 {
 /// A recent optical proposal can advance by one completed stage per camera call.
 /// Each continuation checks the original image key and reads fresh module evidence.
 struct LatticeContinuation {
-    pose: ThreeFinderPose,
+    seed: HypothesisKind,
     checkpoint: LatticeCheckpoint,
     identity: LatticeImageKey,
 }
@@ -207,6 +219,8 @@ enum LatticeCheckpoint {
     ),
     Sites(
         crate::lattice_transport::LatticeSites,
+        // Measured acquisition scale survives a deferred fit.
+        u8,
         Option<View>,
         observation::Coverage,
     ),
@@ -241,11 +255,21 @@ struct LatticeImageKey {
     pitch: f64,
     dimensions: (usize, usize),
     anchors: [(f64, f64); 3],
+    measured: u8,
     checks: Vec<(usize, u8)>,
     finder_checks: [Vec<(usize, u8)>; 3],
 }
 
 impl LatticeImageKey {
+    fn matches_support(
+        &self,
+        gray: &[u8],
+        dims: (usize, usize),
+        s: lattice::anchors::Support,
+    ) -> bool {
+        self.measured == s.mask && self.matches(gray, dims, &s.points)
+    }
+
     fn matches(&self, gray: &[u8], dims: (usize, usize), anchors: &[(f64, f64); 3]) -> bool {
         if self.dimensions != dims
             || self
@@ -269,7 +293,10 @@ impl LatticeImageKey {
     // from hiding a moving or replaced symbol in the frame-wide score.
     fn stationary(&self, gray: &[u8], dims: (usize, usize)) -> bool {
         self.matches(gray, dims, &self.anchors)
-            && self.finder_checks.iter().all(|patch| {
+            && self.finder_checks.iter().enumerate().all(|(index, patch)| {
+                if self.measured & (1 << index) == 0 {
+                    return true;
+                }
                 if patch.len() < 25 {
                     return false;
                 }
@@ -291,6 +318,24 @@ impl LatticeImageKey {
         dimensions: (usize, usize),
         anchors: [(f64, f64); 3],
     ) -> Self {
+        Self::capture_support(
+            pitch,
+            gray,
+            dimensions,
+            lattice::anchors::Support {
+                points: anchors,
+                mask: 7,
+            },
+        )
+    }
+
+    fn capture_support(
+        pitch: f64,
+        gray: &[u8],
+        dimensions: (usize, usize),
+        support: lattice::anchors::Support,
+    ) -> Self {
+        let anchors = support.points;
         let (w, h) = dimensions;
         let mut checks = Vec::with_capacity(64);
         for r in 0..8 {
@@ -306,7 +351,11 @@ impl LatticeImageKey {
                 }
             }
         }
-        let finder_checks = anchors.map(|(cx, cy)| {
+        let finder_checks = core::array::from_fn(|index| {
+            if support.mask & (1 << index) == 0 {
+                return Vec::new();
+            }
+            let (cx, cy) = anchors[index];
             let mut patch = Vec::with_capacity(49);
             for dy in -3..=3 {
                 for dx in -3..=3 {
@@ -325,6 +374,7 @@ impl LatticeImageKey {
             finder_checks,
             dimensions,
             anchors,
+            measured: support.mask,
             checks,
         }
     }
@@ -332,7 +382,9 @@ impl LatticeImageKey {
 
 impl LatticeContinuation {
     fn can_reobserve(&self, task: &HypothesisTask, gray: &[u8], dims: (usize, usize)) -> bool {
-        let HypothesisKind::ThreeFinder(p) = &task.kind else {
+        let Some(support) =
+            lattice::anchors::Anchors::from_seed(&task.kind).and_then(|a| a.support())
+        else {
             return false;
         };
         matches!(self.checkpoint, LatticeCheckpoint::Observe(_))
@@ -340,17 +392,14 @@ impl LatticeContinuation {
             && task.rung == HypothesisRung::Rung4LatticeChartAtlas
             && task.plane == SamplePlane::RawL0
             && task.best_hom.is_none()
-            && self.identity.matches(
-                gray,
-                dims,
-                &[(p.tl.cx, p.tl.cy), (p.tr.cx, p.tr.cy), (p.bl.cx, p.bl.cy)],
-            )
+            && self.identity.matches_support(gray, dims, support)
             && self.identity.stationary(gray, dims)
     }
 
     fn accepts_grid(task: &HypothesisTask) -> bool {
         task.plane == SamplePlane::RawL0
-            && matches!(task.kind, HypothesisKind::ThreeFinder(_))
+            && (matches!(task.kind, HypothesisKind::ThreeFinder(_))
+                || (task.detail_lattice && matches!(task.kind, HypothesisKind::TwoFinder(_))))
             && matches!(
                 task.rung,
                 HypothesisRung::Rung0SeedProbe | HypothesisRung::Rung4LatticeChartAtlas
@@ -371,7 +420,8 @@ impl LatticeContinuation {
         dims: (usize, usize),
         budget: &BudgetTracker<'_>,
     ) -> bool {
-        if self.identity.dimensions != dims {
+        // This motion estimator requires all three measured finder patches.
+        if self.identity.dimensions != dims || self.identity.measured != 7 {
             return false;
         }
         let LatticeCheckpoint::Measured { n, xy, .. } = &mut self.checkpoint else {
@@ -507,7 +557,7 @@ impl LatticeContinuation {
             *u += x;
             *v += y;
         }
-        for p in [&mut self.pose.tl, &mut self.pose.tr, &mut self.pose.bl] {
+        let shift = |p: &mut FinderObs| {
             p.cx += x;
             p.cy += y;
             if let Some(quad) = p.corners.as_mut() {
@@ -516,12 +566,73 @@ impl LatticeContinuation {
                     *b += y;
                 }
             }
+        };
+        match &mut self.seed {
+            HypothesisKind::ThreeFinder(p) => {
+                shift(&mut p.tl);
+                shift(&mut p.tr);
+                shift(&mut p.bl);
+            }
+            HypothesisKind::TwoFinder(p) => {
+                shift(&mut p.first);
+                shift(&mut p.second);
+                p.seed_hom.translate_image(x, y);
+            }
+            HypothesisKind::DirectChart { .. } => unreachable!("no finder support"),
         }
     }
 }
 
+#[cfg(feature = "observation-policy")]
+/// The order is a fixed optical hypothesis. Placement varies its admission
+/// relative to the existing address and alignment attempts, never the ledger.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RailOrder {
+    #[default]
+    Off,
+    BeforeMotion,
+    AfterMotion,
+}
+
+/// Reader-local intervention points on the existing lattice graph. A plan
+/// cannot replace the verifier or authorize reusing last frame's signs.
+#[cfg(feature = "observation-policy")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ObservationPlan {
+    pub pairs: Pairs,
+    pub rail: RailOrder,
+}
+
+#[cfg(feature = "observation-policy")]
+impl ObservationPlan {
+    /// One ordering on the original taps after the existing motion hypotheses.
+    /// Keep role generation identical to the control.
+    pub const AFTER_MOTION: Self = Self {
+        pairs: Pairs::Disabled,
+        rail: RailOrder::AfterMotion,
+    };
+}
+
+#[cfg(feature = "observation-policy")]
+/// Timing of a new pair proposal. This affects readiness only. A pose,
+/// its samples and its verifier always retain independent ownership.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Pairs {
+    #[default]
+    Disabled,
+    Compete,
+    AfterNative,
+    NativeOnly,
+    /// Preserve the ordinary cost and utility of an R4 probe.
+    Marginal,
+}
+
 /// Stateful QR reader that reuses image buffers and tracks a symbol across calls.
 pub struct VisionEngine {
+    #[cfg(feature = "observation-study")]
+    study: Option<Box<crate::study::Study>>,
+    #[cfg(feature = "observation-policy")]
+    observation_plan: ObservationPlan,
     generation: u64,
     gray: Vec<u8>,
     l0_bin_generation: u64,
@@ -557,6 +668,34 @@ impl Default for VisionEngine {
 }
 
 impl VisionEngine {
+    /// Fixed at construction, including across partial work and new frames.
+    #[cfg(feature = "observation-policy")]
+    pub fn with_observation_plan(policy: LatticePolicy, plan: ObservationPlan) -> Self {
+        let mut reader = Self::with_lattice_policy(policy);
+        reader.observation_plan = plan;
+        reader
+    }
+
+    /// The study policy is fixed for the lifetime of the reader. A paired
+    /// run uses another reader, never a new ledger inside a frame.
+    #[cfg(feature = "observation-study")]
+    pub fn with_study(policy: LatticePolicy, settings: crate::study::Settings) -> Self {
+        let mut reader = Self::with_observation_plan(
+            policy,
+            ObservationPlan {
+                pairs: settings.pairs,
+                rail: settings.rail,
+            },
+        );
+        reader.study = Some(Box::new(crate::study::Study::new(settings)));
+        reader
+    }
+
+    #[cfg(feature = "observation-study")]
+    pub fn take_observations(&mut self) -> Option<crate::study::Frame> {
+        self.study.as_deref_mut().map(|study| study.take())
+    }
+
     pub fn new() -> Self {
         Self::with_lattice_policy(LatticePolicy::default())
     }
@@ -565,6 +704,10 @@ impl VisionEngine {
     pub fn with_lattice_policy(lattice_policy: LatticePolicy) -> Self {
         Self {
             lattice_policy,
+            #[cfg(feature = "observation-study")]
+            study: None,
+            #[cfg(feature = "observation-policy")]
+            observation_plan: ObservationPlan::default(),
             generation: 0,
             gray: Vec::new(),
             l0_bin_generation: 0,
@@ -642,6 +785,35 @@ impl VisionEngine {
         trace: &mut S,
         abort_flag: Option<&core::sync::atomic::AtomicBool>,
     ) -> VisionDecodeResult {
+        self.decode_with_control(
+            view,
+            config,
+            clock,
+            pool,
+            trace,
+            FrameControl {
+                abort_flag,
+                preparation_us: 0,
+            },
+        )
+    }
+
+    /// Decode in the time remaining after staging. Each protected horizon
+    /// is relative to the same caller deadline. An exhausted window returns
+    /// without opening a new search or promoting the frame to offline.
+    pub fn decode_with_control<P: ParallelPool, S: TraceSink>(
+        &mut self,
+        view: ImageView<'_>,
+        config: &DecodeConfig,
+        clock: &dyn MonotonicClock,
+        pool: &P,
+        trace: &mut S,
+        control: FrameControl<'_>,
+    ) -> VisionDecodeResult {
+        let FrameControl {
+            abort_flag,
+            preparation_us,
+        } = control;
         let max_syms = config.max_symbols.max(1);
         let mut eff_policy = config.budget;
         if max_syms > 1 {
@@ -656,12 +828,19 @@ impl VisionEngine {
         // Everything on the exposure, including clearing inherited observations,
         // consumes time on the same axis as the enclosing scheduler intervals.
         let requested = eff_policy;
-        eff_policy.deadline_us = search_window_us(requested.deadline_us);
+        eff_policy.deadline_us =
+            search_window_us(requested.deadline_us).saturating_sub(preparation_us);
         let mut budget = BudgetTracker::with_abort(clock, eff_policy, abort_flag);
         let t_start = budget.start_us();
+        #[cfg(feature = "observation-study")]
+        if let Some(study) = self.study.as_deref_mut() {
+            // Invalid frames have no acquired frame id or inherited records.
+            study.begin(0);
+        }
         self.temporal
             .begin(config.max_symbols == 1 && allow_continuation);
-        let mut previous_lattice = self.pending_lattice.take();
+        // A retained cursor has no scheduling authority outside a streaming call.
+        let mut previous_lattice = self.pending_lattice.take().filter(|_| allow_continuation);
         if view.width < 16
             || view.height < 16
             || ImageView::with_stride(
@@ -699,6 +878,10 @@ impl VisionEngine {
             .fetch_add(2_000_000, core::sync::atomic::Ordering::Relaxed)
             .max(2_000_000);
         let gen = self.generation;
+        #[cfg(feature = "observation-study")]
+        if let Some(study) = self.study.as_deref_mut() {
+            study.begin(gen);
+        }
         let mut visits = observations::roles::Visits::default();
         self.scheduler.clear();
         // A Vec's capacity can be reused across frames. Its contents and
@@ -711,11 +894,11 @@ impl VisionEngine {
         self.aux_gray.clear();
 
         if max_syms == 1 && self.lattice_policy.adaptive() {
-            self.scheduler.protect(requested);
+            self.scheduler.protect(requested, preparation_us);
         }
 
         if !budget.has_time_budget() {
-            return finalize_result(
+            return self.finalize_result(
                 Vec::new(),
                 TimingsUs::default(),
                 &budget,
@@ -729,13 +912,28 @@ impl VisionEngine {
         // `L0` (`2.76MP`) binarization & CCL/Jordan trees are LAZILY deferred until `FineL0Raw`
         // unless `trace.is_enabled()` explicitly requests Stage-I binary telemetry!
         self.gray.resize(pixels, 0);
-        extract_luma_scaled_and_histogram(view, &mut self.gray, width, height, &mut self.histogram);
+        if !extract_luma_with_budget(
+            view,
+            &mut self.gray,
+            width,
+            height,
+            &mut self.histogram,
+            &budget,
+        ) {
+            self.gray.clear();
+            self.histogram.fill(0);
+            let timings = TimingsUs {
+                condition_us: clock.now_us().saturating_sub(t_start),
+                ..TimingsUs::default()
+            };
+            return self.finalize_result(Vec::new(), timings, &budget, clock, t_start, trace);
+        }
         let scene = compute_scene_signature(&self.gray, width, height, &self.histogram);
         let tile = l0_tile_size(width, height);
 
         if trace.is_enabled() {
             if !self.ensure_l0_binary(width, height, tile, &budget) {
-                return finalize_result(
+                return self.finalize_result(
                     Vec::new(),
                     TimingsUs::default(),
                     &budget,
@@ -766,7 +964,7 @@ impl VisionEngine {
         };
 
         if !scene.is_structured_candidate {
-            return finalize_result(Vec::new(), timings, &budget, clock, t_start, trace);
+            return self.finalize_result(Vec::new(), timings, &budget, clock, t_start, trace);
         }
 
         let mut symbols: Vec<DecodedSymbol> = Vec::new();
@@ -795,7 +993,7 @@ impl VisionEngine {
                     &mut recorded_trace_hit,
                     trace,
                 ) {
-                    return finalize_result(symbols, timings, &budget, clock, t_start, trace);
+                    return self.finalize_result(symbols, timings, &budget, clock, t_start, trace);
                 }
             }
         }
@@ -825,7 +1023,7 @@ impl VisionEngine {
                     &mut recorded_trace_hit,
                     trace,
                 ) {
-                    return finalize_result(symbols, timings, &budget, clock, t_start, trace);
+                    return self.finalize_result(symbols, timings, &budget, clock, t_start, trace);
                 }
             }
             if symbols.is_empty() && budget.can_afford_us(150) {
@@ -854,10 +1052,31 @@ impl VisionEngine {
                         &mut recorded_trace_hit,
                         trace,
                     ) {
-                        return finalize_result(symbols, timings, &budget, clock, t_start, trace);
+                        return self
+                            .finalize_result(symbols, timings, &budget, clock, t_start, trace);
                     }
                 }
             }
+        }
+
+        // Validate the previous exposure before it can suppress any fresh probe.
+        // Take the cursor once. A rejected identity must not displace a new
+        // observation later in this frame, even if the source sizes match.
+        if let Some(prior) = previous_lattice.as_mut() {
+            let began = clock.now_us();
+            if !prior.register(&self.gray, (width, height), &budget)
+                && !prior.recover_motion(&self.gray, (width, height), &budget)
+            {
+                previous_lattice = None;
+            }
+            let duration = clock.now_us().saturating_sub(began);
+            timings.warp_us += duration;
+            trace.on_scheduler_step(
+                "Rung0SeedProbe",
+                "register-lattice",
+                began.saturating_sub(t_start),
+                duration,
+            );
         }
 
         if max_syms == 1
@@ -927,7 +1146,8 @@ impl VisionEngine {
                         &mut recorded_trace_hit,
                         trace,
                     ) {
-                        return finalize_result(symbols, timings, &budget, clock, t_start, trace);
+                        return self
+                            .finalize_result(symbols, timings, &budget, clock, t_start, trace);
                     }
                 }
             }
@@ -983,7 +1203,7 @@ impl VisionEngine {
                     &mut recorded_trace_hit,
                     trace,
                 ) {
-                    return finalize_result(symbols, timings, &budget, clock, t_start, trace);
+                    return self.finalize_result(symbols, timings, &budget, clock, t_start, trace);
                 }
             }
         }
@@ -1069,24 +1289,18 @@ impl VisionEngine {
             );
         }
 
-        if allow_continuation {
-            let registered = previous_lattice.as_mut().is_some_and(|p| {
-                p.register(&self.gray, (width, height), &budget)
-                    || p.recover_motion(&self.gray, (width, height), &budget)
-            });
-            if let Some(prior) = previous_lattice.as_ref().filter(|_| registered) {
-                let mut task = HypothesisTask::new(
-                    HypothesisKind::ThreeFinder(prior.pose),
-                    SamplePlane::RawL0,
-                    "continued-lattice",
-                    gen,
-                    false,
-                    0.97,
-                );
-                task.rung = HypothesisRung::Rung4LatticeChartAtlas;
-                task.detail_lattice = true;
-                self.scheduler.push_continued_lattice(task);
-            }
+        if let Some(prior) = previous_lattice.as_ref() {
+            let mut task = HypothesisTask::new(
+                prior.seed.clone(),
+                SamplePlane::RawL0,
+                "continued-lattice",
+                gen,
+                false,
+                0.97,
+            );
+            task.rung = HypothesisRung::Rung4LatticeChartAtlas;
+            task.detail_lattice = true;
+            self.scheduler.push_continued_lattice(task);
         }
 
         let mut inverted = observations::inverted::Inverted::default();
@@ -1103,7 +1317,7 @@ impl VisionEngine {
                     for t in &batch {
                         self.ensure_plane_ready(t.plane, width, height, tile, gen, &budget);
                     }
-                    let detail = TraceDetail::for_sink(trace);
+                    let detail = RungContext::for_sink(trace);
                     let outcomes: Vec<RungStepOutcome> = pool.map_indexed(&batch, |_i, task| {
                         if !budget.can_afford_us(120) {
                             return RungStepOutcome::Pruned;
@@ -1123,7 +1337,7 @@ impl VisionEngine {
                             &qristal_hal::SequentialPool,
                             detail,
                             None,
-                            false,
+                            ProbeScope::Independent,
                             None,
                             None,
                         )
@@ -1146,9 +1360,8 @@ impl VisionEngine {
                             &mut recorded_trace_hit,
                             trace,
                         ) {
-                            return finalize_result(
-                                symbols, timings, &budget, clock, t_start, trace,
-                            );
+                            return self
+                                .finalize_result(symbols, timings, &budget, clock, t_start, trace);
                         }
                     }
                     continue;
@@ -1168,9 +1381,9 @@ impl VisionEngine {
                                 height,
                                 &budget,
                                 pool,
-                                TraceDetail::for_sink(trace),
+                                RungContext::for_sink(trace),
                                 None,
-                                false,
+                                ProbeScope::Independent,
                                 None,
                                 None,
                             )
@@ -1193,7 +1406,8 @@ impl VisionEngine {
                         &mut recorded_trace_hit,
                         trace,
                     ) {
-                        return finalize_result(symbols, timings, &budget, clock, t_start, trace);
+                        return self
+                            .finalize_result(symbols, timings, &budget, clock, t_start, trace);
                     }
                     continue;
                 }
@@ -1203,9 +1417,17 @@ impl VisionEngine {
                 break;
             };
 
+            #[cfg(feature = "observation-study")]
+            if let Some(study) = self.study.as_deref() {
+                study.start(self.scheduler.admitted.seq, &action, &budget);
+            }
             match action {
                 ScheduledAction::EvaluateHypothesis(task) => {
                     if !is_task_spatially_distinct(&task, &accepted_l0_quads) {
+                        #[cfg(feature = "observation-study")]
+                        if let Some(study) = self.study.as_deref() {
+                            study.end("spatial-duplicate", "none", &budget);
+                        }
                         continue;
                     }
                     let t_w0 = clock.now_us();
@@ -1244,11 +1466,15 @@ impl VisionEngine {
                         None
                     };
                     let outcome = if let Some(plane_slice) = self.plane_slice(task.plane, pixels) {
-                        let competing = task.rung == HypothesisRung::Rung0SeedProbe
+                        let scope = if task.rung == HypothesisRung::Rung0SeedProbe
                             && max_syms == 1
                             && self.lattice_policy.calibrated()
-                            && self.scheduler.lattice_waiting()
-                            && budget.remaining_us() > 8000;
+                            && budget.remaining_us() > 8000
+                        {
+                            self.scheduler.probe_scope(&task)
+                        } else {
+                            ProbeScope::Independent
+                        };
                         let run = |window: &BudgetTracker<'_>| {
                             evaluate_hypothesis_rung(
                                 self.lattice_policy,
@@ -1260,18 +1486,23 @@ impl VisionEngine {
                                 height,
                                 window,
                                 pool,
-                                TraceDetail {
-                                    geometry: trace.wants_geometry(),
-                                    dispatch: Some(transport::Dispatch {
+                                RungContext {
+                                    #[cfg(feature = "observation-policy")]
+                                    rail: self.observation_plan.rail,
+                                    #[cfg(feature = "observation-study")]
+                                    study: self.study.as_deref(),
+                                    dispatch: Some(&transport::Dispatch {
                                         frame: gen,
                                         offer: self.scheduler.admitted,
+                                        preparation_us,
                                     }),
+                                    ..RungContext::for_sink(trace)
                                 },
                                 remember_grid.then_some(LatticeSlots {
                                     input: &mut slot,
                                     output: &mut staged,
                                 }),
-                                competing,
+                                scope,
                                 if trace.wants_geometry() {
                                     Some(trace)
                                 } else {
@@ -1280,7 +1511,7 @@ impl VisionEngine {
                                 Some(&mut visits),
                             )
                         };
-                        if competing {
+                        if scope != ProbeScope::Independent {
                             let allowance = budget.remaining_us().saturating_sub(6_000).min(6_000);
                             budget.within_us(allowance, run)
                         } else {
@@ -1303,6 +1534,23 @@ impl VisionEngine {
                     let duration = clock.now_us().saturating_sub(t_w0);
                     timings.warp_us += duration;
                     trace.on_scheduler_step(label, channel, t_w0.saturating_sub(t_start), duration);
+                    #[cfg(feature = "observation-study")]
+                    if let Some(study) = self.study.as_deref() {
+                        let reason = match &outcome {
+                            RungStepOutcome::Decoded(_) => "verified",
+                            RungStepOutcome::Promote(_) => "promoted",
+                            RungStepOutcome::SpawnAndPromote { .. } => "branched",
+                            RungStepOutcome::Pruned if !budget.has_time_budget() => "stopped",
+                            RungStepOutcome::Pruned => "pruned",
+                        };
+                        study.end(
+                            reason,
+                            self.pending_lattice
+                                .as_ref()
+                                .map_or("none", |p| p.checkpoint.label()),
+                            &budget,
+                        );
+                    }
 
                     if self.ingest_rung_outcome(
                         outcome,
@@ -1312,7 +1560,8 @@ impl VisionEngine {
                         &mut recorded_trace_hit,
                         trace,
                     ) {
-                        return finalize_result(symbols, timings, &budget, clock, t_start, trace);
+                        return self
+                            .finalize_result(symbols, timings, &budget, clock, t_start, trace);
                     }
                 }
                 ScheduledAction::ExpandChannel(ch) => {
@@ -1355,38 +1604,52 @@ impl VisionEngine {
                         && max_syms == 1
                         && self.lattice_policy.calibrated()
                         && direct_hit.is_none()
+                        && config.allow_landmark_fast_path
+                        && budget.can_afford_us(1150)
                     {
-                        self.scheduler
-                            .observe_polarity(observations::polarity(&coarse_finders));
-                        if config.allow_landmark_fast_path && budget.can_afford_us(1150) {
-                            let started = clock.now_us();
-                            direct_hit = observations::read_coarse_rings(
-                                None,
-                                &self.gray,
-                                allow_continuation.then_some(&mut self.pending_lattice),
-                                &coarse_finders,
-                                (width, height),
-                                sensor_scale,
-                                &budget,
-                                trace.wants_geometry(),
+                        let started = clock.now_us();
+                        direct_hit = observations::read_coarse_rings(
+                            #[cfg(feature = "observation-study")]
+                            self.study.as_deref(),
+                            None,
+                            &self.gray,
+                            allow_continuation.then_some(&mut self.pending_lattice),
+                            &coarse_finders,
+                            (width, height),
+                            sensor_scale,
+                            &budget,
+                            trace.wants_geometry(),
+                        );
+                        budget.completed("Rung0SeedProbe", "finder-rings", 0);
+                        let elapsed = clock.now_us().saturating_sub(started);
+                        timings.warp_us += elapsed;
+                        trace.on_scheduler_step(
+                            "Rung0SeedProbe",
+                            "finder-rings",
+                            started.saturating_sub(t_start),
+                            elapsed,
+                        );
+                        if direct_hit.is_none() && width.min(height) >= 128 {
+                            self.scheduler.offer_exposure(
+                                pixels,
+                                scene.weak_slope,
+                                scene.max_luma.saturating_sub(scene.min_luma),
                             );
-                            budget.completed("Rung0SeedProbe", "finder-rings", 0);
-                            let elapsed = clock.now_us().saturating_sub(started);
-                            timings.warp_us += elapsed;
-                            trace.on_scheduler_step(
-                                "Rung0SeedProbe",
-                                "finder-rings",
-                                started.saturating_sub(t_start),
-                                elapsed,
-                            );
-                            if direct_hit.is_none() && width.min(height) >= 128 {
-                                self.scheduler.offer_exposure(
-                                    pixels,
-                                    scene.weak_slope,
-                                    scene.max_luma.saturating_sub(scene.min_luma),
-                                );
-                            }
                         }
+                    }
+                    #[cfg(feature = "observation-study")]
+                    if let Some(study) = self.study.as_deref() {
+                        study.end(
+                            if direct_hit.is_some() {
+                                "verified"
+                            } else if !discovery.has_time_budget() {
+                                "stopped"
+                            } else {
+                                "expanded"
+                            },
+                            "none",
+                            &budget,
+                        );
                     }
                     if let Some(hit) = direct_hit {
                         if push_distinct_hit(
@@ -1397,16 +1660,15 @@ impl VisionEngine {
                             &mut recorded_trace_hit,
                             trace,
                         ) {
-                            return finalize_result(
-                                symbols, timings, &budget, clock, t_start, trace,
-                            );
+                            return self
+                                .finalize_result(symbols, timings, &budget, clock, t_start, trace);
                         }
                     }
                 }
             }
         }
 
-        let mut result = finalize_result(symbols, timings, &budget, clock, t_start, trace);
+        let mut result = self.finalize_result(symbols, timings, &budget, clock, t_start, trace);
         if self.scheduler.skipped_for_budget && result.status == SearchStatus::Complete {
             result.status = SearchStatus::BudgetLimited;
         }
@@ -1520,7 +1782,7 @@ impl VisionEngine {
         self.inv_bin.resize(pixels, 255);
         if !self
             .grid
-            .binary_until(&self.inv_gray, width, tile, &mut self.inv_bin, budget)
+            .binary_until(&self.inv_gray, width, tile, &mut self.inv_bin, Some(budget))
         {
             self.inv_bin.clear();
             return false;
@@ -1714,6 +1976,8 @@ impl VisionEngine {
                 trace.wants_geometry(),
             ),
             SensorChannel::ExposureRings => observations::read_exposure(
+                #[cfg(feature = "observation-study")]
+                self.study.as_deref(),
                 &self.gray,
                 (width, height),
                 sensor_scale,
@@ -1748,7 +2012,7 @@ impl VisionEngine {
                         max_syms.saturating_sub(accepted_l0_quads.len()),
                     );
                 }
-                for (idx, task) in tasks.into_iter().enumerate() {
+                for (idx, task) in tasks.iter().copied().enumerate() {
                     enqueue_pose_graph_task(
                         &mut self.scheduler,
                         task,
@@ -1756,7 +2020,7 @@ impl VisionEngine {
                         "coarse-octaves-l3l2l1",
                         gen.wrapping_add(idx as u64 * 13),
                         allow_landmark,
-                        0.82 - (idx as f64 * 0.04).min(0.30),
+                        observations::coarse_prior(idx),
                         accepted_l0_quads,
                     );
                 }
@@ -1766,23 +2030,23 @@ impl VisionEngine {
                 let extra = single_mode
                     .then(|| {
                         POSE_GRAPH.with_borrow_mut(|pg| {
-                            pg.complete_pair(&self.gray, gen, false, Some(budget))
-                                .then(|| pose_observations(pg.nodes_slice()))
+                            pg.propose_completion(&self.gray, gen, Some(budget))
+                                .map(|(level, nodes)| (level, pose_observations(&nodes)))
                         })
                     })
                     .flatten();
-                if let Some(expanded) = extra.as_ref().filter(|_| trace.wants_finders()) {
-                    trace.on_finders(
-                        "pose-graph-interior",
-                        &finders_to_trace(expanded, sensor_scale),
-                    );
+                if let Some((level, expanded)) = extra.as_ref().filter(|_| trace.wants_finders()) {
+                    trace.on_finders(level.label(), &finders_to_trace(expanded, sensor_scale));
                 }
-                let lattice_finders = extra.as_deref().unwrap_or(coarse_finders);
+                let lattice_finders = extra
+                    .as_ref()
+                    .map(|(_, expanded)| expanded.as_slice())
+                    .unwrap_or(coarse_finders);
                 // A compressed finder may survive as a run observation without a quad.
                 // Reuse the pose ranker on the strongest observations of each polarity;
                 // the native planar candidates retain their normal fast path.
-                for polarity in [0u8, 1] {
-                    let evidence: Vec<_> = lattice_finders
+                let select = |finders: &[FinderObs], polarity| {
+                    let evidence: Vec<_> = finders
                         .iter()
                         .copied()
                         .filter(|f| f.polarity == polarity)
@@ -1791,18 +2055,76 @@ impl VisionEngine {
                     if evidence.len() < 3
                         || evidence.iter().filter(|f| f.corners.is_some()).count() < 2
                     {
-                        continue;
+                        return None;
                     }
-                    let Some(pose) = select_top_three_finder_poses_with_frame_until(
+                    select_top_three_finder_poses_with_frame_until(
                         &evidence,
                         Some((&self.gray, width, height)),
                         1,
                         Some(budget),
                     )
                     .into_iter()
-                    .next() else {
-                        continue;
-                    };
+                    .next()
+                };
+                let mut leaders = [select(lattice_finders, 0), select(lattice_finders, 1)];
+                // A second threshold may add support but cannot take ownership
+                // of the untouched observation. Rank each in its own frame.
+                let mut supplement = None;
+                if let (Some((cut, _)), Some(proposal)) = (&extra, leaders[0]) {
+                    if self.lattice_policy.calibrated() {
+                        if let Some(order) =
+                            observations::corroborate(*cut, coarse_finders, &proposal, || {
+                                select(coarse_finders, 0)
+                            })
+                        {
+                            leaders[0] = order.first;
+                            supplement = Some((proposal, 0, observations::Detector::Supplement));
+                        }
+                    }
+                }
+                // The ranker's alternatives can share finders. The multi-symbol pose
+                // graph has already packed disjoint triples. Reuse its other measured
+                // supports without opening a new detector pass or widening any budget.
+                let primary = leaders.iter().enumerate().filter_map(|(p, pose)| {
+                    pose.map(|pose| (pose, p as u8, observations::Detector::Coarse))
+                });
+                let slots = max_syms.saturating_sub(accepted_l0_quads.len());
+                let peers = tasks
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(rank, task)| {
+                        let PackedPoseTask::ThreeFinder { pose, polarity } = task else {
+                            return None;
+                        };
+                        observations::independent_support(pose, &leaders, lattice_finders)
+                            .then_some((*pose, *polarity, observations::Detector::Packed(rank)))
+                    })
+                    .take(if slots > 1 { slots } else { 0 });
+                for (pose, polarity, detector) in primary.chain(peers).chain(supplement) {
+                    // A second threshold can now supply all three real quads.
+                    // Give that new evidence the same direct read as a packed
+                    // triple before offering a full integer reconstruction.
+                    if let Some((level, _)) = extra.as_ref().filter(|_| {
+                        polarity == 0
+                            && (matches!(detector, observations::Detector::Supplement)
+                                || (supplement.is_none()
+                                    && matches!(detector, observations::Detector::Coarse)))
+                            && [pose.tl, pose.tr, pose.bl]
+                                .iter()
+                                .all(|f| f.corners.is_some())
+                            && observations::shape(&pose).balanced
+                    }) {
+                        enqueue_pose_graph_task(
+                            &mut self.scheduler,
+                            PackedPoseTask::ThreeFinder { pose, polarity },
+                            SamplePlane::RawL0,
+                            level.label(),
+                            gen,
+                            allow_landmark,
+                            observations::coarse_prior(0),
+                            accepted_l0_quads,
+                        );
+                    }
                     self.offer_lattice(
                         pose,
                         polarity,
@@ -1813,7 +2135,7 @@ impl VisionEngine {
                         scene,
                         accepted_l0_quads,
                         budget,
-                        observations::Detector::Coarse,
+                        detector,
                     );
                 }
                 if single_mode && coarse_finders.len() >= 2 && budget.has_time_budget() {
@@ -1829,9 +2151,23 @@ impl VisionEngine {
                             0.71 - (idx as f64 * 0.06),
                         );
                         if is_task_spatially_distinct(&ht, accepted_l0_quads) {
+                            #[cfg(feature = "observation-policy")]
+                            self.offer_pair(&ht, budget, true);
                             self.scheduler.push_hypothesis(ht);
                         }
                     }
+                }
+                if single_mode && self.lattice_policy.calibrated() {
+                    // Apply the bid once, after ALL hypotheses from the coarse
+                    // exposure have been quoted, including two-finder probes.
+                    let disputed = supplement.is_some()
+                        && leaders[0].is_none()
+                        && self.scheduler.ready_triples().next().is_some();
+                    self.scheduler.observe_findings(
+                        observations::polarity(coarse_finders),
+                        disputed
+                            || observations::needs_native_pair(coarse_finders, &self.scheduler),
+                    );
                 }
                 None
             }
@@ -1857,6 +2193,23 @@ impl VisionEngine {
                 );
                 let had_no_tasks = tasks.is_empty();
                 for (idx, task) in tasks.into_iter().enumerate() {
+                    // Packing claims three vertices, but two measured
+                    // anchors can still support a different assignment.
+                    // Keep both proposals before expanding another plane.
+                    if !single_mode {
+                        if let PackedPoseTask::ThreeFinder { pose, .. } = &task {
+                            if let Some(pair) = observations::measured_subset(pose, &pg_obs) {
+                                self.offer_primary_pairs(
+                                    &pair,
+                                    (width, height),
+                                    gen,
+                                    Some(idx),
+                                    accepted_l0_quads,
+                                    budget,
+                                );
+                            }
+                        }
+                    }
                     enqueue_pose_graph_task(
                         &mut self.scheduler,
                         task,
@@ -1912,29 +2265,20 @@ impl VisionEngine {
                             scene,
                             accepted_l0_quads,
                             budget,
-                            observations::Detector::Native,
+                            observations::Detector::Native {
+                                completed_pair: observations::completes_pair(coarse_finders, &pose),
+                            },
                         );
                     }
-                    // Always seed top-4 radiometrically-ranked `k = 2` two-finder poses (`prior = 0.56`):
-                    // On intact 3-finder QRs, `ThreeFinder` Rung 0 (`prior = 0.78`) pops first and exits in 0.15ms;
-                    // when 1 finder is blown out by glare (`boofcv/glare`, `Axis 8`) and the 5x5 alignment ring
-                    // mimics a 3rd candidate, `TwoFinder` Rung 0 (`0.56 / 180us`) runs BEFORE bogus Rung 1 warps!
-                    if single_mode && cands.len() >= 2 {
-                        let two_fast =
-                            propose_two_finder_poses(&cands, &self.gray, width, height, 4);
-                        for (idx, tp) in two_fast.into_iter().enumerate() {
-                            let ht = HypothesisTask::new(
-                                HypothesisKind::TwoFinder(tp),
-                                SamplePlane::RawL0,
-                                "primary-two-finder",
-                                gen.wrapping_add(25_000 + idx as u64 * 13),
-                                false,
-                                0.73 - (idx as f64 * 0.06),
-                            );
-                            if is_task_spatially_distinct(&ht, accepted_l0_quads) {
-                                self.scheduler.push_hypothesis(ht);
-                            }
-                        }
+                    if single_mode {
+                        self.offer_primary_pairs(
+                            &cands,
+                            (width, height),
+                            gen,
+                            None,
+                            accepted_l0_quads,
+                            budget,
+                        );
                     }
                     *raw_l0_finders = cands;
                 }
@@ -1963,8 +2307,17 @@ impl VisionEngine {
             SensorChannel::Gl2AnisotropicTilt => {
                 let mut stretch_axes: Vec<(f64, f64)> = Vec::with_capacity(4);
                 let cep = CEPSTRUM.with_borrow_mut(|c| {
-                    c.analyze_roi(&self.gray, width, height, 0, 0, width - 1, height - 1)
-                });
+                    c.analyze_until(
+                        &self.gray,
+                        width,
+                        height,
+                        0,
+                        0,
+                        width - 1,
+                        height - 1,
+                        Some(budget),
+                    )
+                })?;
                 let e1_len = cep.lattice_e1.0.hypot(cep.lattice_e1.1);
                 let e2_len = cep.lattice_e2.0.hypot(cep.lattice_e2.1);
                 if cep.lattice_confidence >= 4.0 && e1_len > 1.2 && e2_len > 1.2 {
@@ -2218,7 +2571,7 @@ impl VisionEngine {
                     ] {
                         enqueue_pose_graph_task(
                             &mut self.scheduler,
-                            task.clone(),
+                            task,
                             pl,
                             ch_label,
                             gen.wrapping_add(300_000 + g_off + idx as u64 * 17),
@@ -2297,7 +2650,9 @@ impl VisionEngine {
                 // Price the padded spectral transform and the two optional
                 // grayscale persistence passes separately.
                 let (deb_bin, raw_q, ret_q, qw, qh) = PYRAMID.with_borrow_mut(|pyr| {
-                    let _ = pyr.ensure_raw_octaves(&self.gray, width, height, gen);
+                    if !pyr.ensure_raw_octaves_until(&self.gray, width, height, gen, Some(budget)) {
+                        return None;
+                    }
                     let has_deb = pyr.ensure_deblurred_l2_with_budget(
                         &self.gray,
                         width,
@@ -2305,14 +2660,14 @@ impl VisionEngine {
                         gen,
                         Some(budget),
                     );
-                    (
+                    Some((
                         has_deb.then(|| pyr.l2_deblur_bin.clone()),
                         pyr.raw_quart.clone(),
                         pyr.current_ret_quart(gen).map(<[u8]>::to_vec),
                         pyr.quart_w,
                         pyr.quart_h,
-                    )
-                });
+                    ))
+                })?;
                 if qw < 28 || qh < 28 || raw_q.len() < qw * qh {
                     return None;
                 }
@@ -2748,7 +3103,10 @@ impl VisionEngine {
                         && !budget.can_afford_us(self.scheduler.frame_cost_us(full)));
                 let (ring_cands, ret_rings_opt) = if half {
                     let half_opt = PYRAMID.with_borrow_mut(|p| {
-                        let _ = p.ensure_raw_octaves(&self.gray, width, height, gen);
+                        if !p.ensure_raw_octaves_until(&self.gray, width, height, gen, Some(budget))
+                        {
+                            return None;
+                        }
                         let hpix = p.half_w * p.half_h;
                         if p.half_w >= 32 && p.half_h >= 32 && p.raw_half.len() == hpix {
                             let r_half = (p.ret_ready(gen, false) && p.ret_half.len() == hpix)
@@ -2787,7 +3145,7 @@ impl VisionEngine {
                         r_opt,
                     )
                 };
-
+                budget.completed("optics", "ring-candidates", u64::from(half));
                 if ring_cands.len() >= 3
                     && budget.can_afford_us(350)
                     && self.ensure_aux_denoised(width, height, gen, budget)
@@ -2860,7 +3218,7 @@ impl VisionEngine {
                     .can_afford_us(self.scheduler.frame_cost_us(full_morph_cost + 4_000))
                 {
                     let half_bin = PYRAMID.with_borrow_mut(|p| {
-                        if p.ensure_raw_octaves(&self.gray, width, height, gen)
+                        if p.ensure_raw_octaves_until(&self.gray, width, height, gen, Some(budget))
                             && p.half_w >= 24
                             && p.half_h >= 24
                         {
@@ -3064,63 +3422,24 @@ impl VisionEngine {
         ) {
             return None;
         }
-        let cands = harvest_single_plane_finders(&crop_bin, cw, ch, 0, budget);
-        let poses = select_top_three_finder_poses_with_frame_until(
-            &cands,
-            Some((&crop_gray, cw, ch)),
-            3,
-            Some(budget),
-        );
-
-        for (idx, pose) in poses.into_iter().enumerate() {
-            if !budget.can_afford_us(400) {
-                break;
-            }
-            let mut task = HypothesisTask::new(
-                HypothesisKind::ThreeFinder(pose),
-                SamplePlane::RawL0,
-                "tier3-saliency-roi",
-                gen.wrapping_add(idx as u64 * 17),
-                true,
-                0.78,
+        if let Some(mut hit) = read_local_plane(
+            self.lattice_policy,
+            crop_view,
+            &crop_bin,
+            id_scale,
+            LocalPlane::Crop,
+            gen,
+            budget,
+        ) {
+            remap_crop_hit_coordinates(
+                &mut hit,
+                sensor_scale,
+                ox_sensor,
+                oy_sensor,
+                to_l0_x,
+                to_l0_y,
             );
-            loop {
-                match evaluate_hypothesis_rung(
-                    self.lattice_policy,
-                    task,
-                    &crop_gray,
-                    crop_view,
-                    id_scale,
-                    cw,
-                    ch,
-                    budget,
-                    &qristal_hal::SequentialPool,
-                    TraceDetail::FULL,
-                    None,
-                    false,
-                    None,
-                    None,
-                ) {
-                    RungStepOutcome::Decoded(mut hit) => {
-                        remap_crop_hit_coordinates(
-                            &mut hit,
-                            sensor_scale,
-                            ox_sensor,
-                            oy_sensor,
-                            to_l0_x,
-                            to_l0_y,
-                        );
-                        return Some(hit);
-                    }
-                    RungStepOutcome::Promote(next)
-                    | RungStepOutcome::SpawnAndPromote {
-                        next: Some(next), ..
-                    } if budget.can_afford_us(next.rung.estimated_cost_us() / 2) => {
-                        task = next;
-                    }
-                    _ => break,
-                }
-            }
+            return Some(hit);
         }
 
         if cw.max(ch) <= 520 && budget.can_afford_us(1_500) {
@@ -3258,20 +3577,38 @@ fn remap_crop_hit_coordinates(
 // ==================== HYPOTHESIS EVALUATOR (R0 THROUGH R4) ====================
 
 #[derive(Clone, Copy)]
-struct TraceDetail {
+struct RungContext<'a> {
+    #[cfg(feature = "observation-policy")]
+    rail: RailOrder,
     geometry: bool,
-    dispatch: Option<transport::Dispatch>,
+    // Geometry-only sinks keep the measured transform without asking a
+    // sparse read to synthesize the rest of the accepted sampling plane.
+    raster: bool,
+    dispatch: Option<&'a transport::Dispatch>,
+    #[cfg(feature = "observation-study")]
+    study: Option<&'a crate::study::Study>,
 }
 
-impl TraceDetail {
+impl RungContext<'_> {
     const FULL: Self = Self {
+        #[cfg(feature = "observation-policy")]
+        rail: RailOrder::Off,
         geometry: true,
+        raster: true,
         dispatch: None,
+        #[cfg(feature = "observation-study")]
+        study: None,
     };
     fn for_sink(sink: &impl TraceSink) -> Self {
+        let geometry = sink.wants_geometry();
         Self {
-            geometry: sink.wants_geometry(),
+            #[cfg(feature = "observation-policy")]
+            rail: RailOrder::Off,
+            geometry,
+            raster: geometry && sink.wants_samples(),
             dispatch: None,
+            #[cfg(feature = "observation-study")]
+            study: None,
         }
     }
 }
@@ -3286,15 +3623,18 @@ fn evaluate_hypothesis_rung<P: ParallelPool>(
     height: usize,
     budget: &BudgetTracker<'_>,
     pool: &P,
-    detail: TraceDetail,
+    detail: RungContext<'_>,
     pending: Option<LatticeSlots<'_>>,
-    competing: bool,
+    scope: ProbeScope,
     trace: Option<&mut dyn TraceSink>,
-    visits: Option<&mut observations::roles::Visits>,
+    mut visits: Option<&mut observations::roles::Visits>,
 ) -> RungStepOutcome {
     let alternative = if task.rung == HypothesisRung::Rung0SeedProbe && task.best_hom.is_none() {
         let alt = observations::roles::resolve(&mut task, gray, width, height);
-        if visits.is_some_and(|v| !v.first(&task, competing)) {
+        if visits
+            .as_deref_mut()
+            .is_some_and(|v| !v.first(&task, scope))
+        {
             return RungStepOutcome::Pruned;
         }
         alt
@@ -3314,9 +3654,9 @@ fn evaluate_hypothesis_rung<P: ParallelPool>(
             width,
             height,
             budget,
-            detail.geometry,
+            detail,
             pending.map(|p| p.output),
-            competing,
+            scope == ProbeScope::Competing,
             alternative,
         ),
         HypothesisRung::Rung1ProjectiveAndAlign => eval_rung1_projective_and_align(
@@ -3327,16 +3667,25 @@ fn evaluate_hypothesis_rung<P: ParallelPool>(
             width,
             height,
             budget,
+            detail,
         ),
-        HypothesisRung::Rung2UnifiedMeshHingeDeblur => eval_rung2_unified_mesh_hinge_deblur(
-            task,
-            gray,
-            sensor_view,
-            sensor_scale,
-            width,
-            height,
-            budget,
-        ),
+        HypothesisRung::Rung2UnifiedMeshHingeDeblur => {
+            let run = |t| {
+                eval_rung2_unified_mesh_hinge_deblur(
+                    t,
+                    gray,
+                    sensor_view,
+                    sensor_scale,
+                    width,
+                    height,
+                    budget,
+                )
+            };
+            match visits {
+                Some(v) => v.mesh(task, run),
+                None => run(task),
+            }
+        }
         HypothesisRung::Rung3PhaseFieldAndCylinder => {
             let out = eval_rung3_phase_field_and_cylinder(
                 &mut task,
@@ -3424,79 +3773,6 @@ fn evaluate_hypothesis_rung<P: ParallelPool>(
     result
 }
 
-/// Warps `hom` into `warped` — automatically upgrading to native `12.2MP` `L_sensor` pixels
-/// whenever `plane == RawL0`, `sensor_scale.has_higher_res_sensor()`, and `src_mod_px < 4.5`!
-#[allow(clippy::too_many_arguments)]
-fn warp_homography_with_sensor_upgrade(
-    hom: &PlanarHomography,
-    plane: SamplePlane,
-    gray_l0: &[u8],
-    sensor_view: ImageView<'_>,
-    sensor_scale: SensorScale,
-    width: usize,
-    height: usize,
-    src_mod_px_l0: f64,
-    use_bicubic: bool,
-    roi_scratch: &mut Vec<u8>,
-    warped: &mut Vec<u8>,
-    budget: &BudgetTracker<'_>,
-) -> bool {
-    let bicubic = use_bicubic || src_mod_px_l0 < 3.2;
-    if !budget.can_afford_us(crate::scheduler::rectification_cost_us(hom.geom, bicubic)) {
-        return false;
-    }
-    if plane == SamplePlane::RawL0 && sensor_scale.has_higher_res_sensor() && src_mod_px_l0 < 4.6 {
-        if let Some((rx0, ry0, rw, rh)) = extract_native_sensor_quad_roi(
-            sensor_view,
-            sensor_scale,
-            &hom.source_quad,
-            12,
-            roi_scratch,
-        ) {
-            let roi_r2i = translate_and_scale_rect_to_roi(
-                &hom.rect_to_img,
-                sensor_scale.l0_to_sensor_x,
-                sensor_scale.l0_to_sensor_y,
-                rx0 as f64,
-                ry0 as f64,
-            );
-            if warp_bicubic_into_budgeted(
-                roi_scratch,
-                rw,
-                rh,
-                &roi_r2i,
-                hom.geom.output_size,
-                warped,
-                Some(budget),
-            ) {
-                return true;
-            }
-        }
-    }
-
-    if use_bicubic || src_mod_px_l0 < 3.2 {
-        warp_bicubic_into_budgeted(
-            gray_l0,
-            width,
-            height,
-            &hom.rect_to_img,
-            hom.geom.output_size,
-            warped,
-            Some(budget),
-        )
-    } else {
-        warp_perspective_into(
-            gray_l0,
-            width,
-            height,
-            &hom.rect_to_img,
-            hom.geom.output_size,
-            warped,
-            budget,
-        )
-    }
-}
-
 /// Warps a `33x33` control grid `coords` into `warped`, upgrading to native `L_sensor` when sub-Nyquist.
 #[allow(clippy::too_many_arguments)]
 fn warp_mesh_with_sensor_upgrade(
@@ -3568,11 +3844,14 @@ fn eval_rung0_seed_probe(
     width: usize,
     height: usize,
     budget: &BudgetTracker<'_>,
-    retain_centers: bool,
+    detail: RungContext<'_>,
     pending: Option<&mut Option<LatticeContinuation>>,
     competing: bool,
     runner_up: Option<ThreeFinderPose>,
 ) -> RungStepOutcome {
+    let retain_centers = detail.geometry;
+    #[cfg(feature = "observation-study")]
+    let study = detail.study;
     match task.kind.clone() {
         HypothesisKind::ThreeFinder(pose) => {
             let src_mod_px = pose.avg_finder_px / 7.0;
@@ -3587,9 +3866,45 @@ fn eval_rung0_seed_probe(
                 // A seed with measured optical centers can use the same R4
                 // remeasurement as a folded grid. Never cache rectified estimates.
                 let collect_centers = retain_centers || pending.is_some();
+                #[cfg(feature = "observation-study")]
+                let collect_centers =
+                    collect_centers || study.is_some_and(|s| s.settings.audit_direct);
                 let direct_hit = |(dec, hom, soft, mut centers): crate::geometry::DirectHit,
                                   channel,
-                                  sampling| {
+                                  sampling,
+                                  #[cfg(feature = "observation-study")] raw: Option<Vec<f32>>| {
+                    // Account for the accepted measurement exactly once before
+                    // any optional comparison consumes more verification capacity.
+                    budget.record_evaluation();
+                    #[cfg(feature = "observation-study")]
+                    if let Some(s) = study {
+                        s.record(budget, || crate::study::Evidence::Read {
+                            channel,
+                            sample: crate::study::Sample::measured(
+                                &centers,
+                                &soft,
+                                sampling,
+                                Some(&dec),
+                            ).with_raw(raw.as_deref()),
+                        });
+                        if s.settings.audit_direct {
+                            use crate::chart_atlas::edge_fit::{audit_direct, Input};
+                            audit_direct(
+                                gray,
+                                width,
+                                height,
+                                Input {
+                                    payload: &dec,
+                                    soft_grid: &soft,
+                                    module_xy: &centers,
+                                    sampling,
+                                    projective: true,
+                                },
+                                budget,
+                                s,
+                            );
+                        }
+                    }
                     observations::remember_direct(
                         pending,
                         pose,
@@ -3601,7 +3916,6 @@ fn eval_rung0_seed_probe(
                         Default::default(),
                         None,
                     );
-                    budget.record_evaluation();
                     let mut hit =
                         build_planar_hit_details(dec, &hom, soft, sensor_scale, channel, centers);
                     hit.manifold.sampling = sampling;
@@ -3609,6 +3923,8 @@ fn eval_rung0_seed_probe(
                 };
                 // 1. Zero-warp Camera-Space Landmark Fast-Path (`< 0.15ms`)
                 if task.allow_landmark_fast_path && !need_sensor_upgrade {
+                    #[cfg(feature = "observation-study")]
+                    let mut raw = None;
                     if let Some(hit) = try_landmark_fast_path_with_budget(
                         &pose,
                         gray,
@@ -3617,13 +3933,21 @@ fn eval_rung0_seed_probe(
                         Some(budget),
                         collect_centers,
                         competing,
+                        #[cfg(feature = "observation-study")]
+                        study.filter(|s| s.settings.record).map(|_| &mut raw),
                     ) {
                         let channel = if hit.sampling == qristal_trace::SamplingSource::Joined {
                             "landmark-phase"
                         } else {
                             task.channel
                         };
-                        return direct_hit(hit.hit, channel, hit.sampling);
+                        return direct_hit(
+                            hit.hit,
+                            channel,
+                            hit.sampling,
+                            #[cfg(feature = "observation-study")]
+                            raw,
+                        );
                     }
                 }
 
@@ -3641,6 +3965,8 @@ fn eval_rung0_seed_probe(
                             hit,
                             task.channel,
                             qristal_trace::SamplingSource::Direct,
+                            #[cfg(feature = "observation-study")]
+                            None,
                         );
                     }
                 }
@@ -3676,7 +4002,7 @@ fn eval_rung0_seed_probe(
             let mut struct_r = 0.0_f64;
             let mut corner_r = 0.0_f64;
 
-            if warp_homography_with_sensor_upgrade(
+            if let Some(out) = Rectification::select(
                 &fast_hom,
                 task.plane,
                 gray,
@@ -3687,25 +4013,23 @@ fn eval_rung0_seed_probe(
                 src_mod_px,
                 false,
                 &mut roi_scratch,
-                &mut warped,
                 budget,
-            ) {
-                if let Some(out) =
-                    evaluate_rectified_samplers(&warped, fast_hom.geom, true, false, false, budget)
-                {
-                    struct_r = out.struct_matches as f64 / (out.struct_max.max(1) as f64);
-                    corner_r = out.soft.corner_finder_match_ratio(0.2);
-                    if let Some(dec) = out.payload {
-                        budget.record_evaluation();
-                        return RungStepOutcome::Decoded(build_planar_hit_details_with_rect(
-                            dec,
-                            &fast_hom,
-                            (out.soft, out.aperture),
-                            warped,
-                            sensor_scale,
-                            task.channel,
-                        ));
-                    }
+            )
+            .and_then(|view| view.probe(false, detail.raster, &mut warped, budget))
+            {
+                struct_r = out.struct_matches as f64 / (out.struct_max.max(1) as f64);
+                corner_r = out.soft.corner_finder_match_ratio(0.2);
+                if let Some(dec) = out.payload {
+                    budget.record_evaluation();
+                    return RungStepOutcome::Decoded(projective::hit(
+                        dec,
+                        &fast_hom,
+                        (out.soft, out.aperture),
+                        warped,
+                        None,
+                        sensor_scale,
+                        task.channel,
+                    ));
                 }
             }
 
@@ -3834,7 +4158,7 @@ fn eval_rung0_seed_probe(
             let mut struct_r = 0.0_f64;
             let mut corner_r = 0.0_f64;
 
-            if warp_homography_with_sensor_upgrade(
+            if let Some(out) = Rectification::select(
                 &tp.seed_hom,
                 task.plane,
                 gray,
@@ -3845,30 +4169,23 @@ fn eval_rung0_seed_probe(
                 src_mod_px,
                 false,
                 &mut roi_scratch,
-                &mut warped,
                 budget,
-            ) {
-                if let Some(out) = evaluate_rectified_samplers(
-                    &warped,
-                    tp.seed_hom.geom,
-                    true,
-                    false,
-                    true,
-                    budget,
-                ) {
-                    struct_r = out.struct_matches as f64 / (out.struct_max.max(1) as f64);
-                    corner_r = out.soft.corner_finder_match_ratio(0.2);
-                    if let Some(dec) = out.payload {
-                        budget.record_evaluation();
-                        return RungStepOutcome::Decoded(build_planar_hit_details_with_rect(
-                            dec,
-                            &tp.seed_hom,
-                            (out.soft, out.aperture),
-                            warped,
-                            sensor_scale,
-                            task.channel,
-                        ));
-                    }
+            )
+            .and_then(|view| view.probe(true, detail.raster, &mut warped, budget))
+            {
+                struct_r = out.struct_matches as f64 / (out.struct_max.max(1) as f64);
+                corner_r = out.soft.corner_finder_match_ratio(0.2);
+                if let Some(dec) = out.payload {
+                    budget.record_evaluation();
+                    return RungStepOutcome::Decoded(projective::hit(
+                        dec,
+                        &tp.seed_hom,
+                        (out.soft, out.aperture),
+                        warped,
+                        None,
+                        sensor_scale,
+                        task.channel,
+                    ));
                 }
             }
 
@@ -3910,33 +4227,27 @@ fn eval_rung0_seed_probe(
             else {
                 return RungStepOutcome::Pruned;
             };
-            let mut warped = Vec::new();
-            let mut struct_r = 0.0_f64;
-            if warp_bicubic_into_budgeted(
-                gray,
-                width,
-                height,
-                &rect_to_img,
-                geom.output_size,
-                &mut warped,
-                Some(budget),
-            ) {
-                if let Some(out) =
-                    evaluate_rectified_samplers(&warped, geom, true, false, true, budget)
-                {
-                    struct_r = out.struct_matches as f64 / (out.struct_max.max(1) as f64);
-                    if let Some(dec) = out.payload {
-                        budget.record_evaluation();
-                        return RungStepOutcome::Decoded(build_planar_hit_details_with_rect(
-                            dec,
-                            &hom,
-                            (out.soft, out.aperture),
-                            warped,
-                            sensor_scale,
-                            task.channel,
-                        ));
-                    }
-                }
+            let mut raster = Vec::new();
+            let Some(out) = Rectification::direct(gray, width, height, &hom).probe(
+                true,
+                detail.raster,
+                &mut raster,
+                budget,
+            ) else {
+                return RungStepOutcome::Pruned;
+            };
+            let struct_r = out.struct_matches as f64 / (out.struct_max.max(1) as f64);
+            if let Some(dec) = out.payload {
+                budget.record_evaluation();
+                return RungStepOutcome::Decoded(projective::hit(
+                    dec,
+                    &hom,
+                    (out.soft, out.aperture),
+                    raster,
+                    None,
+                    sensor_scale,
+                    task.channel,
+                ));
             }
             if struct_r < 0.54 {
                 return RungStepOutcome::Pruned;
@@ -3950,6 +4261,7 @@ fn eval_rung0_seed_probe(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn eval_rung1_projective_and_align(
     mut task: HypothesisTask,
     gray: &[u8],
@@ -3958,7 +4270,15 @@ fn eval_rung1_projective_and_align(
     width: usize,
     height: usize,
     budget: &BudgetTracker<'_>,
+    detail: RungContext<'_>,
 ) -> RungStepOutcome {
+    let raster = detail.raster;
+    // The raw plane is immutable for a whole exposure. An offer id
+    // identifies a geometric hypothesis, not its underlying pixels.
+    let generation = match (task.plane, detail.dispatch) {
+        (SamplePlane::RawL0, Some(dispatch)) => dispatch.frame,
+        _ => task.generation_tag,
+    };
     match task.kind.clone() {
         HypothesisKind::ThreeFinder(pose) => {
             let mut primary_ver = task.locked_version.unwrap_or(pose.est_version);
@@ -3974,7 +4294,7 @@ fn eval_rung1_projective_and_align(
                 gray,
                 width,
                 height,
-                task.generation_tag,
+                generation,
                 Some(budget),
             );
             task.refined_quad = refined_quad;
@@ -4024,7 +4344,7 @@ fn eval_rung1_projective_and_align(
                     cand_versions.push(v);
                 }
             }
-            let max_vers = if golay_locked { 2 } else { 4 };
+            let max_vers = HypothesisTask::initial_version_limit(golay_locked);
             cand_versions.truncate(max_vers);
 
             let mut warped = Vec::new();
@@ -4056,7 +4376,7 @@ fn eval_rung1_projective_and_align(
                     let Some(hom) = build_planar_homography(&pose, ver, q_opt, None) else {
                         continue;
                     };
-                    if !warp_homography_with_sensor_upgrade(
+                    let Some(obs) = Rectification::select(
                         &hom,
                         task.plane,
                         gray,
@@ -4067,24 +4387,28 @@ fn eval_rung1_projective_and_align(
                         src_mod_px,
                         false,
                         &mut roi_scratch,
-                        &mut warped,
                         budget,
-                    ) {
+                    )
+                    .and_then(|view| {
+                        view.observe(
+                            projective::Query::Survey {
+                                version: ver,
+                                measure: v_idx == 0 && !golay_locked,
+                            },
+                            raster,
+                            &mut warped,
+                            budget,
+                        )
+                    }) else {
                         continue;
-                    }
-
-                    if v_idx == 0 && !golay_locked {
-                        if let Some(v_meas) = measure_rectified_version(&warped, hom.geom) {
-                            if v_meas != ver && !cand_versions.contains(&v_meas) {
-                                cand_versions.insert(1, v_meas);
-                                cand_versions.truncate(max_vers + 1);
-                            }
+                    };
+                    if let Some(v_meas) = obs.version {
+                        if v_meas != ver && !cand_versions.contains(&v_meas) {
+                            cand_versions.insert(1, v_meas);
+                            cand_versions.truncate(max_vers + 1);
                         }
                     }
-
-                    if let Some(out) =
-                        evaluate_rectified_samplers(&warped, hom.geom, true, false, false, budget)
-                    {
+                    if let Some(out) = obs.read {
                         let ratio = out.struct_matches as f64 / (out.struct_max.max(1) as f64);
                         let cf_ratio = out.soft.corner_finder_match_ratio(0.2);
                         if ratio >= 0.56 && cf_ratio >= 0.66 && !task.recorded_eval {
@@ -4095,11 +4419,12 @@ fn eval_rung1_projective_and_align(
                             if !task.recorded_eval {
                                 budget.record_evaluation();
                             }
-                            return RungStepOutcome::Decoded(build_planar_hit_details_with_rect(
+                            return RungStepOutcome::Decoded(projective::hit(
                                 dec,
                                 &hom,
                                 (out.soft, out.aperture),
                                 warped,
+                                None,
                                 sensor_scale,
                                 task.channel,
                             ));
@@ -4116,9 +4441,7 @@ fn eval_rung1_projective_and_align(
                     // Camera-space + Rectified-space Annex E `5x5` Bottom-Right Alignment Lock (`V2..V40`)
                     if ver.0 >= 2 && budget.has_time_budget() {
                         let mut align_cand: Option<((f64, f64), (f64, f64))> = None;
-                        if let Some((rect_pt, mod_pt)) =
-                            locate_bottom_right_alignment(&warped, hom.geom, ver)
-                        {
+                        if let Some((rect_pt, mod_pt)) = obs.alignment {
                             if let Some(src_pt) =
                                 map_homography(&hom.rect_to_img, rect_pt.0, rect_pt.1)
                             {
@@ -4177,7 +4500,7 @@ fn eval_rung1_projective_and_align(
                                 let Some(a_hom) = a_hom_opt else {
                                     continue;
                                 };
-                                if warp_homography_with_sensor_upgrade(
+                                if let Some(out) = Rectification::select(
                                     &a_hom,
                                     task.plane,
                                     gray,
@@ -4188,40 +4511,32 @@ fn eval_rung1_projective_and_align(
                                     src_mod_px,
                                     true,
                                     &mut roi_scratch,
-                                    &mut warped,
                                     budget,
-                                ) {
-                                    if let Some(out) = evaluate_rectified_samplers(
-                                        &warped, a_hom.geom, true, false, false, budget,
-                                    ) {
-                                        let ratio = out.struct_matches as f64
-                                            / (out.struct_max.max(1) as f64);
-                                        let cf_ratio = out.soft.corner_finder_match_ratio(0.2);
-                                        if let Some(dec) = out.payload {
-                                            if !task.recorded_eval {
-                                                budget.record_evaluation();
-                                            }
-                                            return RungStepOutcome::Decoded(
-                                                build_mesh_hit_details(
-                                                    dec,
-                                                    &a_hom,
-                                                    (out.soft, out.aperture),
-                                                    warped,
-                                                    Vec::new(),
-                                                    0.0,
-                                                    0.0,
-                                                    cur_align,
-                                                    sensor_scale,
-                                                    task.channel,
-                                                ),
-                                            );
+                                )
+                                .and_then(|view| view.probe(false, raster, &mut warped, budget))
+                                {
+                                    let ratio =
+                                        out.struct_matches as f64 / (out.struct_max.max(1) as f64);
+                                    let cf_ratio = out.soft.corner_finder_match_ratio(0.2);
+                                    if let Some(dec) = out.payload {
+                                        if !task.recorded_eval {
+                                            budget.record_evaluation();
                                         }
-                                        if ratio >= best_struct {
-                                            best_struct = ratio;
-                                            best_corner = best_corner.max(cf_ratio);
-                                            best_hom = a_hom;
-                                            best_align = cur_align;
-                                        }
+                                        return RungStepOutcome::Decoded(projective::hit(
+                                            dec,
+                                            &a_hom,
+                                            (out.soft, out.aperture),
+                                            warped,
+                                            cur_align,
+                                            sensor_scale,
+                                            task.channel,
+                                        ));
+                                    }
+                                    if ratio >= best_struct {
+                                        best_struct = ratio;
+                                        best_corner = best_corner.max(cf_ratio);
+                                        best_hom = a_hom;
+                                        best_align = cur_align;
                                     }
                                 }
                             }
@@ -4314,7 +4629,7 @@ fn eval_rung1_projective_and_align(
                 ) else {
                     continue;
                 };
-                if warp_homography_with_sensor_upgrade(
+                if let Some(out) = Rectification::select(
                     &closed_hom,
                     task.plane,
                     gray,
@@ -4325,46 +4640,35 @@ fn eval_rung1_projective_and_align(
                     src_mod_px,
                     true,
                     &mut roi_scratch,
-                    &mut warped,
                     budget,
-                ) {
-                    if let Some(out) = evaluate_rectified_samplers(
-                        &warped,
-                        closed_hom.geom,
-                        true,
-                        false,
-                        true,
-                        budget,
-                    ) {
-                        let ratio = out.struct_matches as f64 / (out.struct_max.max(1) as f64);
-                        let cf_ratio = out.soft.corner_finder_match_ratio(0.2);
-                        if ratio >= 0.44 && !task.recorded_eval {
+                )
+                .and_then(|view| view.probe(true, raster, &mut warped, budget))
+                {
+                    let ratio = out.struct_matches as f64 / (out.struct_max.max(1) as f64);
+                    let cf_ratio = out.soft.corner_finder_match_ratio(0.2);
+                    if ratio >= 0.44 && !task.recorded_eval {
+                        budget.record_evaluation();
+                        task.recorded_eval = true;
+                    }
+                    if let Some(dec) = out.payload {
+                        if !task.recorded_eval {
                             budget.record_evaluation();
-                            task.recorded_eval = true;
                         }
-                        if let Some(dec) = out.payload {
-                            if !task.recorded_eval {
-                                budget.record_evaluation();
-                            }
-                            return RungStepOutcome::Decoded(build_mesh_hit_details(
-                                dec,
-                                &closed_hom,
-                                (out.soft, out.aperture),
-                                warped,
-                                Vec::new(),
-                                0.0,
-                                0.0,
-                                br_al,
-                                sensor_scale,
-                                task.channel,
-                            ));
-                        }
-                        if ratio >= best_struct {
-                            best_struct = ratio;
-                            best_corner = best_corner.max(cf_ratio);
-                            best_hom = closed_hom;
-                            best_align = br_al;
-                        }
+                        return RungStepOutcome::Decoded(projective::hit(
+                            dec,
+                            &closed_hom,
+                            (out.soft, out.aperture),
+                            warped,
+                            br_al,
+                            sensor_scale,
+                            task.channel,
+                        ));
+                    }
+                    if ratio >= best_struct {
+                        best_struct = ratio;
+                        best_corner = best_corner.max(cf_ratio);
+                        best_hom = closed_hom;
+                        best_align = br_al;
                     }
                 }
             }
@@ -4528,7 +4832,7 @@ fn eval_rung2_unified_mesh_hinge_deblur(
     let mut grid_scratch = Vec::new();
 
     // 2A. Full Deep Stage-IV Evaluation (`Low-SNR` + `Dynamic Timing` + `Macroblock` + `4-Phase` + `Tent-Hinge` + `OSD-2`)
-    if warp_homography_with_sensor_upgrade(
+    if Rectification::select(
         &best_hom,
         task.plane,
         gray,
@@ -4539,9 +4843,10 @@ fn eval_rung2_unified_mesh_hinge_deblur(
         src_mod_px,
         true,
         &mut roi_scratch,
-        &mut warped,
         budget,
-    ) {
+    )
+    .is_some_and(|view| view.render(&mut warped, budget))
+    {
         if let Some(out) = evaluate_rectified_samplers(
             &warped,
             best_hom.geom,
@@ -4829,7 +5134,7 @@ fn eval_rung2_unified_mesh_hinge_deblur(
                 ))
             {
                 let deblur_roi = CEPSTRUM.with_borrow_mut(|cep| {
-                    cep.analyze_and_deblur_pose_roi(gray, width, height, rx0, ry0, rx1, ry1)
+                    cep.pose_until(gray, width, height, rx0, ry0, rx1, ry1, Some(budget))
                         .map(|(d, rw, rh, _)| (d.to_vec(), rw, rh))
                 });
                 if let Some((d_roi, rw, rh)) = deblur_roi {
@@ -5117,7 +5422,7 @@ fn eval_rung3_phase_field_and_cylinder(
 
 // ==================== POSE GRAPH & CHANNEL HELPERS ====================
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 enum PackedPoseTask {
     ThreeFinder {
         pose: ThreeFinderPose,
@@ -5398,6 +5703,79 @@ fn collect_pose_graph_tasks<S: TraceSink>(
     (tasks, finders)
 }
 
+#[derive(Clone, Copy)]
+enum LocalPlane {
+    Crop,
+    Upsampled(usize),
+}
+
+/// The cropped and enlarged planes have their own coordinates. Resolve
+/// roles first, as on the primary image, so equivalent permutations do
+/// not start the same verification chain twice. Visits are local to this
+/// plane. Time and verification charges still belong to the parent frame.
+fn read_local_plane(
+    lattice_policy: LatticePolicy,
+    view: ImageView<'_>,
+    binary: &[u8],
+    scale: SensorScale,
+    source: LocalPlane,
+    gen: u64,
+    budget: &BudgetTracker<'_>,
+) -> Option<HitDetails> {
+    let (gray, w, h) = (view.data, view.width, view.height);
+    let cands = harvest_single_plane_finders(binary, w, h, 0, budget);
+    let poses =
+        select_top_three_finder_poses_with_frame_until(&cands, Some((gray, w, h)), 3, Some(budget));
+    let mut visits = observations::roles::Visits::default();
+    for (idx, pose) in poses.into_iter().enumerate() {
+        let (channel, offset, prior) = match source {
+            LocalPlane::Crop => {
+                if !budget.can_afford_us(400) {
+                    break;
+                }
+                ("tier3-saliency-roi", idx as u64 * 17, 0.78)
+            }
+            LocalPlane::Upsampled(sc) => ("tier3-nyquist-2x", (sc * 100 + idx) as u64, 0.76),
+        };
+        let mut task = HypothesisTask::new(
+            HypothesisKind::ThreeFinder(pose),
+            SamplePlane::RawL0,
+            channel,
+            gen.wrapping_add(offset),
+            true,
+            prior,
+        );
+        loop {
+            match evaluate_hypothesis_rung(
+                lattice_policy,
+                task,
+                gray,
+                view,
+                scale,
+                w,
+                h,
+                budget,
+                &qristal_hal::SequentialPool,
+                RungContext::FULL,
+                None,
+                ProbeScope::Independent,
+                None,
+                Some(&mut visits),
+            ) {
+                RungStepOutcome::Decoded(hit) => return Some(hit),
+                RungStepOutcome::Promote(next)
+                | RungStepOutcome::SpawnAndPromote {
+                    next: Some(next), ..
+                } if budget.can_afford_us(next.rung.estimated_cost_us() / 2) => {
+                    task = next;
+                }
+                _ => break,
+            }
+        }
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 fn try_2x_upsample(
     lattice_policy: LatticePolicy,
@@ -5437,64 +5815,27 @@ fn try_2x_upsample(
         if !grid.apply_until(&up_gray, uw, 8, aux_bin, aux_thr, Some(budget)) {
             return None;
         }
-        let cands = harvest_single_plane_finders(aux_bin, uw, uh, 0, budget);
-        let poses = select_top_three_finder_poses_with_frame_until(
-            &cands,
-            Some((&up_gray, uw, uh)),
-            3,
-            Some(budget),
-        );
-
-        for (idx, pose) in poses.into_iter().enumerate() {
-            let mut task = HypothesisTask::new(
-                HypothesisKind::ThreeFinder(pose),
-                SamplePlane::RawL0,
-                "tier3-nyquist-2x",
-                gen.wrapping_add((sc * 100 + idx) as u64),
-                true,
-                0.76,
-            );
-            loop {
-                match evaluate_hypothesis_rung(
-                    lattice_policy,
-                    task,
-                    &up_gray,
-                    up_view,
-                    up_scale,
-                    uw,
-                    uh,
-                    budget,
-                    &qristal_hal::SequentialPool,
-                    TraceDetail::FULL,
-                    None,
-                    false,
-                    None,
-                    None,
-                ) {
-                    RungStepOutcome::Decoded(mut hit) => {
-                        remap_trace_points(&mut hit.manifold, |x, y| {
-                            sensor_scale
-                                .map_l0_to_sensor((x + 0.5) * inv_s - 0.5, (y + 0.5) * inv_s - 0.5)
-                        });
-                        for i in 0..4 {
-                            let lx = (hit.l0_corners[i].x + 0.5) * inv_s - 0.5;
-                            let ly = (hit.l0_corners[i].y + 0.5) * inv_s - 0.5;
-                            let (sx, sy) = sensor_scale.map_l0_to_sensor(lx, ly);
-                            hit.l0_corners[i] = Point2f { x: lx, y: ly };
-                            hit.symbol.corners[i] = Point2f { x: sx, y: sy };
-                            hit.manifold.corners[i] = Point2f { x: sx, y: sy };
-                        }
-                        return Some(hit);
-                    }
-                    RungStepOutcome::Promote(next)
-                    | RungStepOutcome::SpawnAndPromote {
-                        next: Some(next), ..
-                    } if budget.can_afford_us(next.rung.estimated_cost_us() / 2) => {
-                        task = next;
-                    }
-                    _ => break,
-                }
+        if let Some(mut hit) = read_local_plane(
+            lattice_policy,
+            up_view,
+            aux_bin,
+            up_scale,
+            LocalPlane::Upsampled(sc),
+            gen,
+            budget,
+        ) {
+            remap_trace_points(&mut hit.manifold, |x, y| {
+                sensor_scale.map_l0_to_sensor((x + 0.5) * inv_s - 0.5, (y + 0.5) * inv_s - 0.5)
+            });
+            for i in 0..4 {
+                let lx = (hit.l0_corners[i].x + 0.5) * inv_s - 0.5;
+                let ly = (hit.l0_corners[i].y + 0.5) * inv_s - 0.5;
+                let (sx, sy) = sensor_scale.map_l0_to_sensor(lx, ly);
+                hit.l0_corners[i] = Point2f { x: lx, y: ly };
+                hit.symbol.corners[i] = Point2f { x: sx, y: sy };
+                hit.manifold.corners[i] = Point2f { x: sx, y: sy };
             }
+            return Some(hit);
         }
     }
     None
@@ -5564,34 +5905,40 @@ fn push_distinct_hit<S: TraceSink>(
     symbols.len() >= max_syms
 }
 
-fn finalize_result<S: TraceSink>(
-    symbols: Vec<DecodedSymbol>,
-    mut timings: TimingsUs,
-    budget: &BudgetTracker<'_>,
-    clock: &dyn MonotonicClock,
-    t_start: u64,
-    trace: &mut S,
-) -> VisionDecodeResult {
-    budget.completed("finish", "frame", 0);
-    timings.total_us = clock.now_us().saturating_sub(t_start);
-    let evals = budget.evaluations();
-    if trace.is_enabled() {
-        trace.on_finished(timings.clone(), evals);
-    }
-    VisionDecodeResult {
-        status: if budget.is_aborted() {
-            SearchStatus::Cancelled
-        } else if !budget.has_time_budget() {
-            SearchStatus::DeadlineReached
-        } else {
-            SearchStatus::Complete
-        },
-        symbols,
-        timings,
-        hypothesis_evaluations: evals,
+impl VisionEngine {
+    fn finalize_result<S: TraceSink>(
+        &self,
+        symbols: Vec<DecodedSymbol>,
+        mut timings: TimingsUs,
+        budget: &BudgetTracker<'_>,
+        clock: &dyn MonotonicClock,
+        t_start: u64,
+        trace: &mut S,
+    ) -> VisionDecodeResult {
+        budget.completed("finish", "frame", 0);
+        #[cfg(feature = "observation-study")]
+        if let Some(study) = self.study.as_deref() {
+            study.finish(budget);
+        }
+        timings.total_us = clock.now_us().saturating_sub(t_start);
+        let evals = budget.evaluations();
+        if trace.is_enabled() {
+            trace.on_finished(timings.clone(), evals);
+        }
+        VisionDecodeResult {
+            status: if budget.is_aborted() {
+                SearchStatus::Cancelled
+            } else if !budget.has_time_budget() {
+                SearchStatus::DeadlineReached
+            } else {
+                SearchStatus::Complete
+            },
+            symbols,
+            timings,
+            hypothesis_evaluations: evals,
+        }
     }
 }
-
 fn compute_scene_signature(
     gray: &[u8],
     width: usize,
@@ -6005,7 +6352,84 @@ fn build_mesh_hit_details(
 
 #[cfg(test)]
 mod continuation_tests {
-    use super::LatticeImageKey;
+    use super::{HypothesisKind, LatticeImageKey};
+
+    #[test]
+    fn a_stale_grid_cannot_hide_a_fresh_periodic_symbol() {
+        use super::{
+            DecodeConfig, LatticeCheckpoint, LatticeContinuation, ThreeFinderPose, Version,
+            VisionEngine,
+        };
+        use crate::geometry::FinderObs;
+        use qristal_codec::{encode_str, EcLevel, EncodeOptions};
+        use qristal_hal::{FixedClock, ImageView};
+        let (w, h) = (396, 420);
+        let v = Version::new(3).unwrap();
+        let qr = encode_str(
+            "pitch",
+            EncodeOptions {
+                version: Some(v),
+                ec_level: EcLevel::H,
+                mask: Some(2),
+                emit_utf8_eci: false,
+            },
+        )
+        .unwrap();
+        let mut image = vec![246; w * h];
+        for (i, &b) in qr.modules.iter().enumerate() {
+            if b == 0 {
+                continue;
+            }
+            let x = 77 + 9 * (i % qr.size);
+            let y = 46 + 9 * (i / qr.size);
+            for r in y..y + 9 {
+                image[r * w + x..r * w + x + 9].fill(9);
+            }
+        }
+        let anchors = [(108., 77.), (306., 77.), (108., 275.)];
+        let [tl, tr, bl] = anchors.map(|(cx, cy)| FinderObs {
+            cx,
+            cy,
+            size: 63.,
+            score: 1.,
+            polarity: 0,
+            corners: Some([(cx, cy); 4]),
+            run_confirmed: true,
+        });
+        let pose = ThreeFinderPose {
+            tl,
+            tr,
+            bl,
+            avg_finder_px: 63.,
+            est_version: v,
+        };
+        let view = ImageView::gray8(&image, w, h).unwrap();
+        let bad_image = vec![120; w * h];
+        for config in [DecodeConfig::default(), DecodeConfig::realtime_42ms()] {
+            let baseline = VisionEngine::new().decode(view, &config, &FixedClock(0));
+            assert_eq!(baseline.symbols[0].channel, "periodic-grid");
+            for (prior, dims) in [(&bad_image, (w, h)), (&bad_image, (h, w)), (&image, (w, h))] {
+                let identity = LatticeImageKey::capture(9., prior, dims, anchors);
+                if config.budget.deadline_us == 42_000 && identity.stationary(&image, (w, h)) {
+                    continue;
+                }
+                let mut reused = VisionEngine::new();
+                reused.pending_lattice = Some(LatticeContinuation {
+                    seed: HypothesisKind::ThreeFinder(pose),
+                    identity,
+                    checkpoint: LatticeCheckpoint::Pose,
+                });
+                let decoded = reused.decode(view, &config, &FixedClock(0));
+                assert_eq!(decoded.symbols.len(), 1);
+                assert_eq!(decoded.symbols[0].channel, baseline.symbols[0].channel);
+                assert_eq!(decoded.symbols[0].payload.raw_bytes, b"pitch");
+                assert_eq!(
+                    decoded.hypothesis_evaluations,
+                    baseline.hypothesis_evaluations
+                );
+            }
+        }
+    }
 
     #[test]
     fn translation_requires_three_matches_and_commits_atomically() {
@@ -6044,7 +6468,7 @@ mod continuation_tests {
                 .copy_from_slice(&pixels[y * 180..y * 180 + 171]);
         }
         let mut state = LatticeContinuation {
-            pose,
+            seed: HypothesisKind::ThreeFinder(pose),
             identity: LatticeImageKey::capture(6., &pixels, dims, anchors),
             checkpoint: LatticeCheckpoint::Pose,
         };
@@ -6063,7 +6487,10 @@ mod continuation_tests {
         assert!(state.identity.stationary(&pixels, dims));
         assert!(state.register(&current, dims, &budget));
         assert_eq!(state.identity.anchors[2], (49., 118.));
-        assert_eq!(state.pose.bl.corners.unwrap()[0], (49., 118.));
+        let HypothesisKind::ThreeFinder(pose) = state.seed else {
+            panic!()
+        };
+        assert_eq!(pose.bl.corners.unwrap()[0], (49., 118.));
         let LatticeCheckpoint::Measured { xy, review, .. } = state.checkpoint else {
             panic!()
         };

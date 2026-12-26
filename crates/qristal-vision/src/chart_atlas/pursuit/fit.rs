@@ -44,20 +44,46 @@ impl<const D: usize> System<D> {
             rhs: [0.; D],
         }
     }
-    #[inline]
-    pub fn add(&mut self, j: &[f64; DIM], res: f64, weight: f64, power: f64) {
-        for i in 0..D {
-            if j[i] == 0. {
-                continue;
-            }
-            let x = j[i] * weight;
-            self.rhs[i] += x * res;
+    #[inline(always)]
+    fn accumulate(&mut self, i: usize, j: &[f64; DIM], res: f64, weight: f64, power: f64) {
+        if j[i] != 0. {
+            self.rhs[i] += j[i] * weight * res;
+            let gain = j[i] * power;
             let row = &mut self.upper[i];
             for k in i..D {
-                row[k] += j[k] * (j[i] * power);
+                row[k] += j[k] * gain;
             }
         }
     }
+
+    #[inline]
+    pub fn add(&mut self, j: &[f64; DIM], res: f64, weight: f64, power: f64) {
+        for i in 0..D {
+            self.accumulate(i, j, res, weight, power);
+        }
+    }
+
+    // An observed point contributes two rows. Expose the fixed triangular
+    // extents to the compiler and finish both contributions while the
+    // same destination row is hot. Each entry still sees x then y, in
+    // point order, with the same rounding as two calls to add().
+    #[inline]
+    fn add_point(&mut self, j: &[[f64; DIM]; 2], error: Point, weight: f64) {
+        const {
+            assert!(D <= 18);
+        } // 8 pose parameters and up to two fitted hinges
+        macro_rules! rows {
+            ($($i:literal),*) => {
+                $(if $i < D {
+                    for (row, e) in j.iter().zip(error) {
+                        self.accumulate($i,row,e,weight,weight);
+                    }
+                })*
+            }
+        }
+        rows!(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17);
+    }
+
     pub fn solve(mut self, prior: impl Fn(usize) -> (f64, f64)) -> Option<Vec<f64>> {
         for i in 0..D {
             for k in 0..i {
@@ -215,9 +241,7 @@ impl Map {
                 }
                 let q = [r.obs[0] - r.error[0], r.obs[1] - r.error[1]];
                 let j = self.derivative(r.pos, &r.basis, q, r.w, self.count == 0 && iter < 2);
-                for (row, e) in j.iter().zip(r.error) {
-                    sys.add(row, e, r.robust, r.robust);
-                }
+                sys.add_point(&j, r.error, r.robust);
             }
             let step = sys.solve(|i| {
                 if i >= d {
@@ -466,5 +490,43 @@ impl Map {
             h[i] = self.scale * h[i] + self.center[i / 3] * h[6 + i % 3];
         }
         h
+    }
+}
+
+#[cfg(test)]
+mod system_tests {
+    use super::*;
+    #[test]
+    fn paired_updates_preserve_every_normal_equation_entry() {
+        fn check<const D: usize>() {
+            let mut old = System::<D>::new();
+            let mut new = System::<D>::new();
+            for i in 0..175 {
+                let j = core::array::from_fn(|r| {
+                    core::array::from_fn(|k| {
+                        let v = (k * 17 + i * 257 + r * 883) % 101;
+                        if v % 3 == 0 {
+                            0.
+                        } else {
+                            (v as f64 - 51.) / 9.
+                        }
+                    })
+                });
+                let e = [(i as f64 - 75.) / 3., (98. - i as f64) / 7.];
+                let weight = 2. / (i + 1) as f64;
+                for (row, r) in j.iter().zip(e) {
+                    old.add(row, r, weight, weight);
+                }
+                new.add_point(&j, e, weight);
+                assert_eq!(new.rhs.map(f64::to_bits), old.rhs.map(f64::to_bits));
+                assert_eq!(
+                    new.upper.map(|r| r.map(f64::to_bits)),
+                    old.upper.map(|r| r.map(f64::to_bits))
+                );
+            }
+        }
+        check::<8>();
+        check::<13>();
+        check::<18>();
     }
 }

@@ -2,17 +2,15 @@ use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use qristal_codec::{encode_bytes, encode_str, EcLevel, EncodeOptions, EncodedQr, Version};
-#[cfg(target_arch = "wasm32")]
-use qristal_hal::MonotonicClock;
 #[cfg(not(target_arch = "wasm32"))]
-use qristal_hal::StdClock;
-use qristal_hal::{BudgetPolicy, ImageView, SequentialPool};
+use qristal_hal::StdClock as WasmHostClock;
+use qristal_hal::{BudgetPolicy, ImageView, MonotonicClock, PixelFormat, SequentialPool};
 use qristal_trace::wire::{
     serialize_decode_wire_with_status as trace_serialize_decode_wire,
     serialize_encode_wire as trace_serialize_encode_wire, WireEncodeView, WireSymbolView,
 };
 use qristal_trace::{DecodeTraceSnapshot, NullTraceSink, RecordingTraceSink};
-use qristal_vision::{DecodeConfig, VisionDecodeResult, VisionEngine};
+use qristal_vision::{DecodeConfig, FrameControl, VisionDecodeResult, VisionEngine};
 
 #[cfg(target_arch = "wasm32")]
 #[link(wasm_import_module = "qristal_env")]
@@ -21,6 +19,7 @@ extern "C" {
 }
 
 #[cfg(target_arch = "wasm32")]
+#[derive(Default)]
 struct WasmHostClock;
 
 #[cfg(target_arch = "wasm32")]
@@ -39,32 +38,95 @@ pub extern "C" fn qristal_observation_policy() -> u32 {
     u32::from(cfg!(feature = "adaptive-lattice"))
 }
 
+/// Optional experiment tag. Older readers and the default module omit it.
+#[cfg(feature = "rail-observation")]
+#[no_mangle]
+pub extern "C" fn qristal_rail_observation() -> u32 {
+    1
+}
+
+fn wasm_reader() -> VisionEngine {
+    #[cfg(feature = "adaptive-lattice")]
+    let policy = qristal_vision::LatticePolicy::Adaptive;
+    #[cfg(not(feature = "adaptive-lattice"))]
+    let policy = qristal_vision::LatticePolicy::default();
+    #[cfg(feature = "rail-observation")]
+    return VisionEngine::with_observation_plan(
+        policy,
+        qristal_vision::ObservationPlan::AFTER_MOTION,
+    );
+    #[cfg(not(feature = "rail-observation"))]
+    VisionEngine::with_lattice_policy(policy)
+}
+
+// The exported pointer is valid for one input. The host overwrites the
+// whole live prefix before decoding. Retain initialized storage across
+// changes of resolution and format, never the previous view's extent.
+#[derive(Default)]
+struct FrameBuffer {
+    bytes: Vec<u8>,
+    layout: Option<(usize, usize, PixelFormat)>,
+}
+
+impl FrameBuffer {
+    fn prepare(&mut self, width: usize, height: usize, format: PixelFormat) -> *mut u8 {
+        self.layout = None;
+        if !(1..=8192).contains(&width) || !(1..=8192).contains(&height) {
+            return std::ptr::null_mut();
+        }
+        let len = width * height * format.bytes_per_pixel();
+        if self.bytes.len() < len {
+            if self.bytes.try_reserve(len - self.bytes.len()).is_err() {
+                return std::ptr::null_mut();
+            }
+            self.bytes.resize(len, 0);
+        }
+        self.layout = Some((width, height, format));
+        self.bytes.as_mut_ptr()
+    }
+
+    fn view(&self) -> Option<ImageView<'_>> {
+        let (w, h, format) = self.layout?;
+        let stride = w * format.bytes_per_pixel();
+        ImageView::with_stride(&self.bytes[..stride * h], w, h, stride, format)
+    }
+}
+
 struct WasmArena {
+    clock: WasmHostClock,
+    staged_at: Option<u64>,
     engine: VisionEngine,
-    rgba_buf: Vec<u8>,
-    gray_buf: Vec<u8>,
+    frame: FrameBuffer,
     input_buf: Vec<u8>,
     result_buf: Vec<u8>,
-    frame_w: usize,
-    frame_h: usize,
-    is_gray_input: bool,
 }
 
 impl Default for WasmArena {
     fn default() -> Self {
         Self {
-            #[cfg(not(feature = "adaptive-lattice"))]
-            engine: VisionEngine::new(),
-            #[cfg(feature = "adaptive-lattice")]
-            engine: VisionEngine::with_lattice_policy(qristal_vision::LatticePolicy::Adaptive),
-            rgba_buf: Vec::new(),
-            gray_buf: Vec::new(),
+            clock: Default::default(),
+            staged_at: None,
+            engine: wasm_reader(),
+            frame: FrameBuffer::default(),
             input_buf: Vec::new(),
             result_buf: Vec::with_capacity(64 * 1024),
-            frame_w: 0,
-            frame_h: 0,
-            is_gray_input: false,
         }
+    }
+}
+
+impl WasmArena {
+    fn prepare(&mut self, width: usize, height: usize, format: PixelFormat) -> *mut u8 {
+        let start = self.clock.now_us();
+        let ptr = self.frame.prepare(width, height, format);
+        self.staged_at = (!ptr.is_null()).then_some(start);
+        ptr
+    }
+
+    fn take_preparation(&mut self, timed: bool) -> u64 {
+        self.staged_at
+            .take()
+            .filter(|_| timed)
+            .map_or(0, |start| self.clock.now_us().saturating_sub(start))
     }
 }
 
@@ -145,36 +207,17 @@ pub fn serialize_encode_wire(out: &mut Vec<u8>, enc: &EncodedQr) {
     trace_serialize_encode_wire(out, &view);
 }
 
-// ==================== ZERO-BLOAT RESIDENT WASM EXPORTS (1 CALL PER FRAME!) ====================
-
+/// Replace the current input. Write all four bytes per pixel before decoding.
+/// The next prepare invalidates this pointer, including a failed prepare.
 #[no_mangle]
 pub extern "C" fn qristal_prepare_rgba(width: usize, height: usize) -> *mut u8 {
-    ARENA.with_borrow_mut(|a| {
-        let bytes = width.saturating_mul(height).saturating_mul(4);
-        if bytes == 0 || width > 8192 || height > 8192 {
-            return std::ptr::null_mut();
-        }
-        a.frame_w = width;
-        a.frame_h = height;
-        a.is_gray_input = false;
-        a.rgba_buf.resize(bytes, 0);
-        a.rgba_buf.as_mut_ptr()
-    })
+    ARENA.with_borrow_mut(|a| a.prepare(width, height, PixelFormat::Rgba8))
 }
 
+/// Replace the current input. Write one byte per pixel before decoding.
 #[no_mangle]
 pub extern "C" fn qristal_prepare_gray(width: usize, height: usize) -> *mut u8 {
-    ARENA.with_borrow_mut(|a| {
-        let bytes = width.saturating_mul(height);
-        if bytes == 0 || width > 8192 || height > 8192 {
-            return std::ptr::null_mut();
-        }
-        a.frame_w = width;
-        a.frame_h = height;
-        a.is_gray_input = true;
-        a.gray_buf.resize(bytes, 0);
-        a.gray_buf.as_mut_ptr()
-    })
+    ARENA.with_borrow_mut(|a| a.prepare(width, height, PixelFormat::Gray8))
 }
 
 static WASM_ABORT: AtomicBool = AtomicBool::new(false);
@@ -192,15 +235,29 @@ pub extern "C" fn qristal_request_abort() {
 /// 1..=256. A nonzero trace flag requests a full diagnostic snapshot.
 #[no_mangle]
 pub extern "C" fn qristal_decode(deadline_ms: u32, max_symbols: u32, with_trace: u32) -> usize {
+    decode_prepared(deadline_ms, max_symbols, with_trace, false)
+}
+
+/// A synchronous host that prepares, copies and decodes in one operation
+/// charges that input transfer once. The raw ABI above still measures from
+/// decode, including hosts that prepare once and reuse a frame later.
+#[no_mangle]
+pub extern "C" fn qristal_decode_staged(
+    deadline_ms: u32,
+    max_symbols: u32,
+    with_trace: u32,
+) -> usize {
+    decode_prepared(deadline_ms, max_symbols, with_trace, true)
+}
+
+fn decode_prepared(deadline_ms: u32, max_symbols: u32, with_trace: u32, staged: bool) -> usize {
     WASM_ABORT.store(false, Ordering::Relaxed);
     ARENA.with_borrow_mut(|a| {
-        let (w, h) = (a.frame_w, a.frame_h);
-        let view_opt = if a.is_gray_input {
-            ImageView::gray8(&a.gray_buf, w, h)
-        } else {
-            ImageView::rgba8(&a.rgba_buf, w, h)
+        let control = FrameControl {
+            preparation_us: a.take_preparation(staged && deadline_ms != 0),
+            abort_flag: Some(&WASM_ABORT),
         };
-        let Some(view) = view_opt else {
+        let Some(view) = a.frame.view() else {
             a.result_buf.clear();
             return 0;
         };
@@ -213,34 +270,20 @@ pub extern "C" fn qristal_decode(deadline_ms: u32, max_symbols: u32, with_trace:
             allow_landmark_fast_path: true,
         };
 
-        #[cfg(target_arch = "wasm32")]
-        let clock = WasmHostClock;
-        #[cfg(not(target_arch = "wasm32"))]
-        let clock = StdClock::new();
         let pool = SequentialPool;
 
         if with_trace != 0 {
             let mut sink = RecordingTraceSink::new();
-            let res = a.engine.decode_with_pool_trace_and_abort(
-                view,
-                &cfg,
-                &clock,
-                &pool,
-                &mut sink,
-                Some(&WASM_ABORT),
-            );
+            let res = a
+                .engine
+                .decode_with_control(view, &cfg, &a.clock, &pool, &mut sink, control);
             let snap = sink.into_snapshot();
             serialize_decode_wire(&mut a.result_buf, &res, Some(&snap));
         } else {
             let mut sink = NullTraceSink;
-            let res = a.engine.decode_with_pool_trace_and_abort(
-                view,
-                &cfg,
-                &clock,
-                &pool,
-                &mut sink,
-                Some(&WASM_ABORT),
-            );
+            let res = a
+                .engine
+                .decode_with_control(view, &cfg, &a.clock, &pool, &mut sink, control);
             serialize_decode_wire(&mut a.result_buf, &res, None);
         }
         a.result_buf.len()
@@ -328,6 +371,46 @@ pub extern "C" fn qristal_result_len() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_next_staged_call_can_charge_a_transfer() {
+        let mut a = WasmArena::default();
+        assert!(!a.prepare(128, 80, PixelFormat::Rgba8).is_null());
+        assert!(a.staged_at.is_some());
+        assert_eq!(a.take_preparation(false), 0);
+        assert!(a.staged_at.is_none());
+        assert!(!a.prepare(32, 32, PixelFormat::Gray8).is_null());
+        let _ = a.take_preparation(true);
+        assert_eq!(a.take_preparation(true), 0);
+        assert!(a.prepare(0, 32, PixelFormat::Gray8).is_null());
+        assert!(a.staged_at.is_none());
+        assert!(a.frame.view().is_none());
+    }
+
+    #[test]
+    fn changing_resolution_reuses_storage_but_not_a_previous_view() {
+        let mut slot = FrameBuffer::default();
+        let p = slot.prepare(127, 81, PixelFormat::Rgba8);
+        assert!(!p.is_null());
+        let peak = slot.bytes.len();
+        for (w, h, format) in [
+            (32, 21, PixelFormat::Gray8),
+            (91, 40, PixelFormat::Rgba8),
+            (127, 81, PixelFormat::Rgba8),
+        ] {
+            assert_eq!(slot.prepare(w, h, format), p);
+            assert_eq!(slot.bytes.len(), peak);
+            let view = slot.view().unwrap();
+            assert_eq!((view.width, view.height, view.format), (w, h, format));
+            assert_eq!(view.data.len(), w * h * format.bytes_per_pixel());
+        }
+        for (w, h) in [(usize::MAX, 1), (1, 8193), (40, 0)] {
+            assert!(slot.prepare(w, h, PixelFormat::Rgba8).is_null());
+            assert!(slot.view().is_none());
+        }
+        assert_eq!(slot.prepare(7, 9, PixelFormat::Gray8), p);
+        assert_eq!(slot.view().unwrap().data.len(), 63);
+    }
 
     #[test]
     fn wasm_single_call_encode_and_decode_wire_round_trip() {

@@ -365,7 +365,16 @@ fn projected_deadline_keeps_the_checkpoint_and_does_not_mark_it_done() {
     );
     let gray = vec![0; 320 * 320];
     assert!(matches!(
-        advance_graph(&gray, 320, 320, &graph, &budget, &mut progress),
+        advance_graph(
+            #[cfg(feature = "observation-study")]
+            None,
+            &gray,
+            320,
+            320,
+            &graph,
+            &budget,
+            &mut progress
+        ),
         LatticeChartOutcome::Exhausted
     ));
     assert_eq!(progress.cursor().proposal, "Projected");
@@ -495,7 +504,16 @@ fn an_unstarted_inner_projection_has_a_continuation_without_a_fit() {
     );
     let gray = vec![129; 320 * 320];
     assert!(matches!(
-        advance_graph(&gray, 320, 320, &state, &b, &mut p),
+        advance_graph(
+            #[cfg(feature = "observation-study")]
+            None,
+            &gray,
+            320,
+            320,
+            &state,
+            &b,
+            &mut p
+        ),
         LatticeChartOutcome::Exhausted
     ));
     assert_eq!(p.record.projection.as_ref().unwrap().outcome, "withheld");
@@ -503,7 +521,16 @@ fn an_unstarted_inner_projection_has_a_continuation_without_a_fit() {
     assert!(p.projection_pending());
     let next = Tracker::new(&FixedClock(0), BudgetPolicy::realtime_42ms());
     p.record = Default::default();
-    let _ = advance_graph(&gray, 320, 320, &state, &next, &mut p);
+    let _ = advance_graph(
+        #[cfg(feature = "observation-study")]
+        None,
+        &gray,
+        320,
+        320,
+        &state,
+        &next,
+        &mut p,
+    );
     let receipt = p.record.projection.unwrap();
     assert!(receipt.interior);
     assert_eq!(receipt.outcome, "bounded-miss");

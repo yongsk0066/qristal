@@ -2,13 +2,31 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 
-from dispatch_receipts import join, parse
+from dispatch_receipts import join, parse, check_plan
 
 WIDTH = "W f 0 8 2 4 7".split()
 TILES = "Y f 0 bands-phase 200 1000 3000 7000 8000 420 408 1 0 3999 2 1010".split()
 
 
 class DispatchChecks(TestCase):
+    def test_experiment_has_a_single_width_for_admission_and_execution(self):
+        plan = "L f 0 1 1 8 2 250 437".split()
+        row = check_plan(join(WIDTH,TILES,9), ["1","1"], plan)
+        self.assertEqual((row["wanted"],row["width"],row["launch_us"]), (2,2,250))
+        for i, value in ((3, "0"), (6,"3"), (7,"420"), (8, "419")):
+            bad = plan.copy()
+            bad[i] = value
+            with self.assertRaises(ValueError):
+                check_plan(join(WIDTH,TILES,9), ["1","1"], bad)
+        for flags, gate, expected in [(["1","1"],"250",1),(["1","0"],"-",2),
+                                      (["0","1"],"250",1),(["0","0"],"-",4)]:
+            wanted = 2 if flags[0] == "1" else 4
+            event = dict(stage="timed", n=4,width=expected,before_us="248")
+            detail = ["L","f","0",*flags,"8",str(wanted),str((wanted-1)*250),gate]
+            self.assertEqual(check_plan(event,flags,detail)["width"],expected)
+            with self.assertRaises(ValueError):
+                check_plan(event,flags,None)
+
     def test_width_does_not_count_workers_that_received_no_work(self):
         event = join(WIDTH, TILES, 9)
         self.assertEqual((event["width"], event["active"], event["caller"]), (2, 1, 0))

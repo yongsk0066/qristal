@@ -11,7 +11,9 @@ export { QristalWebGpuPreprocessor } from './webgpu.ts';
 export interface QristalDecodeOptions {
   /**
    * Cooperative deadline in milliseconds. The call can run past this target.
-   * A missing or zero value selects bounded offline search.
+   * With the bundled module this includes staging and copying the input.
+   * Engine timings exclude the host transfer. A missing or zero value
+   * selects bounded offline search.
    */
   deadlineMs?: number;
   /**
@@ -38,9 +40,11 @@ export interface QristalEncodeOptions {
 interface QristalWasmExports {
   memory: WebAssembly.Memory;
   qristal_observation_policy?: () => number;
+  qristal_rail_observation?: () => number;
   qristal_prepare_rgba(width: number, height: number): number;
   qristal_prepare_gray(width: number, height: number): number;
   qristal_decode(deadlineMs: number, maxSymbols: number, withTrace: number): number;
+  qristal_decode_staged?: (deadlineMs: number, maxSymbols: number, withTrace: number) => number;
   qristal_request_abort?: () => void;
   qristal_prepare_input(len: number): number;
   qristal_encode(
@@ -114,6 +118,11 @@ export class QristalWebEngine {
     throw new Error('Unrecognized qristal observation policy');
   }
 
+  /** Identifies the optional clipped-exposure trial independently of lattice weights. */
+  get railObservation(): boolean {
+    return this.exports.qristal_rail_observation?.() === 1;
+  }
+
   static async create(wasmSource?: URL | string | BufferSource): Promise<QristalWebEngine> {
     const bytes = await loadDefaultWasmBytes(wasmSource);
     const imports = {
@@ -127,7 +136,7 @@ export class QristalWebEngine {
   }
 
   /**
-   * Decodes an `RGBA8` frame (`width * height * 4` bytes) in ONE Wasm boundary call!
+   * Decodes an `RGBA8` frame (`width * height * 4` bytes) through the resident Wasm reader.
    */
   decodeRgba(
     rgba: Uint8Array | Uint8ClampedArray,
@@ -150,7 +159,7 @@ export class QristalWebEngine {
   }
 
   /**
-   * Decodes a `Gray8` luma frame (`width * height` bytes) in ONE Wasm boundary call!
+   * Decodes a `Gray8` luma frame (`width * height` bytes) through the resident Wasm reader.
    */
   decodeGray(
     gray: Uint8Array,
@@ -177,7 +186,10 @@ export class QristalWebEngine {
     const maxSymbols = Math.max(1, Math.round(options.maxSymbols ?? 1));
     const withTrace = options.withTrace ? 1 : 0;
 
-    const len = this.exports.qristal_decode(deadlineMs, maxSymbols, withTrace);
+    // The raw ABI permits arbitrarily delayed reuse after prepare. Only
+    // synchronous staging is charged, and older modules retain their ABI.
+    const decode = this.exports.qristal_decode_staged ?? this.exports.qristal_decode;
+    const len = decode(deadlineMs, maxSymbols, withTrace);
     const ptr = this.exports.qristal_result_ptr();
     return parseDecodeWire(this.exports.memory.buffer, ptr, len);
   }

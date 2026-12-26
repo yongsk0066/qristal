@@ -32,6 +32,7 @@ pub(in crate::engine) struct Frontier {
 }
 
 impl Frontier {
+    #[cfg(test)]
     pub(in crate::engine) fn single(g: Box<GraphCheckpoint>) -> Self {
         let mut work = Self::default();
         work.retain(g);
@@ -77,18 +78,24 @@ impl Frontier {
         self.paused.len() < PROBE_LIMIT
     }
 
-    pub(in crate::engine) fn retain(&mut self, mut g: Box<GraphCheckpoint>) {
+    /// True only if this completed probe became the owner of the
+    /// repair slot. Pending probes have independent storage.
+    pub(in crate::engine) fn retain(&mut self, mut g: Box<GraphCheckpoint>) -> bool {
         self.stamp(&mut g.progress);
         if g.progress.pending_probe() {
             // The dispatch loop stops creating proposals before capacity.
             debug_assert!(self.capacity());
             self.paused.push_back(g);
+            false
         } else if self
             .repair
             .as_ref()
             .is_none_or(|old| g.progress.agreement > old.progress.agreement)
         {
             self.repair = Some(g);
+            true
+        } else {
+            false
         }
     }
 
@@ -156,6 +163,19 @@ mod tests {
     }
 
     #[test]
+    fn only_the_winning_finished_probe_sets_the_cost_of_repair() {
+        let mut work = Frontier::default();
+        assert!(work.retain(graph(0.8, false)));
+        assert!(!work.retain(graph(0.9, true)));
+        assert!(!work.retain(graph(0.6, false)));
+        assert!(!work.retain(graph(0.8, false)));
+        assert!(work.retain(graph(0.9, false)));
+        assert!(work.next().unwrap().progress.pending_probe());
+        assert_eq!(work.next().unwrap().progress.agreement, Some(0.9));
+        assert!(work.next().is_none());
+    }
+
+    #[test]
     fn cross_root_handoff_preserves_an_unfinished_graph_until_a_verified_offer() {
         use crate::engine::{
             LatticeCheckpoint as Save, LatticeContinuation, LatticeImageKey, LatticeSlots,
@@ -187,13 +207,13 @@ mod tests {
                     run_confirmed: true,
                 };
                 LatticeContinuation {
-                    pose: ThreeFinderPose {
+                    seed: crate::scheduler::HypothesisKind::ThreeFinder(ThreeFinderPose {
                         tl: f,
                         tr: f,
                         bl: f,
                         avg_finder_px: 14.,
                         est_version: Version::new(1).unwrap(),
-                    },
+                    }),
                     checkpoint,
                     identity: LatticeImageKey::capture(
                         2.,

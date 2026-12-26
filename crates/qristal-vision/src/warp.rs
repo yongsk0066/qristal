@@ -64,8 +64,9 @@ impl Warp {
                 255.0
             }
         };
+        let mut batch = crate::scan::ScanBatch::linear(side);
         for (y, row) in self.output.chunks_exact_mut(side).enumerate() {
-            if y % 16 == 0 && budget.is_some_and(|b| !b.can_afford_us(200)) {
+            if batch.starts_stripe() && budget.is_some_and(|b| !b.can_afford_us(200)) {
                 return false;
             }
             let y = y as f64;
@@ -76,6 +77,17 @@ impl Warp {
                 let (u, v) = ((m[0] * x + ax) / den, (m[3] * x + ay) / den);
                 if !(u > -1.0 && u < w as f64 && v > -1.0 && v < h as f64) {
                     *out = 255;
+                    continue;
+                }
+                if u >= 0. && v >= 0. && u < (w - 1) as f64 && v < (h - 1) as f64 {
+                    let (ix, iy) = (u as usize, v as usize);
+                    let (dx, dy) = (u - ix as f64, v - iy as f64);
+                    let xy = iy * width + ix;
+                    let top = &gray[xy..xy + 2];
+                    let bottom = &gray[xy + width..xy + width + 2];
+                    let a = f64::from(top[0]) * (1. - dx) + f64::from(top[1]) * dx;
+                    let b = f64::from(bottom[0]) * (1. - dx) + f64::from(bottom[1]) * dx;
+                    *out = (a * (1. - dy) + b * dy).round() as u8;
                     continue;
                 }
                 let (ix, iy) = (u.floor() as isize, v.floor() as isize);
@@ -101,8 +113,8 @@ pub(crate) fn warp_perspective_into(
     WARP.with_borrow_mut(|w| {
         w.inverse = *inv;
         if w.render_slice(gray, width, height, side, Some(budget)) {
-            out.resize(side * side, 255);
-            out.copy_from_slice(&w.output[..side * side]);
+            // Publish only complete rasters. Reuse the old allocation as the next scratch.
+            std::mem::swap(out, &mut w.output);
             true
         } else {
             false
@@ -115,6 +127,46 @@ thread_local! { static WARP: RefCell<Warp> = RefCell::new(Warp::default()); }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn interior_and_border_match_one_scalar_sampling_rule() {
+        use qristal_hal::{BudgetPolicy, BudgetTracker, FixedClock};
+        let budget = BudgetTracker::new(&FixedClock(0), BudgetPolicy::realtime_42ms());
+        let mut out = vec![];
+        for (w, h, side) in [(1, 1, 3), (2, 7, 9), (83, 54, 92), (97, 108, 127)] {
+            let g: Vec<u8> = (0..w * h).map(|i| (i * 31 + i / 29) as u8).collect();
+            for m in [
+                [1., 0., -0.5, 0., 1., 0.25, 0., 0., 1.],
+                [0.89, 0.05, -0.1, -0.31, 1.2, 1., 0.001, -0.003, 1.],
+                [0.7, -0.04, 1.3, 0.2, 0.92, 0., 0.001, 0., 0.],
+            ] {
+                assert!(warp_perspective_into(&g, w, h, &m, side, &mut out, &budget));
+                assert_eq!(out.len(), side * side);
+                let at = |i: isize, j: isize| {
+                    if (i as usize) < w && (j as usize) < h {
+                        f64::from(g[j as usize * w + i as usize])
+                    } else {
+                        255.
+                    }
+                };
+                for (i, &v) in out.iter().enumerate() {
+                    let x = (i % side) as f64;
+                    let y = (i / side) as f64;
+                    let den = m[6] * x + (m[7] * y + m[8]);
+                    let u = (m[0] * x + (m[1] * y + m[2])) / den;
+                    let t = (m[3] * x + (m[4] * y + m[5])) / den;
+                    if !(u > -1. && t > -1. && u < w as f64 && t < h as f64) {
+                        assert_eq!(v, 255);
+                        continue;
+                    }
+                    let (a, b) = (u.floor() as isize, t.floor() as isize);
+                    let (dx, dy) = (u - a as f64, t - b as f64);
+                    let row = |j| at(a, j) * (1. - dx) + at(a + 1, j) * dx;
+                    assert_eq!(v, (row(b) * (1. - dy) + row(b + 1) * dy).round() as u8);
+                }
+            }
+        }
+    }
+
     #[test]
     fn out_of_frame_weights_are_white() {
         let mut warp = Warp::default();

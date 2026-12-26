@@ -1,6 +1,6 @@
 # Observation and address selection under a deadline
 
-This note describes the observation policy in qristal 0.5.0. Earlier experiments explain the choice of inputs. See the [benchmark report](BENCHMARKS.md) for the current end-to-end results. The scanner has one verifier. Multiple measurements can propose the integer address of a corner. A learned weight cannot certify that address, a codeword or a payload. The first benchmark with this architecture is described below. The previous baseline is documented in [Lattice transfer](LATTICE_TRANSFER.md).
+This note describes the observation policy in qristal 0.6.0. Earlier experiments explain the choice of inputs. See the [benchmark report](BENCHMARKS.md) for the current end-to-end results. The scanner has one verifier. Multiple measurements can propose the integer address of a corner. A learned weight cannot certify that address, a codeword or a payload. The first benchmark with this architecture is described below. The previous baseline is documented in [Lattice transfer](LATTICE_TRANSFER.md).
 
 ## What failed
 
@@ -123,6 +123,18 @@ The [baseline order](../crates/qristal-vision/src/lattice_transport/observation.
 | Remaining triples | R C M | R C D | R C D |
 
 The small compressed case is a deliberate domain compromise. The synthetic-only optimizer preferred C first in this group. This lost previously recovered phone frames in development. Preserving M first and testing only the remaining sequence also gives a transfer warning. On failed first views at 34 ms, leaving out each template family in turn preferred M C N in every fold and changed the number of additional hits from 4 to 16 out of 75 eligible trials. At 22 ms it preferred M N D and changed 0 to 6 out of 47. The executable using those sequences lost the same isolated recapture twice, going from 190 to 189 of 190. Group B, frame 31 required the detail view at 28.6–28.9 ms. The fixed policy retains the detail opportunity. Those four captures are development evidence.
+
+### Time for competing observations
+
+A queue entry carries its admission horizon. Let $t$ be elapsed engine time, $r$ the remaining search time and $p$ input preparation in microseconds. The 42 ms reference horizon is $h=\max(0,39{,}000-p)$. While $t<h$ and the entry has a nonzero admission horizon at most $h$, the competitive price uses $u=\min(r,h-t)$. Otherwise $u=r$. The physical clock already includes preparation. The reference horizon uses the same origin, so the reader charges this cost once. Proposed metric refits and their retries use this competitive window. An already promised scale keeps priority. Every verification still draws on the shared ledger.
+
+When a large footprint changes a first Native or Refined request to Compact, the reader remembers the original choice. Once the compact detector reports the 2,500-site limit, it may have dropped points in other regions. The reader checks the existing metric conflict test on the resulting graph. If more than one edge in six disagrees with the spanning tree, the fit and verification use a child deadline with $\max(p_{original},17{,}000-p_{Compact})$ µs held back. The current admission costs are 6,000 and 6,500 µs, respectively, so this leaves a nominal 10,500 µs for the displaced acquisition. The detector and graph have already consumed time when the reader makes this choice. If they overrun, the child can have no usable time. Applying the reservation on site count alone interrupted a successful read on a coherent graph during development.
+
+After two acquisitions and at least two graph attempts, a speculative third view competes with the [retained repair](../crates/qristal-vision/src/engine/transport/frontier.rs). A completed, unsuccessful probe can supply an estimate only if it made a read, recorded support of at least 0.70 and had at most one conflicting edge in six on a nonempty graph. Only the owner of the repair slot sets this estimate. Replacing that graph invalidates its cost. A metric refit on shared sites does not measure a fresh acquisition.
+
+Let $c$ be that probe's elapsed time and $a$ the new view's admission cost. If $u<3c+\max(a,c)$ the reader continues the retained graph before claiming the third view. The factor of three estimates address repair, surface fitting and the combined optical read and verification. The same rule applies to a new detector scale and to a change of anchors. An outstanding reservation or displaced first view takes precedence. The third view remains unobserved. A subsequent exposure needs a compatible registration and fresh optical measurements. There is no guarantee of reaching every unused view.
+
+These rules constrain specific choices. CPU scheduling, the cost of the last indivisible step, evaluation limits and other decisions inside a probe can still change outcomes. The [action clock](OBSERVATION_DESIGN.md#replay-one-trace) tests a particular cost table. It cannot certify a deadline for arbitrary hardware.
 
 ### Baseline address order
 

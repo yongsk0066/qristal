@@ -355,10 +355,18 @@ fn build_two_finder_seed_homography(
 
 #[inline]
 pub fn two_finder_axes(pose: &TwoFinderPose) -> ((f64, f64), (f64, f64)) {
-    let dx = pose.second.cx - pose.first.cx;
-    let dy = pose.second.cy - pose.first.cy;
+    pair_axes(&pose.first, &pose.second, pose.role)
+}
+
+fn pair_axes(
+    first: &FinderObs,
+    second: &FinderObs,
+    role: TwoFinderRole,
+) -> ((f64, f64), (f64, f64)) {
+    let dx = second.cx - first.cx;
+    let dy = second.cy - first.cy;
     let d = dx.hypot(dy).max(1e-6);
-    match pose.role {
+    match role {
         TwoFinderRole::TlTr => {
             let u = (dx / d, dy / d);
             (u, (-u.1, u.0))
@@ -420,6 +428,16 @@ pub(crate) fn two_center_similarity(pose: &TwoFinderPose) -> Option<PlanarHomogr
     )
 }
 
+/// The same loose separation and scale envelope is used for a two-ring
+/// pose and for requesting independent support for its missing third ring.
+pub(crate) fn plausible_finder_pair(a: &FinderObs, b: &FinderObs) -> bool {
+    let distance = (b.cx - a.cx).hypot(b.cy - a.cy);
+    let mean = 0.5 * (a.size + b.size);
+    a.size.max(b.size) <= a.size.min(b.size) * 2.9
+        && distance >= mean * 1.35
+        && distance <= mean * 30.
+}
+
 /// Radiometrically & projectively ranked `k = 2` two-finder pose generator (`V1..V40`).
 /// Replaces blind `V1..V15` unranked homography sweeps by:
 /// 1. Reading local Golay(18,6) (`V7..V40`) directly from surviving `TR` and/or `BL`, and
@@ -456,14 +474,11 @@ pub fn propose_two_finder_poses(
             if a.corners.is_none() && b.corners.is_none() {
                 continue;
             }
-            if a.size.max(b.size) > a.size.min(b.size) * 2.9 {
+            if !plausible_finder_pair(&a, &b) {
                 continue;
             }
             let dist = (b.cx - a.cx).hypot(b.cy - a.cy);
             let avg_s = 0.5 * (a.size + b.size);
-            if dist < avg_s * 1.35 || dist > avg_s * 30.0 {
-                continue;
-            }
             let mod_px = (avg_s / 7.0).max(1.1);
 
             // Calibrate dark-core vs white-separator reflectance on the 2 surviving finders
@@ -509,26 +524,7 @@ pub fn propose_two_finder_poses(
             ];
 
             for (f1, f2, role) in configs {
-                let dummy = TwoFinderPose {
-                    first: f1,
-                    second: f2,
-                    role,
-                    avg_finder_px: avg_s,
-                    est_version: Version(1),
-                    seed_hom: PlanarHomography {
-                        version: Version(1),
-                        geom: RectifiedGeom {
-                            output_size: 25,
-                            content_offset: 2.0,
-                            module_pitch: 1.0,
-                            qr_size: 21,
-                        },
-                        img_to_rect: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
-                        rect_to_img: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
-                        source_quad: [(0.0, 0.0); 4],
-                    },
-                };
-                let (u_dir, v_dir) = two_finder_axes(&dummy);
+                let (u_dir, v_dir) = pair_axes(&f1, &f2, role);
 
                 // Local Golay(18,6) version lock (`V7..V40`) on whichever of `TR` / `BL` survived!
                 let golay_opt = match role {
@@ -779,7 +775,11 @@ pub fn refine_two_finder_pose_in_camera_space(
         let Some(u2i) = compute_dlt_homography(&unit) else {
             return f64::NEG_INFINITY;
         };
-        let sc = score_projection_on_slice(gray, width, height, generation, &u2i, ws, 1);
+        let Some(sc) =
+            score_projection_on_slice(gray, (width, height), generation, &u2i, ws, 1, budget)
+        else {
+            return f64::NEG_INFINITY;
+        };
         sc[0] + sc[1]
     };
 

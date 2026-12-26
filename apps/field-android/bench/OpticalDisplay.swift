@@ -1,4 +1,4 @@
-// Compile with swiftc. Usage: optical-display plan.json intervals.jsonl
+// Compile with swiftc. Usage: optical-display plan.json intervals.jsonl [left|right]
 import AppKit
 import CoreImage
 import Foundation
@@ -8,6 +8,10 @@ struct Case: Decodable {
     let seconds: Double, hz: Double, amplitude: Double, trial: Int
 }
 let args = CommandLine.arguments
+let side = args.count == 4 ? args[3] : "left"
+guard (3...4).contains(args.count), ["left","right"].contains(side) else {
+    fatalError("usage: optical-display plan.json intervals.jsonl [left|right]")
+}
 let cases = try JSONDecoder().decode([Case].self, from: Data(contentsOf: URL(fileURLWithPath: args[1])))
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
@@ -20,7 +24,8 @@ window.level = .floating
 window.ignoresMouseEvents = true
 window.hasShadow = false
 window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-window.setFrameOrigin(NSPoint(x: display.minX + 0.24 * display.width - area.width / 2,
+let centerX = side == "right" ? 0.76 : 0.24
+window.setFrameOrigin(NSPoint(x: display.minX + centerX * display.width - area.width / 2,
                               y: display.minY + 0.51 * display.height - area.height / 2))
 let ci = CIContext()
 var images = [String: CGImage]()
@@ -84,7 +89,7 @@ var start = 0.0, wallStart = 0.0, draws = 0
         view.current = nil; view.needsDisplay = true; view.displayIfNeeded()
         let record: [String:Any] = ["id":c.id, "group":c.group, "trial":c.trial, "expected":(c.expected as Any?) ?? NSNull(),
             "hostStartMs":wallStart,"hostEndMs":Date().timeIntervalSince1970 * 1000,"amplitudePt":c.amplitude,"frequencyHz":c.hz,
-            "paintCalls":draws,"targetBoxPt":symbolSide,"screen":screen.localizedName]
+            "paintCalls":draws,"targetBoxPt":symbolSide,"screen":screen.localizedName,"side":side]
         let data = try! JSONSerialization.data(withJSONObject: record)
         output.write(data); output.write(Data([10]))
         boundary = now + 0.65

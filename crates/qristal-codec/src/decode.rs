@@ -19,9 +19,9 @@ use crate::gf_rs::{
     is_block_adaptive_rescue_feasible, RsBlockOutcome,
 };
 use crate::tables::{
-    character_count_bits, fixed_function_bit, format_copy2_coord, mask_bit, zigzag_data_coords,
-    BlockLayout, EcLevel, Version, ALPHANUMERIC_CHARS, FORMAT_COPY1_COORDS, FORMAT_INFO_MASK,
-    FORMAT_WORDS, VERSION_WORDS,
+    character_count_bits, format_copy2_coord, mask_bit, visit_finders, visit_fixed_function_bits,
+    zigzag_data_coords, BlockLayout, EcLevel, Version, ALPHANUMERIC_CHARS, FORMAT_COPY1_COORDS,
+    FORMAT_INFO_MASK, FORMAT_WORDS, VERSION_WORDS,
 };
 
 /// Signed module log-likelihood ratio grid (`LLR < 0.0` => dark `1`, `LLR > 0.0` => light `0`, `LLR == 0.0` => erasure).
@@ -82,17 +82,11 @@ impl SoftGrid {
         };
         let mut matches = 0usize;
         let mut total = 0usize;
-        for r in 0..self.size {
-            for c in 0..self.size {
-                if let Some(gt) = fixed_function_bit(ver, r, c) {
-                    total += 1;
-                    let l = self.llr[r * self.size + c];
-                    if l.abs() > erasure_band && u8::from(l < 0.0) == gt {
-                        matches += 1;
-                    }
-                }
-            }
-        }
+        visit_fixed_function_bits(ver, |r, c, gt| {
+            total += 1;
+            let l = self.llr[r * self.size + c];
+            matches += usize::from(l.abs() > erasure_band && u8::from(l < 0.) == gt);
+        });
         (matches, total)
     }
 
@@ -101,32 +95,15 @@ impl SoftGrid {
     /// Distinguishes genuine 3-finder QR poses (`>= 0.70..0.99` even under extreme barrel/cylinder/crease)
     /// from coin-flip random clutter/Moiré triangles (`~0.50`) in `< 2 us`!
     pub fn corner_finder_match_ratio(&self, erasure_band: f32) -> f64 {
-        let Some(ver) = Version::from_matrix_size(self.size) else {
-            return 0.0;
-        };
-        let n = self.size;
+        if Version::from_matrix_size(self.size).is_none() {
+            return 0.;
+        }
         let mut matches = 0usize;
-        let mut total = 0usize;
-        for (r0, c0) in [(0usize, 0usize), (0, n - 8), (n - 8, 0)] {
-            for dr in 0..8usize {
-                let r = r0 + dr;
-                for dc in 0..8usize {
-                    let c = c0 + dc;
-                    if let Some(gt) = fixed_function_bit(ver, r, c) {
-                        total += 1;
-                        let l = self.llr[r * n + c];
-                        if l.abs() > erasure_band && u8::from(l < 0.0) == gt {
-                            matches += 1;
-                        }
-                    }
-                }
-            }
-        }
-        if total == 0 {
-            0.0
-        } else {
-            (matches as f64) / (total as f64)
-        }
+        visit_finders(self.size, |r, c, gt| {
+            let l = self.llr[r * self.size + c];
+            matches += usize::from(l.abs() > erasure_band && u8::from(l < 0.) == gt);
+        });
+        (matches as f64) / (3. * 8. * 8.)
     }
 }
 
@@ -176,50 +153,47 @@ fn rank_soft_format_candidates_oriented(grid: &SoftGrid, transposed: bool) -> Ve
         }
     }
 
-    let mut cands: Vec<DecodedFormat> = Vec::with_capacity(32);
-    for idx in 0..32usize {
-        let masked_word = FORMAT_WORDS[idx] ^ FORMAT_INFO_MASK;
+    // The two Hamming balls are tested before any soft scoring. Each
+    // copy's erasures are independent of the candidate word. At distance
+    // seven, at most one word per copy can satisfy 2e + s <= 6.
+    let pack = |copy: &[f32; 15]| {
+        let mut dark = 0u16;
+        let mut erased = 0u16;
+        for &v in copy {
+            dark = (dark << 1) | u16::from(v < 0.);
+            erased = (erased << 1) | u16::from(v.abs() <= 0.05);
+        }
+        (dark, erased)
+    };
+    let (a, ea) = pack(&l1);
+    let (b, eb) = pack(&l2);
+    let mut cands = Vec::new();
+    for &word in &FORMAT_WORDS {
+        let masked_word = word ^ FORMAT_INFO_MASK;
+        let err_1 = ((a ^ masked_word) & !ea).count_ones();
+        let err_2 = ((b ^ masked_word) & !eb).count_ones();
+        if 2 * err_1 + ea.count_ones() > 6 && 2 * err_2 + eb.count_ones() > 6 {
+            continue;
+        }
         let mut sc_joint = 0.0_f32;
         let mut sc_1 = 0.0_f32;
         let mut sc_2 = 0.0_f32;
-        let mut err_1 = 0u8;
-        let mut err_2 = 0u8;
-        let mut er_1 = 0u8;
-        let mut er_2 = 0u8;
-
         for bit_i in 0..15 {
             let want_one = ((masked_word >> (14 - bit_i)) & 1) != 0;
             let sign = if want_one { -1.0_f32 } else { 1.0_f32 };
             sc_1 += sign * l1[bit_i];
             sc_2 += sign * l2[bit_i];
             sc_joint += sign * (l1[bit_i] + l2[bit_i]);
-
-            if l1[bit_i].abs() <= 0.05 {
-                er_1 += 1;
-            } else if (l1[bit_i] < 0.0) != want_one {
-                err_1 += 1;
-            }
-            if l2[bit_i].abs() <= 0.05 {
-                er_2 += 1;
-            } else if (l2[bit_i] < 0.0) != want_one {
-                err_2 += 1;
-            }
         }
-
-        // ISO/IEC 18004 §7.9.2 BCH(15,5) (`d_min = 7`): strict bounded-distance uniqueness `2*errors + erasures <= 6`
-        let valid_1 = err_1 <= 3 && 2 * err_1 + er_1 <= 6;
-        let valid_2 = err_2 <= 3 && 2 * err_2 + er_2 <= 6;
         let best_score = sc_joint.max(sc_1 * 1.45).max(sc_2 * 1.45);
-        let min_err = err_1.min(err_2);
-        if valid_1 || valid_2 {
-            let data = (FORMAT_WORDS[idx] >> 10) as u8;
-            cands.push(DecodedFormat {
-                ec_level: EcLevel::from_format_bits(data >> 3),
-                mask: data & 0b111,
-                hamming_errors: min_err,
-                score: best_score,
-            });
-        }
+        let min_err = err_1.min(err_2) as u8;
+        let data = (word >> 10) as u8;
+        cands.push(DecodedFormat {
+            ec_level: EcLevel::from_format_bits(data >> 3),
+            mask: data & 0b111,
+            hamming_errors: min_err,
+            score: best_score,
+        });
     }
 
     cands.sort_by(|a, b| b.score.total_cmp(&a.score));
@@ -727,6 +701,77 @@ pub fn decode_soft_grid_with_budget(
     None
 }
 
+/// Gather exactly one block before its bounded-distance test. A rejected
+/// format has no use for the remaining blocks. Only pending optical
+/// rescues need to retain the original hard symbols and signed samples.
+#[derive(Default)]
+struct BlockSamples {
+    bytes: Vec<u8>,
+    llr: Vec<f32>,
+}
+
+#[derive(Default)]
+struct BlockReader {
+    samples: BlockSamples,
+    erased: Vec<u8>,
+    reliability: Vec<f32>,
+    weak: Vec<u8>,
+}
+
+impl BlockReader {
+    fn gather(
+        &mut self,
+        grid: &SoftGrid,
+        coords: &[(u8, u8)],
+        mask: u8,
+        symbols: impl ExactSizeIterator<Item = usize>,
+    ) {
+        let count = symbols.len();
+        self.samples.bytes.resize(count, 0);
+        self.samples.llr.resize(count * 8, 0.);
+        self.erased.resize(count, 0);
+        self.reliability.resize(count, 0.);
+        self.weak.resize(count, 0);
+        for (i, pos) in symbols.enumerate() {
+            let mut value = 0;
+            let mut min_abs = f32::INFINITY;
+            let mut sum_abs = 0.;
+            // After abs(), unsigned bits have f32::total_cmp order, even for
+            // infinities and NaNs. Strict comparison retains bit order on ties.
+            let (mut first, mut second) = ((u32::MAX, 0), (u32::MAX, 0));
+            for (b, &(row, col)) in coords[pos * 8..pos * 8 + 8].iter().enumerate() {
+                let (r, c) = (row as usize, col as usize);
+                let raw = grid.llr[r * grid.size + c];
+                let sample = if mask_bit(mask, r, c) { -raw } else { raw };
+                self.samples.llr[i * 8 + b] = sample;
+                let bit = 1 << (7 - b);
+                if sample < 0. {
+                    value |= bit;
+                }
+                let a = sample.abs();
+                min_abs = min_abs.min(a);
+                sum_abs += a;
+                let item = (a.to_bits(), bit);
+                if item.0 < first.0 {
+                    second = first;
+                    first = item;
+                } else if item.0 < second.0 {
+                    second = item;
+                }
+            }
+            self.samples.bytes[i] = value;
+            self.erased[i] = u8::from(min_abs <= 0.04);
+            self.reliability[i] = ((0.65 * min_abs + 0.35 * (sum_abs * 0.125)) / 4.5).clamp(0., 1.);
+            self.weak[i] = first.1
+                | if f32::from_bits(second.0) < 2.2 {
+                    second.1
+                } else {
+                    0
+                };
+        }
+    }
+}
+
 fn decode_soft_grid_single_orientation(
     ctx: &ModuleOpticalContext<'_>,
     allow_osd: bool,
@@ -734,7 +779,6 @@ fn decode_soft_grid_single_orientation(
 ) -> Option<DecodedQrPayload> {
     let grid = ctx.base_grid;
     let version = Version::from_matrix_size(grid.size)?;
-    let size = grid.size;
 
     // For V7..=V40, verify Golay(18,6) version header does not strongly contradict `version`!
     if version.0 >= 7 {
@@ -757,6 +801,7 @@ fn decode_soft_grid_single_orientation(
     }
 
     let top_fmt_errs = format_cands[0].hamming_errors;
+    let mut block = BlockReader::default();
     for (fmt_idx, fmt) in format_cands.into_iter().enumerate() {
         if budget.is_some_and(|b| !b.has_time_budget()) {
             return None;
@@ -766,115 +811,15 @@ fn decode_soft_grid_single_orientation(
             && fmt.hamming_errors <= 3
             && (fmt_idx == 0 || (fmt_idx == 1 && top_fmt_errs >= 2));
         let layout = BlockLayout::for_version(version, fmt.ec_level);
-        let mut cw_bytes = vec![0u8; layout.total_codewords];
-        let mut cw_erasures = vec![0u8; layout.total_codewords];
-        let mut cw_rel = vec![0.0_f32; layout.total_codewords];
-        let mut cw_weak_mask = vec![0u8; layout.total_codewords];
-        let mut cw_bit_llrs = vec![0.0_f32; layout.total_codewords * 8];
-
-        for sym_idx in 0..layout.total_codewords {
-            let mut byte_val = 0u8;
-            let mut min_abs = f32::INFINITY;
-            let mut sum_abs = 0.0_f32;
-            let mut has_erasure = false;
-            let mut bit_abs = [(0.0_f32, 0u8); 8];
-
-            for b in 0..8 {
-                let (r_u8, c_u8) = coords[sym_idx * 8 + b];
-                let r = usize::from(r_u8);
-                let c = usize::from(c_u8);
-                let raw_l = grid.llr[r * size + c];
-                // Unmask signed LLR: flipping bit `0 <-> 1` negates LLR (`dark < 0`, `light > 0`)!
-                let unmasked_l = if mask_bit(fmt.mask, r, c) {
-                    -raw_l
-                } else {
-                    raw_l
-                };
-                cw_bit_llrs[sym_idx * 8 + b] = unmasked_l;
-                let a = unmasked_l.abs();
-                if a <= 0.04 {
-                    has_erasure = true;
-                }
-                if unmasked_l < 0.0 {
-                    byte_val |= 1u8 << (7 - b);
-                }
-                min_abs = min_abs.min(a);
-                sum_abs += a;
-                bit_abs[b] = (a, (7 - b) as u8);
-            }
-
-            cw_bytes[sym_idx] = byte_val;
-            cw_erasures[sym_idx] = u8::from(has_erasure);
-            // Reliability normalized to `[0.0, 1.0]` (`min_abs` dominates single-bit glint vulnerability)
-            cw_rel[sym_idx] = ((0.65 * min_abs + 0.35 * (sum_abs * 0.125)) / 4.5).clamp(0.0, 1.0);
-
-            bit_abs.sort_by(|x, y| x.0.total_cmp(&y.0));
-            let mut wmask = 1u8 << bit_abs[0].1;
-            if bit_abs[1].0 < 2.2 {
-                wmask |= 1u8 << bit_abs[1].1;
-            }
-            cw_weak_mask[sym_idx] = wmask;
-        }
-
-        // Deinterleave interleaved QR stream into `layout.total_blocks` blocks (`ISO/IEC 18004 §8.6`)
         let num_blocks = layout.total_blocks;
-        let max_data_len = layout
-            .group2
-            .map_or(layout.group1.data_count, |g2| g2.data_count);
         let ec_len = layout.ec_per_block;
-
-        let mut block_bufs: Vec<Vec<u8>> = (0..num_blocks)
-            .map(|bi| vec![0u8; layout.block_spec(bi).1])
-            .collect();
-        let mut block_er: Vec<Vec<u8>> = (0..num_blocks)
-            .map(|bi| vec![0u8; layout.block_spec(bi).1])
-            .collect();
-        let mut block_rel: Vec<Vec<f32>> = (0..num_blocks)
-            .map(|bi| vec![1.0_f32; layout.block_spec(bi).1])
-            .collect();
-        let mut block_wm: Vec<Vec<u8>> = (0..num_blocks)
-            .map(|bi| vec![0u8; layout.block_spec(bi).1])
-            .collect();
-        let mut block_bllr: Vec<Vec<f32>> = (0..num_blocks)
-            .map(|bi| vec![0.0_f32; layout.block_spec(bi).1 * 8])
-            .collect();
-
-        let mut stream_pos = 0usize;
-        for col in 0..max_data_len {
-            for bi in 0..num_blocks {
-                let (d_cnt, _) = layout.block_spec(bi);
-                if col < d_cnt {
-                    block_bufs[bi][col] = cw_bytes[stream_pos];
-                    block_er[bi][col] = cw_erasures[stream_pos];
-                    block_rel[bi][col] = cw_rel[stream_pos];
-                    block_wm[bi][col] = cw_weak_mask[stream_pos];
-                    block_bllr[bi][(col * 8)..((col + 1) * 8)]
-                        .copy_from_slice(&cw_bit_llrs[(stream_pos * 8)..((stream_pos + 1) * 8)]);
-                    stream_pos += 1;
-                }
-            }
-        }
-        for col in 0..ec_len {
-            for bi in 0..num_blocks {
-                let (d_cnt, _) = layout.block_spec(bi);
-                let dst_col = d_cnt + col;
-                block_bufs[bi][dst_col] = cw_bytes[stream_pos];
-                block_er[bi][dst_col] = cw_erasures[stream_pos];
-                block_rel[bi][dst_col] = cw_rel[stream_pos];
-                block_wm[bi][dst_col] = cw_weak_mask[stream_pos];
-                block_bllr[bi][(dst_col * 8)..((dst_col + 1) * 8)]
-                    .copy_from_slice(&cw_bit_llrs[(stream_pos * 8)..((stream_pos + 1) * 8)]);
-                stream_pos += 1;
-            }
-        }
-
         let use_2d_psf_first = fmt_allow_osd && fmt.hamming_errors <= 1 && ctx.has_optical_psf();
 
         // Stage A (`0` VerificationLedger burn): run deterministic bounded-distance recovery across
         // ALL blocks first, aborting immediately on any unfeasible block without spending ledger mass!
         let mut all_blocks_ok = true;
         let mut block_outcomes: Vec<Option<RsBlockOutcome>> = vec![None; num_blocks];
-        let mut pending_blocks: Vec<usize> = Vec::new();
+        let mut pending_blocks = Vec::new();
         let mut holdout_rv_bits = 0usize;
 
         for bi in 0..num_blocks {
@@ -882,13 +827,14 @@ fn decode_soft_grid_single_orientation(
                 return None;
             }
             let (_, tot_cnt) = layout.block_spec(bi);
+            block.gather(grid, &coords, fmt.mask, layout.stream_indices(bi));
             if let Some(out) = decode_rs_block_bounded_distance(
-                &block_bufs[bi],
+                &block.samples.bytes,
                 ec_len,
-                &block_er[bi],
-                &block_rel[bi],
-                &block_wm[bi],
-                &block_bllr[bi],
+                &block.erased,
+                &block.reliability,
+                &block.weak,
+                &block.samples.llr,
                 fmt_allow_osd,
             ) {
                 if out.method == "zero-syndrome" {
@@ -901,7 +847,7 @@ fn decode_soft_grid_single_orientation(
                 || !is_block_adaptive_rescue_feasible(
                     tot_cnt,
                     ec_len,
-                    &block_bllr[bi],
+                    &block.samples.llr,
                     fmt_allow_osd,
                     use_2d_psf_first,
                 )
@@ -909,7 +855,7 @@ fn decode_soft_grid_single_orientation(
                 all_blocks_ok = false;
                 break;
             } else {
-                pending_blocks.push(bi);
+                pending_blocks.push((bi, core::mem::take(&mut block.samples)));
             }
         }
 
@@ -919,8 +865,7 @@ fn decode_soft_grid_single_orientation(
 
         // Stage B: Only reached when EVERY block either succeeded in Stage A or passed the O(1)
         // algebraic feasibility pre-gate (`0` premature ledger burn on misaligned multi-block poses!).
-        let mut block_stream_map: Option<Vec<Vec<usize>>> = None;
-        for &bi in &pending_blocks {
+        for (bi, samples) in pending_blocks {
             if budget.is_some_and(|b| !b.has_time_budget()) {
                 return None;
             }
@@ -928,37 +873,15 @@ fn decode_soft_grid_single_orientation(
             let mut outcome: Option<RsBlockOutcome> = None;
 
             if use_2d_psf_first {
-                let bmap = block_stream_map.get_or_insert_with(|| {
-                    let mut m: Vec<Vec<usize>> = (0..num_blocks)
-                        .map(|k| vec![0usize; layout.block_spec(k).1])
-                        .collect();
-                    let mut sp = 0usize;
-                    for col in 0..max_data_len {
-                        for k in 0..num_blocks {
-                            if col < layout.block_spec(k).0 {
-                                m[k][col] = sp;
-                                sp += 1;
-                            }
-                        }
-                    }
-                    for col in 0..ec_len {
-                        for k in 0..num_blocks {
-                            let dc = layout.block_spec(k).0;
-                            m[k][dc + col] = sp;
-                            sp += 1;
-                        }
-                    }
-                    m
-                });
                 let mut bit_coords = Vec::with_capacity(tot_cnt * 8);
-                for &sp_idx in &bmap[bi] {
+                for sp_idx in layout.stream_indices(bi) {
                     bit_coords.extend_from_slice(&coords[(sp_idx * 8)..((sp_idx + 1) * 8)]);
                 }
                 let mut walsh_corr = vec![0u8; tot_cnt];
                 if try_rs_walsh_quotient_optical_block_certified(
-                    &block_bufs[bi],
+                    &samples.bytes,
                     ec_len,
-                    &block_bllr[bi],
+                    &samples.llr,
                     &bit_coords,
                     fmt.mask,
                     holdout_rv_bits,
@@ -967,7 +890,8 @@ fn decode_soft_grid_single_orientation(
                 )
                 .is_some()
                 {
-                    let fixed = block_bufs[bi]
+                    let fixed = samples
+                        .bytes
                         .iter()
                         .zip(walsh_corr.iter())
                         .filter(|&(a, b)| a != b)
@@ -985,9 +909,9 @@ fn decode_soft_grid_single_orientation(
                     return None;
                 }
                 outcome = decode_rs_block_adaptive_rescue_with_holdout(
-                    &block_bufs[bi],
+                    &samples.bytes,
                     ec_len,
-                    &block_bllr[bi],
+                    &samples.llr,
                     fmt_allow_osd,
                     holdout_rv_bits,
                     ctx.ledger,
@@ -1012,6 +936,179 @@ fn decode_soft_grid_single_orientation(
     }
 
     None
+}
+
+#[cfg(test)]
+mod format_tests {
+    use super::*;
+
+    #[test]
+    fn local_reads_preserve_short_long_and_parity_positions() {
+        for version in 1..=40 {
+            for ec in EcLevel::ALL {
+                let layout = BlockLayout::for_version(Version(version), ec);
+                let mut inverse = Vec::new();
+                // Column-major encoder order, independent of the decoder map.
+                for col in 0..=layout.group1.data_count {
+                    for bi in 0..layout.total_blocks {
+                        if col < layout.block_spec(bi).0 {
+                            inverse.push((bi, col));
+                        }
+                    }
+                }
+                for col in 0..layout.ec_per_block {
+                    for bi in 0..layout.total_blocks {
+                        inverse.push((bi, layout.block_spec(bi).0 + col));
+                    }
+                }
+                assert_eq!(inverse.len(), layout.total_codewords);
+                for b in 0..layout.total_blocks {
+                    let order = layout.stream_indices(b);
+                    assert_eq!(order.len(), layout.block_spec(b).1);
+                    for (col, id) in order.enumerate() {
+                        assert_eq!(inverse[id], (b, col));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn block_reader_preserves_signed_samples_ties_and_erasure_boundaries() {
+        let mut reader = BlockReader::default();
+        let samples = [
+            -0.,
+            0.,
+            -0.04,
+            0.04001,
+            2.199,
+            -2.2,
+            3.,
+            -3.,
+            3.,
+            f32::INFINITY,
+            f32::NAN,
+        ];
+        for ver in [1, 5, 10, 40] {
+            let version = Version(ver);
+            let n = 17 + 4 * usize::from(ver);
+            let grid = SoftGrid::new(
+                n,
+                (0..n * n)
+                    .map(|j| samples[(j * 3 + j / 7) % samples.len()])
+                    .collect(),
+            )
+            .unwrap();
+            let coords = zigzag_data_coords(version);
+            for mask in 0..=7 {
+                let layout = BlockLayout::for_version(version, EcLevel::ALL[mask as usize % 4]);
+                for bi in 0..layout.total_blocks {
+                    reader.gather(&grid, &coords, mask, layout.stream_indices(bi));
+                    let mut expected = vec![];
+                    for (col, k) in layout.stream_indices(bi).enumerate() {
+                        let mut pairs = vec![];
+                        let (mut low, mut sum, mut byte, mut missing) =
+                            (f32::INFINITY, 0., 0, false);
+                        for b in 0..8 {
+                            let (row, col) = coords[8 * k + b];
+                            let (r, c) = (row as usize, col as usize);
+                            let raw = grid.llr[r * n + c];
+                            let v = if mask_bit(mask, r, c) { -raw } else { raw };
+                            expected.push(v.to_bits());
+                            if v < 0. {
+                                byte |= 1 << (7 - b);
+                            }
+                            let a = v.abs();
+                            low = low.min(a);
+                            sum += a;
+                            missing |= a <= 0.04;
+                            pairs.push((a, 1 << (7 - b)));
+                        }
+                        pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+                        let weak = pairs[0].1 | if pairs[1].0 < 2.2 { pairs[1].1 } else { 0 };
+                        let rel = ((0.65 * low + 0.35 * (sum * 0.125)) / 4.5).clamp(0., 1.);
+                        assert_eq!(reader.samples.bytes[col], byte);
+                        assert_eq!(reader.erased[col], u8::from(missing));
+                        assert_eq!(reader.weak[col], weak);
+                        let got = reader.reliability[col];
+                        assert!(got.to_bits() == rel.to_bits() || got.is_nan() && rel.is_nan());
+                    }
+                    assert_eq!(
+                        reader
+                            .samples
+                            .llr
+                            .iter()
+                            .map(|v| v.to_bits())
+                            .collect::<Vec<_>>(),
+                        expected
+                    );
+                }
+            }
+        }
+    }
+
+    // Scalar reference: score every word first, reject on the optical
+    // errors/erasures test second. Check both choices of copy and orientation.
+    fn reference(a: &[f32; 15], b: &[f32; 15]) -> Vec<DecodedFormat> {
+        let mut out = Vec::new();
+        for word in FORMAT_WORDS {
+            let mut erased = [0; 2];
+            let mut errors = [0u8; 2];
+            let mut scores = [0f32; 3];
+            for i in 0..15 {
+                let dark = (word ^ FORMAT_INFO_MASK) & (1 << (14 - i)) != 0;
+                let s = if dark { -1. } else { 1. };
+                for (k, v) in [a[i], b[i]].into_iter().enumerate() {
+                    scores[k] += s * v;
+                    if v.abs() <= 0.05 {
+                        erased[k] += 1;
+                    } else if (v < 0.) != dark {
+                        errors[k] += 1;
+                    }
+                }
+                scores[2] += s * (a[i] + b[i]);
+            }
+            if (0..2).any(|k| 2 * errors[k] + erased[k] <= 6) {
+                let data = (word >> 10) as u8;
+                out.push(DecodedFormat {
+                    ec_level: EcLevel::from_format_bits(data >> 3),
+                    mask: data & 7,
+                    hamming_errors: errors[0].min(errors[1]),
+                    score: scores[2].max(scores[0] * 1.45).max(scores[1] * 1.45),
+                });
+            }
+        }
+        out.sort_by(|a, b| b.score.total_cmp(&a.score));
+        out
+    }
+
+    #[test]
+    fn packed_gate_preserves_format_distances_scores_and_ties() {
+        let n = 25;
+        let mut grid = SoftGrid::new(n, alloc::vec![0.; n*n]).unwrap();
+        for mask in 0..32768_u32 {
+            let mut a = [0.; 15];
+            let mut b = [0.; 15];
+            let transpose = mask & 1 != 0;
+            let mut put = |(r, c), v| {
+                grid.llr[if transpose { c * n + r } else { r * n + c }] = v;
+            };
+            for (i, &coord) in FORMAT_COPY1_COORDS.iter().enumerate() {
+                a[i] = if mask >> i & 1 == 0 { 6. } else { -6. };
+                let k = (mask.wrapping_mul(0x9e3779b9).rotate_left(3 * i as u32) & 15) as usize;
+                b[i] = [
+                    -0.05, 0.05, 0., -0., -0.051, 0.051, -1., 1., 3., -3., 7.5, -7.5, 15., -15.,
+                    6., -6.,
+                ][k];
+                put(coord, a[i]);
+                put(format_copy2_coord(n, i), b[i]);
+            }
+            let expected = reference(&a, &b);
+            let actual = rank_soft_format_candidates_oriented(&grid, transpose);
+            assert_eq!(actual, expected);
+            assert!(actual.len() <= 2);
+        }
+    }
 }
 
 #[cfg(all(test, feature = "encode"))]

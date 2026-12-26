@@ -13,6 +13,17 @@
 
 pub mod json;
 
+/// Use the same build profile for timed streams and direct Gray8 replay.
+pub fn configured_reader(policy: qristal_vision::LatticePolicy) -> qristal_vision::VisionEngine {
+    #[cfg(feature = "rail-observation")]
+    return qristal_vision::VisionEngine::with_observation_plan(
+        policy,
+        qristal_vision::ObservationPlan::AFTER_MOTION,
+    );
+    #[cfg(not(feature = "rail-observation"))]
+    qristal_vision::VisionEngine::with_lattice_policy(policy)
+}
+
 use std::collections::BTreeMap;
 
 use json::JsonValue;

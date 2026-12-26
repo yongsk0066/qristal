@@ -85,25 +85,15 @@ impl ThresholdGrid {
         self.binarize::<true>(gray, width, tile, binary, threshold, budget)
     }
 
-    pub(super) fn binary_only(
-        &mut self,
-        gray: &[u8],
-        width: usize,
-        tile: usize,
-        binary: &mut [u8],
-    ) {
-        self.binarize::<false>(gray, width, tile, binary, &mut [], None);
-    }
-
     pub(super) fn binary_until(
         &mut self,
         gray: &[u8],
         width: usize,
         tile: usize,
         binary: &mut [u8],
-        budget: &BudgetTracker<'_>,
+        budget: Option<&BudgetTracker<'_>>,
     ) -> bool {
-        self.binarize::<false>(gray, width, tile, binary, &mut [], Some(budget))
+        self.binarize::<false>(gray, width, tile, binary, &mut [], budget)
     }
 
     fn binarize<const SAVE: bool>(
@@ -309,7 +299,7 @@ mod tests {
                     .zip(steps)
                     .all(|(a, b)| a.to_bits() == b.to_bits()));
                 out.fill(123);
-                grid.binary_only(&gray, w, tile, &mut out);
+                assert!(grid.binary_until(&gray, w, tile, &mut out, None));
                 assert_eq!(out, target);
             }
         }
@@ -336,7 +326,7 @@ mod tests {
             policy.deadline_us = time;
             let budget = BudgetTracker::new(&clock, policy);
             assert!(!grid.apply_until(&gray, 128, 8, &mut out, &mut cuts, Some(&budget)));
-            assert!(!grid.binary_until(&gray, 128, 8, &mut out, &budget));
+            assert!(!grid.binary_until(&gray, 128, 8, &mut out, Some(&budget)));
             grid.apply(&gray, 128, 8, &mut out, &mut cuts);
             assert_eq!(out, target);
             assert_eq!(cuts, steps);

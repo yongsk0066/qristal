@@ -5,7 +5,7 @@
 //! at each radius are replaced by measured B. This is regularisation,
 //! not exact inversion at the zeros of the motion transfer function.
 //! No restored pixel is independent evidence in addition to its source.
-use super::{fft2d_in_place, SpectralCepstrumState};
+use super::{fft2d_until, SpectralCepstrumState};
 use qristal_hal::BudgetTracker;
 
 pub(crate) const SIDE: usize = 128;
@@ -32,6 +32,7 @@ impl SpectralCepstrumState {
         gray: &[u8],
         (w, h): (usize, usize),
         [cx, cy]: [usize; 2],
+        budget: Option<&BudgetTracker<'_>>,
     ) -> Option<Exposure> {
         if w < SIDE || h < SIDE || w.checked_mul(h)? != gray.len() {
             return None;
@@ -60,26 +61,28 @@ impl SpectralCepstrumState {
             return None;
         }
         self.im[..total].fill(0.);
-        fft2d_in_place(
+        fft2d_until(
             &mut self.re,
             &mut self.im,
             &mut self.scratch_re,
             &mut self.scratch_im,
             SIDE,
             false,
-        );
+            budget,
+        )?;
         for k in 0..total {
             self.re[k] = (1. + self.re[k] * self.re[k] + self.im[k] * self.im[k]).ln();
             self.im[k] = 0.;
         }
-        fft2d_in_place(
+        fft2d_until(
             &mut self.re,
             &mut self.im,
             &mut self.scratch_re,
             &mut self.scratch_im,
             SIDE,
             true,
-        );
+            budget,
+        )?;
         let at =
             |x: i32, y: i32| -self.re[(y as usize & (SIDE - 1)) * SIDE + (x as usize & (SIDE - 1))];
         // The highest peak can be the pitch of a sharp grid in one
@@ -425,9 +428,13 @@ mod tests {
         assert!(exposure([f64::NAN, 5.]).stencil().is_none());
         assert!(exposure([25., 0.]).stencil().is_none());
         let mut state = SpectralCepstrumState::default();
-        assert!(state.exposure(&src[..30], (w, h), [0, 0]).is_none());
-        assert!(state.exposure(&src, (usize::MAX, 129), [0, 0]).is_none());
-        assert!(state.exposure(&vec![128; w * h], (w, h), [w, h]).is_none());
+        assert!(state.exposure(&src[..30], (w, h), [0, 0], None).is_none());
+        assert!(state
+            .exposure(&src, (usize::MAX, 129), [0, 0], None)
+            .is_none());
+        assert!(state
+            .exposure(&vec![128; w * h], (w, h), [w, h], None)
+            .is_none());
     }
 
     #[test]
@@ -448,7 +455,7 @@ mod tests {
                     .sum();
                 *v = ((sum + length / 2) / length) as u8;
             }
-            let report = state.exposure(&blur, (w, h), [w / 2, h / 2]).unwrap();
+            let report = state.exposure(&blur, (w, h), [w / 2, h / 2], None).unwrap();
             let x = report.motion[0].abs();
             let y = report.motion[1].abs();
             let d = length as f64;

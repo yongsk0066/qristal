@@ -14,7 +14,7 @@ impl Inverted {
         budget: &BudgetTracker<'_>,
     ) -> Vec<FinderObs> {
         PYRAMID.with_borrow_mut(|pyr| {
-            if !pyr.ensure_raw_octaves(gray, width, height, gen)
+            if !pyr.ensure_raw_octaves_until(gray, width, height, gen, Some(budget))
                 || pyr.half_w < 16
                 || pyr.half_h < 16
                 || pyr.raw_bin_half.len() != pyr.half_w * pyr.half_h

@@ -1,7 +1,9 @@
 //! Evaluate a conditional rollout leaf. The tree consumes only the pose
 //! and measured prefix. Its frequencies concern the training continuation
 //! and must never be treated as correctness evidence for decoded bytes.
-use super::{LatticePolicy, LatticeTransportState, Plan, ThreeFinderPose, View, VIEWS};
+use super::{
+    LatticePolicy, LatticeTransportState, Plan, ThreeFinderPose, View, TWO_VIEWS_US, VIEWS,
+};
 use qristal_trace::{DecisionEstimate, DecisionRecord};
 
 #[path = "trained_decisions.rs"]
@@ -151,8 +153,12 @@ fn graph_features(view: View, g: &LatticeTransportState, record: &DecisionRecord
     .map(|v| v as f32)
 }
 
+fn disputed(conflicts: usize, edges: usize) -> bool {
+    conflicts.saturating_mul(6) > edges
+}
+
 pub(crate) fn metric_supported(g: &LatticeTransportState, r: &DecisionRecord) -> bool {
-    g.tree_conflicts * 6 > g.edges.len() && r.support.unwrap_or(-1.) >= 0.65
+    disputed(g.tree_conflicts, g.edges.len()) && r.support.unwrap_or(-1.) >= 0.65
 }
 pub(crate) fn metric_first(g: &LatticeTransportState, r: &DecisionRecord, time: u64) -> bool {
     let reserve = 2400 + 3 * g.pts.len() as u64;
@@ -227,6 +233,37 @@ pub(crate) struct History {
     prefix: [f32; 29],
 }
 
+// The existing two-view gate pays for a compact detector and a chance
+// to read the original scale. Its split is an estimate, not a WCET.
+pub(crate) struct Acquisition {
+    pub(crate) view: View,
+    original: Option<View>,
+}
+
+impl Acquisition {
+    fn select(preferred: View, prefix: &[f32; 29], time: u64) -> Self {
+        let view = conditioned_view(preferred, prefix, time);
+        let original = (prefix[18] == 0. && view == View::Compact && preferred.target().is_none())
+            .then_some(preferred);
+        Self { view, original }
+    }
+
+    /// A capped detector may have discarded entire regions. Give the
+    /// independent unscaled sample a turn before any more repair.
+    pub(crate) fn backup(
+        &self,
+        sites: usize,
+        conflicts: usize,
+        edges: usize,
+    ) -> Option<(View, u64)> {
+        let original = self.original?;
+        (sites >= super::super::MAX_SITES && disputed(conflicts, edges)).then(|| {
+            let reserve = TWO_VIEWS_US.saturating_sub(self.view.admission_us());
+            (original, reserve.max(original.admission_us()))
+        })
+    }
+}
+
 impl History {
     pub(crate) fn new(pose: &ThreeFinderPose, _width: usize, _height: usize) -> Self {
         let [a, b, c] = [pose.tl, pose.tr, pose.bl];
@@ -275,13 +312,17 @@ impl History {
         Self { prefix }
     }
 
-    pub(crate) fn acquisition(&mut self, time: u64, record: &mut DecisionRecord) -> Option<View> {
+    pub(crate) fn acquisition(
+        &mut self,
+        time: u64,
+        record: &mut DecisionRecord,
+    ) -> Option<Acquisition> {
         self.prefix[17] = time.min(39_000) as f32;
         let v = infer(&trained::OPEN, &self.prefix)?;
         record.acquisition = Some(v.forecast);
         let preferred = VIEWS.get(v.index).copied()?;
         record.requested = preferred.name();
-        Some(conditioned_view(preferred, &self.prefix, time))
+        Some(Acquisition::select(preferred, &self.prefix, time))
     }
 
     pub(crate) fn addresses(
@@ -332,7 +373,7 @@ fn conditioned_view(view: View, x: &[f32; 29], time: u64) -> View {
         && x[24] > 1. / 6.
         && x[25] >= 0.
         && x[25] < 0.65
-        && time >= 17_000
+        && time >= TWO_VIEWS_US
         && x[19 + View::Medium.index()] > 0.
     {
         return View::Detail;
@@ -344,13 +385,13 @@ fn conditioned_view(view: View, x: &[f32; 29], time: u64) -> View {
         super::order_for_widths([x[0], x[1], x[2]].map(f64::from), f64::from(x[3]), time)[0];
     if reference == View::Medium {
         // Single compressed axis. Retain the analytic minimum magnification.
-        return if time >= 17_000 && view == View::Detail {
+        return if time >= TWO_VIEWS_US && view == View::Detail {
             view
         } else {
             View::Medium
         };
     }
-    if time < 17_000 {
+    if time < TWO_VIEWS_US {
         return view;
     }
     let Some(d) = view.target() else {
@@ -403,6 +444,35 @@ mod tests {
         for s in [None, Some(0.699), Some(f32::NAN)] {
             r.support = s;
             assert!(!preserves_next_view(35000, 2400, &r));
+        }
+    }
+
+    #[test]
+    fn a_saturated_first_override_needs_address_conflict_to_protect_the_unscaled_view() {
+        let mut x = [0f32; 29];
+        x[..4].copy_from_slice(&[30., 31., 32., 31.]);
+        x[15..17].fill(30.);
+        let cap = super::super::super::MAX_SITES;
+        for v in [View::Refined, View::Native] {
+            let choice = Acquisition::select(v, &x, TWO_VIEWS_US);
+            assert_eq!(choice.view, View::Compact);
+            assert_eq!(choice.backup(cap - 1, 2, 6), None);
+            assert_eq!(choice.backup(cap, 1, 6), None);
+            assert_eq!(choice.backup(cap, 0, 0), None);
+            let (next, price) = choice.backup(cap, 2, 6).unwrap();
+            assert_eq!(next, v);
+            assert!(price >= v.admission_us());
+            assert_eq!(price + choice.view.admission_us(), TWO_VIEWS_US);
+            assert_eq!(
+                Acquisition::select(v, &x, TWO_VIEWS_US - 1).backup(cap, 2, 6),
+                None
+            );
+            x[18] = 1.;
+            assert_eq!(Acquisition::select(v, &x, 39_000).backup(cap, 2, 6), None);
+            x[18] = 0.;
+        }
+        for v in [View::Compact, View::Medium, View::Detail] {
+            assert_eq!(Acquisition::select(v, &x, 39_000).backup(cap, 2, 6), None);
         }
     }
 

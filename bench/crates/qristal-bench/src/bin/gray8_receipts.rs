@@ -7,6 +7,9 @@
 //! QRISTAL_DISPATCH=1 adds Y rows for parallel dispatches and one-worker
 //! tile paths, including actual participants and timestamps within the API.
 //! This opt-in diagnostic perturbs runtime. W rows still report worker caps.
+//! With observation-study, QRISTAL_TILES=neither|width|gate|both selects
+//! the two factors of timed tile dispatch. L rows bind plan to actual width.
+//! They never disable the shared cancellation checks within tiles.
 //! QRISTAL_PACE=1 restores the recorded cadence outside the timed decode.
 //! QRISTAL_SAMPLES_DIR creates a new, private output directory. After timing,
 //! export the winning centers and LLRs as little-endian f32 arrays named by
@@ -17,23 +20,30 @@
 //! With --features action-clock, QRISTAL_ACTIONS=measure writes C rows
 //! on stderr. Pass their file as QRISTAL_ACTIONS to replay cold frames.
 //! A tracked sequence must also reproduce T rows (key, track, predecessor).
-//! The first incomplete tracked frame ends that run. Times in the script
+//! The first incomplete tracked frame ends that run with exit code 3
+//! before emitting the frame's result or reading its successor. Times in the script
 //! are per-call offsets. Tracks do not model camera or scheduler latency.
 //! In this mode engine_us is logical. Never pool such rows with wall runs.
 #[cfg(feature = "action-clock")]
 #[path = "gray8_receipts/action_clock.rs"]
 mod action_clock;
+#[cfg(feature = "observation-study")]
+#[path = "gray8_receipts/study.rs"]
+mod study;
 
 use qristal_hal::{BudgetPolicy, ImageView, NativeWorkStealingPool, StdClock};
 use qristal_trace::WinningTraceSink;
-use qristal_vision::{DecodeConfig, LatticePolicy, VisionEngine};
+use qristal_vision::{DecodeConfig, LatticePolicy};
 use std::io::{Read, Seek, SeekFrom};
 use std::time::Instant;
 use std::{env, fs};
 
 fn crc(a: &[f32]) -> u32 {
+    crc_bytes(a.iter().flat_map(|v| v.to_le_bytes()))
+}
+fn crc_bytes(bytes: impl IntoIterator<Item = u8>) -> u32 {
     let mut c = u32::MAX;
-    for byte in a.iter().flat_map(|v| v.to_le_bytes()) {
+    for byte in bytes {
         c ^= u32::from(byte);
         for _ in 0..8 {
             c = (c >> 1) ^ (0xedb88320 & 0u32.wrapping_sub(c & 1));
@@ -45,7 +55,7 @@ fn crc(a: &[f32]) -> u32 {
 #[path = "gray8_receipts/workers.rs"]
 mod workers;
 
-fn main() {
+fn main() -> std::process::ExitCode {
     let args: Vec<_> = env::args().collect();
     assert!(
         args.len() == 4,
@@ -62,6 +72,10 @@ fn main() {
     let budget = args[2].parse::<u64>().unwrap();
     let text = fs::read_to_string(&args[1]).unwrap();
     let detailed = env::var_os("QRISTAL_DECISIONS").is_some();
+    #[cfg(feature = "observation-study")]
+    let mut study = study::Driver::new();
+    #[cfg(feature = "observation-study")]
+    let detailed = detailed || study.enabled();
     let samples = env::var_os("QRISTAL_SAMPLES_DIR").map(std::path::PathBuf::from);
     if let Some(dir) = &samples {
         fs::create_dir(dir).expect("QRISTAL_SAMPLES_DIR must be a new directory");
@@ -93,7 +107,11 @@ fn main() {
         let frame = ImageView::gray8(&gray, w, h).unwrap();
         let track = fields.get(6).copied().unwrap_or("");
         if track.is_empty() || last != track {
-            engine = Some(VisionEngine::with_lattice_policy(policy));
+            #[cfg(feature = "observation-study")]
+            let next = study.reader(policy);
+            #[cfg(not(feature = "observation-study"))]
+            let next = qristal_bench::configured_reader(policy);
+            engine = Some(next);
         }
         if track.is_empty() || last != track {
             previous = "";
@@ -138,7 +156,10 @@ fn main() {
         };
         let elapsed = start.elapsed().as_nanos().div_ceil(1000);
         #[cfg(feature = "action-clock")]
-        clock.emit();
+        if let Err(reason) = clock.emit() {
+            eprintln!("{reason}");
+            return std::process::ExitCode::from(3);
+        }
         if let Some(ref w) = workers {
             w.emit(fields[0]);
         }
@@ -167,6 +188,31 @@ fn main() {
             })
             .count();
         let s = sink.0;
+        #[cfg(feature = "observation-study")]
+        study.emit(
+            fields[0],
+            index,
+            engine.as_mut().unwrap().take_observations(),
+            &s,
+            elapsed,
+        );
+        if let (Some(dir), Some(hit)) = (&samples, result.symbols.first()) {
+            let p = &hit.payload;
+            fs::write(dir.join(format!("{index:06}.payload")), &p.raw_bytes).unwrap();
+            fs::write(
+                dir.join(format!("{index:06}.layout")),
+                format!(
+                    "{} {} {} {} {:?} {:?}",
+                    p.version.0,
+                    p.ec_level.to_format_bits(),
+                    p.mask,
+                    p.transposed,
+                    s.manifold.as_ref().map(|m| m.sampling),
+                    p.rs_blocks
+                ),
+            )
+            .unwrap();
+        }
         let m = s.manifold.as_ref();
         if let (Some(dir), Some(mesh)) = (&samples, m) {
             let export = |label: &str, v: &[f32]| {
@@ -175,6 +221,36 @@ fn main() {
             };
             if !mesh.module_centers.is_empty() {
                 export("centers", &mesh.module_centers);
+            } else if mesh.sampling == qristal_trace::SamplingSource::Rectified {
+                // The raster verifier may integrate several pixels with no
+                // unique sensor center. Retain its actual input and warp.
+                // Never fabricate module coordinates from nominal pitch.
+                let side = s.rectified_size;
+                assert!(side > 0 && side.checked_mul(side) == Some(s.rectified_gray.len()));
+                let mut map = Vec::new();
+                for v in [
+                    u32::try_from(side).unwrap(),
+                    u32::try_from(mesh.grid_n).unwrap(),
+                    crc_bytes(s.rectified_gray.iter().copied()),
+                ] {
+                    map.extend(v.to_le_bytes());
+                }
+                for x in [
+                    mesh.content_offset,
+                    mesh.module_pitch,
+                    mesh.k1,
+                    mesh.cyl_kappa,
+                ]
+                .into_iter()
+                .chain(mesh.homography)
+                {
+                    map.extend(x.to_le_bytes());
+                }
+                for x in &mesh.control_coords {
+                    map.extend(x.to_le_bytes());
+                }
+                fs::write(dir.join(format!("{index:06}.warp")), map).unwrap();
+                fs::write(dir.join(format!("{index:06}.raster")), &s.rectified_gray).unwrap();
             }
             export("llr", &s.soft_llr);
             if let Some(fit) = &mesh.edge_fit {
@@ -294,4 +370,5 @@ fn main() {
             usize::from(m.and_then(|v|v.chart.as_ref()?.surface.as_ref()).is_some()),usize::from(m.is_some_and(|v|v.temporal.is_some())),
             s.decisions.iter().filter(|r|r.join.is_some()).count());
     }
+    std::process::ExitCode::SUCCESS
 }

@@ -1,7 +1,16 @@
 //! Batched radix-2 DIT in the workspace of the optical operators.
 //! Every lane of a row is an independent transform with the same twiddle.
 //! One permutation per axis performs both the transpose and bit reversal.
+use qristal_hal::BudgetTracker;
+
 const MAX_SIDE: usize = 512;
+
+#[inline]
+pub(super) fn checkpoint(budget: Option<&BudgetTracker<'_>>) -> Option<()> {
+    budget
+        .is_none_or(BudgetTracker::has_time_budget)
+        .then_some(())
+}
 
 /// Transform columns of the transposed source and leave them transposed.
 /// Both passes apply the inverse scaling separately, preserving the order of
@@ -13,11 +22,13 @@ fn axis(
     im: &mut [f32],
     order: &[usize],
     inverse: bool,
-) {
+    budget: Option<&BudgetTracker<'_>>,
+) -> Option<()> {
     let n = order.len();
     // Tile along the source rows. Long strided reads at powers of two
     // otherwise evict the next column on set-associative caches.
     for row in (0..n).step_by(16) {
+        checkpoint(budget)?;
         let end = n.min(row + 16);
         for (col, &offset) in order.iter().enumerate() {
             for i in row..end {
@@ -30,12 +41,18 @@ fn axis(
     let sign = if inverse { 1.0_f32 } else { -1.0_f32 };
     let mut len = 2;
     while len <= n {
+        checkpoint(budget)?;
         let half = len / 2;
         let (step_i, step_r) = (sign * core::f32::consts::TAU / len as f32).sin_cos();
         for base in (0..n).step_by(len) {
             let mut wr = 1.0_f32;
             let mut wi = 0.0_f32;
             for j in base..base + half {
+                // Butterfly row pairs are independent within a stage.
+                // Small transforms need only the stage-level check.
+                if n >= 256 && j % 64 == 0 {
+                    checkpoint(budget)?;
+                }
                 let upper = j * n;
                 let lower = (j + half) * n;
                 let (a, b) = re.split_at_mut(lower);
@@ -63,6 +80,7 @@ fn axis(
             }
         }
     }
+    Some(())
 }
 
 /// Square, power-of-two optical windows, through 512. No allocation.
@@ -75,6 +93,21 @@ pub(crate) fn fft2d_in_place(
     n: usize,
     inverse: bool,
 ) {
+    fft2d_until(re, im, scratch_re, scratch_im, n, inverse, None)
+        .expect("a transform without a clock cannot expire");
+}
+
+/// On interruption the four slices contain scratch data only. No
+/// consumer may treat a partially transposed plane as a measurement.
+pub(super) fn fft2d_until(
+    re: &mut [f32],
+    im: &mut [f32],
+    scratch_re: &mut [f32],
+    scratch_im: &mut [f32],
+    n: usize,
+    inverse: bool,
+    budget: Option<&BudgetTracker<'_>>,
+) -> Option<()> {
     assert!((2..=MAX_SIDE).contains(&n) && n.is_power_of_two());
     let mut offsets = [0usize; MAX_SIDE];
     let order = &mut offsets[..n];
@@ -84,8 +117,9 @@ pub(crate) fn fft2d_in_place(
     let t = n * n;
     let (r, i) = (&mut re[..t], &mut im[..t]);
     let (sr, si) = (&mut scratch_re[..t], &mut scratch_im[..t]);
-    axis(r, i, sr, si, order, inverse);
-    axis(sr, si, r, i, order, inverse);
+    axis(r, i, sr, si, order, inverse, budget)?;
+    axis(sr, si, r, i, order, inverse, budget)?;
+    checkpoint(budget)
 }
 
 #[cfg(test)]

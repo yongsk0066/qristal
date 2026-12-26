@@ -5,6 +5,8 @@ use std::cell::RefCell;
 pub(crate) mod exposure;
 mod fft;
 pub(crate) use fft::fft2d_in_place;
+use fft::{checkpoint, fft2d_until};
+use qristal_hal::BudgetTracker;
 
 #[inline]
 fn parabolic_peak_offset(v_minus: f32, v_center: f32, v_plus: f32) -> f32 {
@@ -96,9 +98,25 @@ impl SpectralCepstrumState {
         rx1: usize,
         ry1: usize,
     ) -> SpectralCepstrumReport {
+        self.analyze_until(gray, width, height, rx0, ry0, rx1, ry1, None)
+            .expect("an optical pass without a clock cannot expire")
+    }
+
+    pub(crate) fn analyze_until(
+        &mut self,
+        gray: &[u8],
+        width: usize,
+        height: usize,
+        rx0: usize,
+        ry0: usize,
+        rx1: usize,
+        ry1: usize,
+        budget: Option<&BudgetTracker<'_>>,
+    ) -> Option<SpectralCepstrumReport> {
+        checkpoint(budget)?;
         let mut report = SpectralCepstrumReport::default();
         if width < 24 || height < 24 || gray.len() < width * height {
-            return report;
+            return Some(report);
         }
         let x0 = rx0.min(width - 2);
         let y0 = ry0.min(height - 2);
@@ -180,14 +198,15 @@ impl SpectralCepstrumState {
                 }
             }
 
-            fft2d_in_place(
+            fft2d_until(
                 &mut self.re,
                 &mut self.im,
                 &mut self.scratch_re,
                 &mut self.scratch_im,
                 N,
                 false,
-            );
+                budget,
+            )?;
 
             // Normalized spectral floor (`1e-4 * mean_power`) prevents isolated noise zeroes
             // from dominating the real cepstrum!
@@ -202,14 +221,15 @@ impl SpectralCepstrumState {
                 self.re[i] = (self.power[i] + eps).ln();
                 self.im[i] = 0.0;
             }
-            fft2d_in_place(
+            fft2d_until(
                 &mut self.re,
                 &mut self.im,
                 &mut self.scratch_re,
                 &mut self.scratch_im,
                 N,
                 true,
-            );
+                budget,
+            )?;
 
             let cep_at = |cep: &[f32], dx: isize, dy: isize| -> f32 {
                 let ux = dx.rem_euclid(N as isize) as usize;
@@ -322,14 +342,15 @@ impl SpectralCepstrumState {
             }
         }
 
-        fft2d_in_place(
+        fft2d_until(
             &mut self.re,
             &mut self.im,
             &mut self.scratch_re,
             &mut self.scratch_im,
             N,
             false,
-        );
+            budget,
+        )?;
 
         let mut p_sum = 0.0_f32;
         let mut p_cnt = 0u32;
@@ -525,14 +546,15 @@ impl SpectralCepstrumState {
                 self.im[r * N + c] = 0.0;
             }
         }
-        fft2d_in_place(
+        fft2d_until(
             &mut self.re,
             &mut self.im,
             &mut self.scratch_re,
             &mut self.scratch_im,
             N,
             false,
-        );
+            budget,
+        )?;
         for i in 0..(N * N) {
             self.power[i] = self.re[i] * self.re[i] + self.im[i] * self.im[i];
         }
@@ -610,6 +632,7 @@ impl SpectralCepstrumState {
         }
         report.moire_spike_ratio = f64::from(max_moire_ratio);
 
+        checkpoint(budget)?;
         self.output_meta = [
             report.lattice_e1.0,
             report.lattice_e1.1,
@@ -621,7 +644,7 @@ impl SpectralCepstrumState {
             report.motion_confidence,
             f64::from(max_moire_ratio),
         ];
-        report
+        Some(report)
     }
 
     /// Unified Frequency-domain 2D FFT Spectral Moire Notch + Linear-Motion & Circular-Defocus Wiener Pre-Deblurrer!
@@ -672,6 +695,21 @@ impl SpectralCepstrumState {
         rx1: usize,
         ry1: usize,
     ) -> Option<(&[u8], usize, usize, SpectralCepstrumReport)> {
+        self.pose_until(src, width, height, rx0, ry0, rx1, ry1, None)
+    }
+
+    pub(crate) fn pose_until(
+        &mut self,
+        src: &[u8],
+        width: usize,
+        height: usize,
+        rx0: usize,
+        ry0: usize,
+        rx1: usize,
+        ry1: usize,
+        budget: Option<&BudgetTracker<'_>>,
+    ) -> Option<(&[u8], usize, usize, SpectralCepstrumReport)> {
+        checkpoint(budget)?;
         if width < 24 || height < 24 || src.len() < width * height {
             return None;
         }
@@ -688,7 +726,7 @@ impl SpectralCepstrumState {
             return None;
         }
 
-        let rep = self.analyze_roi(src, width, height, x0, y0, x1, y1);
+        let rep = self.analyze_until(src, width, height, x0, y0, x1, y1, budget)?;
         let has_motion = rep.motion_length_px >= 2.6 && rep.motion_confidence >= 2.8;
         let has_defocus = rep.defocus_radius_px >= 1.9;
         let has_moire = rep.moire_spike_ratio >= 28.0;
@@ -711,7 +749,7 @@ impl SpectralCepstrumState {
         } else {
             0.0
         };
-        let _ = self.wiener_deblur_capped(
+        let out = self.wiener_until(
             &crop,
             rw,
             rh,
@@ -720,8 +758,9 @@ impl SpectralCepstrumState {
             eff_defocus,
             0.022,
             256,
-        );
-        Some((&self.deblurred_gray[..rw * rh], rw, rh, rep))
+            budget,
+        )?;
+        Some((&out[..rw * rh], rw, rh, rep))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -736,11 +775,41 @@ impl SpectralCepstrumState {
         nsr: f32,
         max_fft_dim: usize,
     ) -> &[u8] {
+        self.wiener_until(
+            src,
+            width,
+            height,
+            length_px,
+            angle_rad,
+            defocus_radius_px,
+            nsr,
+            max_fft_dim,
+            None,
+        )
+        .expect("an optical pass without a clock cannot expire")
+    }
+
+    pub(crate) fn wiener_until(
+        &mut self,
+        src: &[u8],
+        width: usize,
+        height: usize,
+        length_px: f64,
+        angle_rad: f64,
+        defocus_radius_px: f64,
+        nsr: f32,
+        max_fft_dim: usize,
+        budget: Option<&BudgetTracker<'_>>,
+    ) -> Option<&[u8]> {
         let pixels = width * height;
-        self.deblurred_gray.resize(pixels, 255);
-        self.deblurred_gray.copy_from_slice(&src[..pixels]);
+        // Scratch may be interrupted. Expose a completed output plane
+        // only. The resampler below overwrites every output location.
+        self.deblurred_gray.clear();
+        checkpoint(budget)?;
+        let src = &src[..pixels];
         if width < 16 || height < 16 {
-            return &self.deblurred_gray;
+            self.deblurred_gray.extend_from_slice(src);
+            return Some(&self.deblurred_gray);
         }
 
         // Choose smallest power-of-2 grid `fft_n in {64, 128, 256, ..=max_fft_dim}` covering ROI
@@ -766,6 +835,9 @@ impl SpectralCepstrumState {
         // Populate padded image with edge clamping so borders produce zero wrap-around ringing!
         let inv_scale = 1.0 / scale;
         for r in 0..fft_n {
+            if r % 32 == 0 {
+                checkpoint(budget)?;
+            }
             let sy = (((r.min(sh - 1)) as f64) * inv_scale)
                 .round()
                 .clamp(0.0, (height - 1) as f64) as usize;
@@ -844,14 +916,15 @@ impl SpectralCepstrumState {
             *v *= inv_psf;
         }
 
-        fft2d_in_place(
+        fft2d_until(
             &mut self.deblur_re,
             &mut self.deblur_im,
             &mut self.deblur_scratch_re,
             &mut self.deblur_scratch_im,
             fft_n,
             false,
-        );
+            budget,
+        )?;
 
         // Automatic Narrowband Screen-Moire Notch Filter:
         // Screen subpixel / refresh grids manifest as razor-sharp Dirac spikes (`> 20x` surrounding
@@ -861,6 +934,9 @@ impl SpectralCepstrumState {
         let max_r = (fft_n as isize) / 2 - 2;
         self.psf_im.assign_len_zero(total);
         for i in 0..total {
+            if i % 16384 == 0 {
+                checkpoint(budget)?;
+            }
             self.psf_im[i] =
                 self.deblur_re[i] * self.deblur_re[i] + self.deblur_im[i] * self.deblur_im[i];
         }
@@ -870,6 +946,9 @@ impl SpectralCepstrumState {
             pow_buf[y * fft_n + x]
         };
         for vy in -max_r..=max_r {
+            if vy % 32 == 0 {
+                checkpoint(budget)?;
+            }
             for ux in -max_r..=max_r {
                 let r2 = ux * ux + vy * vy;
                 if r2 < min_r * min_r {
@@ -899,17 +978,21 @@ impl SpectralCepstrumState {
         self.psf_im.fill(0.0);
 
         if length_px >= 2.5 || defocus_radius_px >= 1.8 {
-            fft2d_in_place(
+            fft2d_until(
                 &mut self.psf_re,
                 &mut self.psf_im,
                 &mut self.deblur_scratch_re,
                 &mut self.deblur_scratch_im,
                 fft_n,
                 false,
-            );
+                budget,
+            )?;
 
             // Wiener filter `X = (H* / (|H|^2 + nsr)) * Y`
             for i in 0..total {
+                if i % 16384 == 0 {
+                    checkpoint(budget)?;
+                }
                 let hr = self.psf_re[i];
                 let hi = self.psf_im[i];
                 let denom = (hr * hr + hi * hi + nsr).max(1e-6);
@@ -920,17 +1003,24 @@ impl SpectralCepstrumState {
             }
         }
 
-        fft2d_in_place(
+        fft2d_until(
             &mut self.deblur_re,
             &mut self.deblur_im,
             &mut self.deblur_scratch_re,
             &mut self.deblur_scratch_im,
             fft_n,
             true,
-        );
+            budget,
+        )?;
 
+        checkpoint(budget)?;
+        self.deblurred_gray.resize(pixels, 0);
         if scale == 1.0 {
             for y in 0..height {
+                if y % 16 == 0 && checkpoint(budget).is_none() {
+                    self.deblurred_gray.clear();
+                    return None;
+                }
                 let d_off = y * width;
                 let s_off = y * fft_n;
                 for x in 0..width {
@@ -940,6 +1030,10 @@ impl SpectralCepstrumState {
             }
         } else {
             for y in 0..height {
+                if y % 16 == 0 && checkpoint(budget).is_none() {
+                    self.deblurred_gray.clear();
+                    return None;
+                }
                 let fy = ((y as f64) * scale).clamp(0.0, (sh - 1) as f64);
                 let y0 = fy.floor() as usize;
                 let y1 = (y0 + 1).min(sh - 1);
@@ -959,7 +1053,7 @@ impl SpectralCepstrumState {
                 }
             }
         }
-        &self.deblurred_gray
+        Some(&self.deblurred_gray)
     }
 }
 
@@ -993,6 +1087,64 @@ pub(crate) fn roi_deblur_us(w: usize, h: usize) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelled_spectral_scratch_cannot_be_seen_as_a_completed_plane() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        use qristal_hal::{BudgetPolicy, MonotonicClock};
+        struct Count(AtomicUsize);
+        impl MonotonicClock for Count {
+            fn now_us(&self) -> u64 {
+                self.0.fetch_add(1, Ordering::Relaxed) as u64
+            }
+        }
+        let clock = Count(AtomicUsize::new(0));
+        let timed = |limit| {
+            clock.0.store(0, Ordering::Relaxed);
+            BudgetTracker::new(
+                &clock,
+                BudgetPolicy {
+                    deadline_us: limit,
+                    ..BudgetPolicy::realtime_42ms()
+                },
+            )
+        };
+        let mut state = SpectralCepstrumState::default();
+        let (w, h) = (163, 151);
+        let plane: Vec<_> = (0..w * h)
+            .map(|i| (i * 13 + i / w * 71 + i / 5) as u8)
+            .collect();
+        let other: Vec<_> = plane.iter().map(|&v| 255 - v).collect();
+        let result = state
+            .wiener_deblur_capped(&plane, w, h, 7., 0.5, 0., 0.022, 128)
+            .to_vec();
+        let full = state
+            .wiener_until(&plane, w, h, 7., 0.5, 0., 0.022, 128, Some(&timed(100_000)))
+            .unwrap();
+        assert_eq!(full, result);
+        let used = clock.0.load(Ordering::Relaxed) as u64;
+        assert!(used > 20);
+        for end in [1, used / 4, used / 2, used - 2, used - 1] {
+            assert!(state
+                .wiener_until(&other, w, h, 7., 0.5, 0., 0.022, 128, Some(&timed(end)))
+                .is_none());
+            assert!(state.deblurred_gray.is_empty());
+            assert_eq!(
+                state.wiener_deblur_capped(&plane, w, h, 7., 0.5, 0., 0.022, 128),
+                result
+            );
+        }
+        state.analyze_roi(&plane, w, h, 0, 0, w - 1, h - 1);
+        let expected = state.output_meta;
+        assert!(state
+            .analyze_until(&other, w, h, 0, 0, w - 1, h - 1, Some(&timed(5)))
+            .is_none());
+        assert_eq!(state.output_meta, expected);
+        state
+            .analyze_until(&plane, w, h, 0, 0, w - 1, h - 1, Some(&timed(100_000)))
+            .unwrap();
+        assert_eq!(state.output_meta, expected);
+    }
 
     #[test]
     fn transform_price_accounts_for_padding_and_roi_clipping() {

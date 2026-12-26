@@ -15,16 +15,17 @@ description = "Zero-dependency wasm32-unknown-unknown resident arena and binary 
 crate-type = ["cdylib", "rlib"]
 
 [features]
+rail-observation = ["qristal-vision/observation-policy"]
 # Optional research build. Leave the packaged analytic engine unchanged.
 adaptive-lattice = ["qristal-vision/learned-lattice"]
 default = ["std"]
 std = ["qristal-trace/std", "qristal-hal/std", "qristal-codec/std", "qristal-vision/std"]
 
 [dependencies]
-qristal-trace = { path = "../qristal-trace", version = "0.5.0", default-features = false }
-qristal-hal = { path = "../qristal-hal", version = "0.5.0", default-features = false }
-qristal-codec = { path = "../qristal-codec", version = "0.5.0", default-features = false, features = ["decode", "encode"] }
-qristal-vision = { path = "../qristal-vision", version = "0.5.0", default-features = false, features = ["std"] }
+qristal-trace = { path = "../qristal-trace", version = "0.6.0", default-features = false }
+qristal-hal = { path = "../qristal-hal", version = "0.6.0", default-features = false }
+qristal-codec = { path = "../qristal-codec", version = "0.6.0", default-features = false, features = ["decode", "encode"] }
+qristal-vision = { path = "../qristal-vision", version = "0.6.0", default-features = false, features = ["std"] }
 
 [lints]
 workspace = true

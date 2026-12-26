@@ -39,28 +39,10 @@ use crate::tables::{
 
 /// Common QR deinterleaving order for the quotient join, rank and backtrace.
 pub(crate) fn stream_block_positions(layout: &BlockLayout) -> Vec<(usize, usize)> {
-    let num_blocks = layout.total_blocks;
-    let ec_len = layout.ec_per_block;
-    let max_data_len = layout
-        .group2
-        .map_or(layout.group1.data_count, |g2| g2.data_count);
-
     let mut stream_to_block = vec![(0usize, 0usize); layout.total_codewords];
-    let mut sp = 0usize;
-    for col in 0..max_data_len {
-        for bi in 0..num_blocks {
-            let (d_cnt, _) = layout.block_spec(bi);
-            if col < d_cnt {
-                stream_to_block[sp] = (bi, col);
-                sp += 1;
-            }
-        }
-    }
-    for col in 0..ec_len {
-        for bi in 0..num_blocks {
-            let (d_cnt, _) = layout.block_spec(bi);
-            stream_to_block[sp] = (bi, d_cnt + col);
-            sp += 1;
+    for block in 0..layout.total_blocks {
+        for (col, stream) in layout.stream_indices(block).enumerate() {
+            stream_to_block[stream] = (block, col);
         }
     }
 

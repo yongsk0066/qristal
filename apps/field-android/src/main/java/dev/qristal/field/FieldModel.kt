@@ -80,7 +80,7 @@ internal class FieldModel(app: Application) : AndroidViewModel(app) {
     private var lastEpoch = -1
     private var previousSensor = 0L
     private var skipped = 0
-    private var lastStart = 0L
+    private var cadence = AcquisitionCadence()
     private var frames = 0
     private var hits = 0
     private var lastLog = 0L
@@ -150,26 +150,38 @@ internal class FieldModel(app: Application) : AndroidViewModel(app) {
                 analyzerEngine?.close()
                 analyzerEngine = null
                 activeLensEpoch = cameraEpoch
-                lastStart = 0
-                previousSensor = 0
+                lastEpoch = -1
             }
             val startNs = SystemClock.elapsedRealtimeNanos()
             val now = startNs / 1_000_000
-            if (lastEpoch != token) { lastEpoch = token; previousSensor = 0; lastStart = 0; skipped = 0 }
-            val throttle = now - lastStart < 85
-            performance.callback(throttle)
-            if (throttle) { skipped++; return }
+            if (lastEpoch != token) {
+                lastEpoch = token
+                previousSensor = 0
+                cadence = AcquisitionCadence()
+                skipped = 0
+            }
+            val rect = image.cropRect
+            val plane = image.planes[0]
+            val crop = LumaCrop(plane.buffer, rect.width(), rect.height(),
+                plane.rowStride, plane.pixelStride, rect.left, rect.top)
+            val admission = cadence.admit(now, crop)
+            performance.callback(admission == null)
+            if (admission == null) { skipped++; return }
             val ts = image.imageInfo.timestamp
             val info = JSONObject().put("throttledSincePrevious", skipped).put("sensorClockRealtime", realtime)
             if (previousSensor > 0) info.put("analyzedSensorIntervalUs", (ts - previousSensor) / 1000)
             if (realtime) info.put("captureToAnalyzerUs", (startNs - ts) / 1000)
-            lastStart = now
+            info.put("frameAdmission", admission.name)
             previousSensor = ts
             skipped = 0
             info.put("requestedZoom",zoom.toDouble())
             val engine = analyzerEngine ?: newEngine().also { analyzerEngine = it }
-            val frame = readFrame(engine, image, cameraId, startNs, info, performance.device, capture)
+            val frame = readFrame(engine, image, crop, cameraId, startNs, info, performance.device, capture)
             if (epoch != token || lensEpoch != cameraEpoch || changingLens) return
+            // Leave detailed receipt parsing to the recorder. The analyzer only
+            // needs to know whether a hypothesis actually ran.
+            val search = frame.result.hypothesisEvaluations > 0
+            cadence.observed(frame.target?.key, search)
             info.put("environment", environment.snapshot(if (realtime) ts else startNs, realtime))
             performance.log(frame)
             newest.set(PendingFrame(token,cameraEpoch,frame))

@@ -1,6 +1,8 @@
 # qristal for Android
 
-The 0.5.0 AAR supplies a Kotlin API and Rust libraries for arm64-v8a, armeabi-v7a and x86_64. The minimum Android API level is 24. The native libraries use 16 KiB segment alignment.
+The 0.6.0 AAR supplies a Kotlin API and Rust libraries for arm64-v8a, armeabi-v7a and x86_64. The minimum Android API level is 24. The native libraries use 16 KiB segment alignment.
+
+For a prebuilt SDK, download one [release AAR](https://github.com/yongsk0066/qristal/releases/tag/v0.6.0). Choose `qristal-v0.6.0-android-analytic.aar` for the default build or `qristal-v0.6.0-android-adaptive.aar` to enable the fitted policies. Verify its entry in `SHA256SUMS.txt`. Copy the selected file into the app module as `libs/qristal-android-release.aar` and use the dependencies below. You can skip the source build.
 
 ## Build and integrate
 
@@ -20,7 +22,7 @@ dependencies {
 }
 ```
 
-For a local Maven build, run `apps/field-android/gradlew -p packages/android publishToMavenLocal` and use `dev.qristal:qristal-android:0.5.0` with `mavenLocal()`. CameraX is supplied by the application. The [field app](../../apps/field-android/README.md) uses the AAR directly.
+For a local Maven build, run `apps/field-android/gradlew -p packages/android publishToMavenLocal` and use `dev.qristal:qristal-android:0.6.0` with `mavenLocal()`. CameraX is supplied by the application. The [field app](../../apps/field-android/README.md) uses the AAR directly.
 
 ## Decode a camera stream
 

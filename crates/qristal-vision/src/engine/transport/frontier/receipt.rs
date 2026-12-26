@@ -8,6 +8,8 @@ use qristal_trace::{DecisionRecord, GraphStep};
 pub(in crate::engine) struct Dispatch {
     pub frame: u64,
     pub offer: crate::scheduler::Offer,
+    /// Time before the engine clock started, already debited at admission.
+    pub preparation_us: u64,
 }
 
 impl Frontier {
@@ -23,7 +25,7 @@ impl Frontier {
         budget: &BudgetTracker<'_>,
         source: &'static str,
     ) -> Option<Box<GraphStep>> {
-        let Dispatch { frame, offer } = current?;
+        let Dispatch { frame, offer, .. } = current?;
         let (root_frame, root_seq) = self.origin?;
         let ledger = budget.verification_ledger();
         Some(Box::new(GraphStep {

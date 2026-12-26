@@ -1146,19 +1146,33 @@ pub fn sample_adaptive_soft_grid(
     n: usize,
     seam_mask: Option<&[u8]>,
 ) -> SoftGrid {
+    sample_adaptive_with_raw(gray, width, height, xy, n, seam_mask).0
+}
+
+// Keep pre-calibration values paired with their grid. A diagnostic caller can
+// retain the operands with no second sampling or estimated inverse mapping.
+fn sample_adaptive_with_raw(
+    gray: &[u8],
+    width: usize,
+    height: usize,
+    xy: &[[f64; 2]],
+    n: usize,
+    seam_mask: Option<&[u8]>,
+) -> (SoftGrid, Vec<f32>) {
     let raw = xy
         .iter()
         .map(|&point| sample_luma(gray, width, height, point))
         .collect::<Vec<_>>();
-    adaptive_from_samples(&raw, n, seam_mask, None).0
+    (adaptive_from_samples(&raw, n, seam_mask, None).0, raw)
 }
 
 const INVALID_LUMA: f32 = -1.;
 const LOCAL_RADIUS: usize = 5;
 pub(crate) fn sample_luma(gray: &[u8], width: usize, height: usize, [px, py]: [f64; 2]) -> f32 {
     if px >= 0.5 && py >= 0.5 && px < (width as f64 - 1.5) && py < (height as f64 - 1.5) {
-        let ix = px.floor() as usize;
-        let iy = py.floor() as usize;
+        // Both coordinates are nonnegative at this point.
+        let ix = px as usize;
+        let iy = py as usize;
         let tx = (px - ix as f64) as f32;
         let ty = (py - iy as f64) as f32;
         let r0 = iy * width + ix;
@@ -1208,6 +1222,30 @@ fn adaptive_from_samples(
     seam_mask: Option<&[u8]>,
     update: Option<LocalUpdate<'_>>,
 ) -> (SoftGrid, (f32, f32)) {
+    adaptive_until(raw_luma, n, seam_mask, update, None)
+        .expect("a calibration without a clock cannot expire")
+}
+
+/// The same photometric calibration for a direct homography, whose
+/// intensities can be streamed without allocating a full coordinate map.
+pub(crate) fn calibrate_projected(
+    raw: &[f32],
+    n: usize,
+    budget: Option<&BudgetTracker<'_>>,
+) -> Option<SoftGrid> {
+    adaptive_until(raw, n, None, None, budget).map(|(grid, _)| grid)
+}
+
+fn adaptive_until(
+    raw_luma: &[f32],
+    n: usize,
+    seam_mask: Option<&[u8]>,
+    update: Option<LocalUpdate<'_>>,
+    budget: Option<&BudgetTracker<'_>>,
+) -> Option<(SoftGrid, (f32, f32))> {
+    if budget.is_some_and(|b| !b.has_time_budget()) {
+        return None;
+    }
     let total = n * n;
     let mut vals: Vec<_> = raw_luma
         .iter()
@@ -1215,6 +1253,10 @@ fn adaptive_from_samples(
         .filter(|&v| v != INVALID_LUMA)
         .collect();
     let (g_dark, g_light) = optical_range(&mut vals);
+    if budget.is_some_and(|b| !b.has_time_budget()) {
+        return None;
+    }
+
     let g_mid = 0.5 * (g_dark + g_light);
     let g_half = (0.5 * (g_light - g_dark)).max(12.0);
 
@@ -1222,6 +1264,10 @@ fn adaptive_from_samples(
     let mut pref_sum = vec![0.0_f64; (n + 1) * (n + 1)];
     let mut pref_cnt = vec![0u32; (n + 1) * (n + 1)];
     for r in 0..n {
+        if r % 16 == 0 && budget.is_some_and(|b| !b.has_time_budget()) {
+            return None;
+        }
+
         let mut row_s = 0.0_f64;
         let mut row_c = 0u32;
         for c in 0..n {
@@ -1241,6 +1287,10 @@ fn adaptive_from_samples(
     let rad = LOCAL_RADIUS;
     let mut llr = vec![0.0_f32; total];
     for r in 0..n {
+        if r % 16 == 0 && budget.is_some_and(|b| !b.has_time_budget()) {
+            return None;
+        }
+
         let r0 = r.saturating_sub(rad);
         let r1 = (r + rad + 1).min(n);
         for c in 0..n {
@@ -1282,7 +1332,7 @@ fn adaptive_from_samples(
         }
     }
 
-    (SoftGrid { size: n, llr }, levels)
+    Some((SoftGrid { size: n, llr }, levels))
 }
 
 /// Converts module-center coordinates `xy[n * n]` into a `33x33` (`SURFACE_GRID_N`) control grid
@@ -1697,6 +1747,8 @@ fn reobserve_addresses(
 ) -> Option<LatticeChartDecodeHit> {
     let read = LatticeRead::sample(gray, width, height, xy, n);
     remeasure::Reread {
+        #[cfg(feature = "observation-study")]
+        binding: None,
         gray,
         width,
         height,
@@ -1709,9 +1761,9 @@ fn reobserve_addresses(
     .map(|r| r.hit)
 }
 
-/// Rank alignment windows by direct witness support, independent
-/// projected bit queries and available interpolation dependencies.
-fn ranked_alignment_proposal(
+/// Execute the selected alignment against the actual image. Selection
+/// cannot supply the displacement, scale, samples, or verification result.
+fn alignment_proposal(
     gray: &[u8],
     width: usize,
     height: usize,
@@ -1719,32 +1771,12 @@ fn ranked_alignment_proposal(
     support: &[u8],
     mut gains: Vec<remeasure::Target>,
     n: usize,
+    module: usize,
     budget: &BudgetTracker<'_>,
 ) -> Option<remeasure::Correction> {
     let version = qristal_codec::Version::from_matrix_size(n)?;
-    let sites = version.alignment_centers();
-    if gains.is_empty() || sites.is_empty() || !budget.can_afford_us(1200) {
-        return None;
-    }
+    let (col, row) = (module % n, module / n);
     let radius = (n / 3).clamp(6, 12);
-    let mut priority = 0;
-    let mut target = None;
-    for &r in sites {
-        for &c in sites {
-            if qristal_codec::tables::fixed_function_bit(version, r.into(), c.into()) != Some(1)
-                || (r == sites[0] && (c == sites[0] || c == *sites.last()?))
-                || (r == *sites.last()? && c == sites[0])
-            {
-                continue;
-            }
-            let score = remeasure::utility(&gains, usize::from(r), usize::from(c), radius);
-            if score > priority {
-                target = Some((usize::from(c), usize::from(r)));
-                priority = score;
-            }
-        }
-    }
-    let (col, row) = target?;
     // The detector requests the center and its two local basis endpoints.
     // Drop the other anchors so the search and optical budget match the rank query.
     let seed = xy[row * n + col];
@@ -2048,6 +2080,8 @@ pub(crate) struct ChartProgress {
     pub(crate) metric: Option<alloc::boxed::Box<qristal_trace::MetricGeometry>>,
     pub(crate) record: qristal_trace::DecisionRecord,
     pub(crate) capture_failed: bool,
+    #[cfg(feature = "observation-policy")]
+    pub(crate) rail: crate::RailOrder,
     #[cfg(feature = "learned-lattice")]
     pub(crate) pattern_refinement: bool,
     #[cfg(feature = "learned-lattice")]
@@ -2300,10 +2334,20 @@ pub(crate) fn advance_chart(
     progress: &mut ChartProgress,
 ) -> LatticeChartOutcome {
     progress.note_exposure();
-    advance_scheduled_chart(gray, width, height, state, budget, progress)
+    advance_scheduled_chart(
+        #[cfg(feature = "observation-study")]
+        None,
+        gray,
+        width,
+        height,
+        state,
+        budget,
+        progress,
+    )
 }
 
 pub(crate) fn advance_scheduled_chart(
+    #[cfg(feature = "observation-study")] study: Option<&crate::study::Study>,
     gray: &[u8],
     width: usize,
     height: usize,
@@ -2311,7 +2355,16 @@ pub(crate) fn advance_scheduled_chart(
     budget: &BudgetTracker<'_>,
     progress: &mut ChartProgress,
 ) -> LatticeChartOutcome {
-    let mut outcome = advance_graph(gray, width, height, state, budget, progress);
+    let mut outcome = advance_graph(
+        #[cfg(feature = "observation-study")]
+        study,
+        gray,
+        width,
+        height,
+        state,
+        budget,
+        progress,
+    );
     if let LatticeChartOutcome::Decoded(hit) = &mut outcome {
         if let Some(a) = hit.addresses.as_mut() {
             a.metric = progress.metric.take();
@@ -2320,6 +2373,7 @@ pub(crate) fn advance_scheduled_chart(
     outcome
 }
 fn advance_graph(
+    #[cfg(feature = "observation-study")] study: Option<&crate::study::Study>,
     gray: &[u8],
     width: usize,
     height: usize,
@@ -2348,6 +2402,13 @@ fn advance_graph(
     if progress.next == Proposal::Reobserve {
         if let Some(geometry) = &progress.geometry {
             if !budget.can_afford_us(2200) {
+                #[cfg(feature = "observation-study")]
+                if let Some(s) = study {
+                    s.record(budget, || crate::study::Evidence::Reread {
+                        graph: progress.ordinal,
+                        phase: "entry-held",
+                    });
+                }
                 return Exhausted;
             }
             let resumed = current_read.is_none();
@@ -2361,6 +2422,8 @@ fn advance_graph(
                 ..Default::default()
             };
             let trial = (remeasure::Reread {
+                #[cfg(feature = "observation-study")]
+                binding: study.map(|s| (progress.ordinal, s)),
                 gray,
                 width,
                 height,
@@ -2369,7 +2432,12 @@ fn advance_graph(
                 stencils: &geometry.stencils,
                 read: &read,
             })
-            .attempt_logged(budget, &mut log);
+            .attempt_logged(
+                budget,
+                &mut log,
+                #[cfg(feature = "observation-policy")]
+                progress.rail,
+            );
             progress.record.no_hit_reads = log.no_hit;
             if let Some((revision, verify_us, limited_on_return)) = log.first {
                 let mut input = proposals::receipt(
@@ -2403,7 +2471,7 @@ fn advance_graph(
                     repaired.verify_us,
                     geometry.stencils.clone(),
                 );
-                receipt.revision = Some(repaired.revision);
+                receipt.revision = repaired.revision;
                 repaired.hit.addresses = Some(receipt);
                 return Decoded(repaired.hit);
             }
@@ -3034,7 +3102,10 @@ mod tests {
             let mut review = edge_fit::Review::default();
             let fit = edge_fit::register(&image, w, w, input(), &budget, &mut review).unwrap();
             assert_eq!(review, edge_fit::Review::Assessed);
-            assert!(edge_fit::register(&image, w, w, input(), &budget, &mut review).is_none());
+            assert_eq!(
+                edge_fit::register(&image, w, w, input(), &budget, &mut review).err(),
+                Some(edge_fit::FitStop::AlreadyAssessed)
+            );
             assert!(fit.before > fit.after);
             assert_eq!(budget.evaluations(), 1);
             assert_eq!(fit.payload.data_codewords, payload.data_codewords);
@@ -3046,9 +3117,14 @@ mod tests {
             }
             let actual = sample_adaptive_soft_grid(&image, w, w, &fit.centers, n, None);
             assert_eq!(actual.llr, fit.read.llr);
+            // A complete optical measurement with no usable gradients
+            // must differ from either kind of pre-measurement refusal.
             let flat = vec![120; w * w];
             let mut rejected = edge_fit::Review::default();
-            assert!(edge_fit::register(&flat, w, w, input(), &budget, &mut rejected).is_none());
+            assert_eq!(
+                edge_fit::register(&flat, w, w, input(), &budget, &mut rejected).err(),
+                Some(edge_fit::FitStop::SparseEdges)
+            );
             assert_eq!(rejected, edge_fit::Review::Assessed);
             let low = BudgetPolicy {
                 max_hypothesis_evaluations: 1,
@@ -3056,11 +3132,17 @@ mod tests {
             };
             let limited = BudgetTracker::new(&FixedClock(0), low);
             let mut pending = edge_fit::Review::default();
-            assert!(edge_fit::register(&image, w, w, input(), &limited, &mut pending).is_none());
+            assert_eq!(
+                edge_fit::register(&image, w, w, input(), &limited, &mut pending).err(),
+                Some(edge_fit::FitStop::EvaluationLimit)
+            );
             assert_eq!(pending, edge_fit::Review::Pending);
             assert_eq!(limited.evaluations(), 0);
             let expired = budget.reserving(budget.remaining_us());
-            assert!(edge_fit::register(&image, w, w, input(), &expired, &mut pending).is_none());
+            assert_eq!(
+                edge_fit::register(&image, w, w, input(), &expired, &mut pending).err(),
+                Some(edge_fit::FitStop::AdmissionTime)
+            );
             assert_eq!(pending, edge_fit::Review::Pending);
             assert_eq!(budget.evaluations(), 1);
         }
@@ -3390,6 +3472,8 @@ mod tests {
                 );
                 let original = super::LatticeRead::sample(&image, side, side, &xy, n);
                 let result = super::remeasure::Reread {
+                    #[cfg(feature = "observation-study")]
+                    binding: None,
                     gray: &image,
                     width: side,
                     height: side,
@@ -3400,7 +3484,7 @@ mod tests {
                 }
                 .attempt(&budget)
                 .unwrap();
-                let rev = result.revision;
+                let rev = result.revision.expect("address correction");
                 let hit = result.hit;
                 let actual = super::LatticeRead::sample(&image, side, side, &hit.module_xy, n);
                 assert!(rev.moved > 0 && rev.moved < rev.total);
@@ -3535,6 +3619,236 @@ mod tests {
             .raw_bytes,
             b"observed patch"
         );
+    }
+
+    #[cfg(feature = "observation-study")]
+    #[test]
+    fn observed_patch_preserves_parent_taps_and_reproduces_a_full_read() {
+        use crate::study::{Account, AlignmentOrder as Order, Evidence, Settings, Study};
+        use core::sync::atomic::AtomicBool;
+        use qristal_hal::{BudgetPolicy, BudgetTracker, FixedClock};
+
+        let (n, side, image, mut xy) = render_address_fixture("observed patch", 4, 6);
+        let a = n - 7;
+        let mut corners = Vec::new();
+        for (i, p) in xy.iter_mut().enumerate() {
+            let d = (i / n).abs_diff(a).max((i % n).abs_diff(a));
+            p[0] += 12.0 * (1.0 - d.saturating_sub(2) as f64 / 11.0).max(0.);
+            if d > 12 {
+                corners.push([(i % n) as i32, (i / n) as i32]);
+            }
+        }
+        let original = super::LatticeRead::sample(&image, side, side, &xy, n);
+        let mut baseline = None;
+        for policy in [
+            Order::Current,
+            Order::Price,
+            Order::Coverage,
+            Order::Rank,
+            Order::Binary,
+            Order::Symbol,
+            Order::Mixed,
+            Order::Optical,
+            Order::Translation,
+            Order::Area,
+            Order::Skip,
+        ] {
+            let budget = BudgetTracker::new(&FixedClock(0), BudgetPolicy::exhaustive_offline());
+            let mut logger = Study::new(Settings {
+                record: true,
+                alignment: policy,
+                ..Default::default()
+            });
+            logger.begin(10);
+            let trial = super::remeasure::Reread {
+                gray: &image,
+                width: side,
+                height: side,
+                xy: &xy,
+                corners: &corners,
+                stencils: &[],
+                read: &original,
+                binding: Some((3, &logger)),
+            };
+            let result = trial.attempt(&budget);
+            let aborted = AtomicBool::new(true);
+            let cancelled = BudgetTracker::with_abort(
+                &FixedClock(0),
+                BudgetPolicy::exhaustive_offline(),
+                Some(&aborted),
+            );
+            assert!(trial.attempt(&cancelled).is_none());
+            assert_eq!(cancelled.verification_ledger().trials(), 0);
+            let frame = logger.take();
+            assert_eq!(frame.omitted, 0);
+            let mut choices = 0;
+            let mut patches = 0;
+            let mut source = 0;
+            for ev in frame.events {
+                match ev.evidence {
+                    Evidence::Parent { graph, sample, .. } => {
+                        source += 1;
+                        assert_eq!(graph, 3);
+                        assert_eq!(sample.centers.len(), n * n);
+                        let taps = sample.taps.unwrap();
+                        assert_eq!(
+                            taps.raw,
+                            original.raw.iter().map(|l| l.to_bits()).collect::<Vec<_>>()
+                        );
+                        assert_eq!(taps.nearest, original.nearest);
+                    }
+                    Evidence::Choice(c) => {
+                        choices += 1;
+                        assert_eq!(c.policy, policy);
+                        assert_eq!(c.original, Some(a * n + a));
+                        assert_eq!(c.selected, (policy != Order::Skip).then_some(a * n + a));
+                    }
+                    Evidence::Patch(p) => {
+                        patches += 1;
+                        let coords = p
+                            .sample
+                            .centers
+                            .iter()
+                            .map(|pair| pair.map(f64::from_bits))
+                            .collect::<Vec<_>>();
+                        let full = super::LatticeRead::sample(&image, side, side, &coords, n);
+                        let taps = p.sample.taps.unwrap();
+                        assert_eq!(p.cells.len(), n * n);
+                        for (i, c) in p.cells.iter().enumerate() {
+                            let (old, new) = (original.adaptive.llr[i], full.adaptive.llr[i]);
+                            assert_eq!(taps.raw[i], full.raw[i].to_bits());
+                            assert_eq!(taps.nearest[i], full.nearest[i]);
+                            assert_eq!(p.sample.llr[i], new.to_bits());
+                            assert_eq!(c.moved, xy[i] != coords[i]);
+                            assert_eq!(c.raw, original.raw[i].to_bits() != full.raw[i].to_bits());
+                            assert_eq!(c.nearest, original.nearest[i] != full.nearest[i]);
+                            assert_eq!(c.llr, old.to_bits() != new.to_bits());
+                            assert_eq!(c.sign, (old < 0.) != (new < 0.));
+                            assert_eq!(c.weak, (old.abs() < 1.) != (new.abs() < 1.));
+                        }
+                        assert_eq!(p.levels, [original.levels, full.levels]);
+                        for b in p.revisions.unwrap() {
+                            assert_eq!(
+                                b.parent.shape.unknown_bits + b.newly_unknown,
+                                b.observed.shape.unknown_bits + b.released
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!((source, choices), (1, 1));
+            if policy == Order::Skip {
+                assert!(result.is_none());
+                assert_eq!(patches, 0);
+            } else {
+                let hit = result.unwrap().hit;
+                assert_eq!(hit.payload.raw_bytes, b"observed patch");
+                assert_eq!(patches, 1);
+                let receipt = (hit.module_xy, hit.soft_grid.llr, Account::read(&budget));
+                assert_eq!(baseline.get_or_insert_with(|| receipt.clone()), &receipt);
+            }
+        }
+    }
+
+    #[cfg(feature = "observation-study")]
+    #[test]
+    fn clipping_preserves_sensor_signs_and_charges_the_existing_order_once() {
+        use crate::llr_sampler::conditional::illumination::rail_order;
+        use crate::study::{Evidence, RailOrder, Settings, Study};
+        use core::sync::atomic::AtomicBool;
+        use qristal_hal::{BudgetPolicy, BudgetTracker, FixedClock};
+
+        for mask in [0, 3, 7] {
+            let (n, side, mut image, xy) = render_address_fixture("read-boundary", 2, mask);
+            let mut noisy = Vec::new();
+            for byte in
+                qristal_codec::tables::zigzag_data_coords(qristal_codec::Version::new(2).unwrap())
+                    .chunks_exact(8)
+            {
+                if let Some(i) = byte
+                    .iter()
+                    .map(|&(r, c)| r as usize * n + c as usize)
+                    .find(|&i| image[xy[i][1] as usize * side + xy[i][0] as usize] == 10)
+                {
+                    image[xy[i][1] as usize * side + xy[i][0] as usize] = 255;
+                    noisy.push(i as u16);
+                    if noisy.len() == 14 {
+                        break;
+                    }
+                }
+            }
+            assert_eq!(noisy.len(), 14);
+            let mut read = super::LatticeRead::sample(&image, side, side, &xy, n);
+            let idx = noisy[0] as usize;
+            // Reproduce a bilinear result just outside the physical endpoint.
+            read.raw[idx] = f32::from_bits(255f32.to_bits() + 2);
+            let (dark, costs) = rail_order(&read.raw, &read.adaptive).unwrap();
+            assert!(!dark);
+            assert!(noisy
+                .iter()
+                .all(|&i| costs[i as usize] == 1 && read.adaptive.llr[i as usize] > 0.));
+            for invalid in [-1., 255.5, f32::NAN, f32::INFINITY] {
+                let mut bad = read.raw.clone();
+                bad[idx] = invalid;
+                assert!(rail_order(&bad, &read.adaptive).is_none());
+            }
+            let mut mirrored = read.adaptive.clone();
+            mirrored.llr.iter_mut().for_each(|l| *l = -*l);
+            let inv: Vec<_> = read.raw.iter().map(|&y| (255. - y).max(0.)).collect();
+            assert_eq!(rail_order(&inv, &mirrored), Some((true, costs.clone())));
+            assert!(rail_order(&vec![245.; n * n], &read.adaptive).is_none());
+
+            let mut s = Study::new(Settings {
+                record: true,
+                rail: RailOrder::BeforeMotion,
+                ..Default::default()
+            });
+            s.begin(1);
+            let req = super::remeasure::Reread {
+                gray: &image,
+                width: side,
+                height: side,
+                xy: &xy,
+                corners: &[],
+                stencils: &[],
+                read: &read,
+                binding: Some((0, &s)),
+            };
+            let stop = AtomicBool::new(true);
+            let abort = BudgetTracker::with_abort(
+                &FixedClock(0),
+                BudgetPolicy::realtime_42ms(),
+                Some(&stop),
+            );
+            assert!(req.attempt(&abort).is_none());
+            assert_eq!(abort.verification_ledger().trials(), 0);
+            assert_eq!(abort.evaluations(), 0);
+            let budget = BudgetTracker::new(&FixedClock(0), BudgetPolicy::realtime_42ms());
+            budget.verification_ledger().try_admit_trial(0, 40).unwrap();
+            let spent = budget.verification_ledger().spent_alpha_q48();
+            let result = req.attempt(&budget).unwrap();
+            assert_eq!(result.hit.payload.text, "read-boundary");
+            assert!(result.revision.is_none());
+            assert_eq!(result.hit.module_xy, xy);
+            assert_eq!(result.hit.soft_grid.llr, read.adaptive.llr);
+            assert_eq!(budget.verification_ledger().trials(), 2);
+            assert_eq!(budget.evaluations(), 1);
+            assert!(budget.verification_ledger().spent_alpha_q48() > spent);
+            let mut count = 0;
+            for e in s.take().events {
+                if let Evidence::Ordered(o) = e.evidence {
+                    count += 1;
+                    assert_eq!(o.costs, costs);
+                    assert_eq!(o.outcome, "verified");
+                    assert_eq!(o.changed.len(), noisy.len());
+                    assert!(noisy
+                        .iter()
+                        .all(|i| o.admitted.contains(i) && o.changed.contains(i)));
+                }
+            }
+            assert_eq!(count, 1);
+        }
     }
 
     #[test]

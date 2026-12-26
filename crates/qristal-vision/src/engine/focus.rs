@@ -139,7 +139,9 @@ fn extract(
     };
     let (u, v) = (rw / 2, rh / 2);
     let mut binary = vec![255; u * v];
-    grid.binary_only(&view, u, l0_tile_size(u, v), &mut binary);
+    if !grid.binary_until(&view, u, l0_tile_size(u, v), &mut binary, Some(budget)) {
+        return Vec::new();
+    }
     let mut result = Vec::new();
     // Connectivity of white holes and dark ink differ. Reuse the same
     // threshold map, with one partition per foreground convention.
@@ -245,6 +247,8 @@ impl VisionEngine {
             let slot =
                 (allow_continuation && !window.inverted).then_some(&mut self.pending_lattice);
             if let Some(hit) = observations::read_coarse_rings(
+                #[cfg(feature = "observation-study")]
+                self.study.as_deref(),
                 Some(window),
                 img,
                 slot,

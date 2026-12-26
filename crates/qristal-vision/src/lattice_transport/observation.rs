@@ -131,19 +131,47 @@ pub(crate) use coverage::Peer;
 
 /// Detail views share an origin, a phase and a bound on area. Two targets
 /// that round to the same eighth must not buy a second copy of that graph.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Window {
+    #[default]
+    Original,
+    #[cfg(feature = "observation-study")]
+    Symmetric,
+    #[cfg(feature = "observation-study")]
+    Enclosing,
+}
+
+impl Window {
+    // Padding in *module* coordinates. Use for both resampling and the
+    // active-pixel mask. Opposite role assignments swap the two ends.
+    pub(super) fn padding(self) -> (f64, f64) {
+        match self {
+            Self::Original => (5., 4.),
+            #[cfg(feature = "observation-study")]
+            Self::Symmetric => (4.5, 4.5),
+            #[cfg(feature = "observation-study")]
+            Self::Enclosing => (5., 5.),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Default)]
-pub(crate) struct ObservedScales(u16, bool);
+pub(crate) struct ObservedScales {
+    phases: u16,
+    duplicate: bool,
+    pub(crate) window: Window,
+}
 impl ObservedScales {
     pub(crate) fn claim(&mut self, ceiling: f64, pitch: f64, target: f64) -> Option<f64> {
         let floor = if ceiling < 1. { 0.5 } else { 1. };
         let scale = ceiling.min(((8. * target / pitch).round() / 8.).max(floor));
         // Thirteen distinct phases (4/8 through 16/8) fit the same mask.
         let key = 1u16 << ((scale * 8.) as u32 - 4);
-        if self.0 & key != 0 {
-            self.1 = true;
+        if self.phases & key != 0 {
+            self.duplicate = true;
             return None;
         }
-        self.0 |= key;
+        self.phases |= key;
         Some(scale)
     }
 }
@@ -154,10 +182,18 @@ pub(crate) fn order(pose: &ThreeFinderPose, remaining_us: u64) -> [View; 3] {
     order_for_widths(spans, pose.avg_finder_px, remaining_us)
 }
 
-fn order_for_widths([small, median, large]: [f64; 3], mean: f64, remaining_us: u64) -> [View; 3] {
+// Empirical cost threshold shared by analytic ordering and the adaptive
+// density projection. It grants an opportunity, never a time guarantee.
+const TWO_VIEWS_US: u64 = 17_000;
+
+pub(crate) fn order_for_widths(
+    [small, median, large]: [f64; 3],
+    mean: f64,
+    remaining_us: u64,
+) -> [View; 3] {
     use View::*;
     let one_compressed = small < 0.72 * median && median >= 0.88 * large;
-    let scarce = remaining_us < 17_000;
+    let scarce = remaining_us < TWO_VIEWS_US;
 
     // The small finder is under-resolved along one axis. Compact wins
     // on the simulator but loses independent detail on recaptured edges.
@@ -412,10 +448,10 @@ impl View {
 }
 impl ObservedScales {
     pub(crate) fn begin(&mut self) {
-        self.1 = false;
+        self.duplicate = false;
     }
     pub(crate) fn duplicate(&self) -> bool {
-        self.1
+        self.duplicate
     }
 }
 

@@ -24,34 +24,24 @@ internal data class Frame(
     val symbol get() = result.symbols.firstOrNull()
 }
 
-internal fun readFrame(engine: QristalEngine, image: ImageProxy, cameraId: String, startNs: Long,
+internal fun readFrame(engine: QristalEngine, image: ImageProxy, crop: LumaCrop, cameraId: String, startNs: Long,
     perf: JSONObject, device: JSONObject?, capture: CaptureMetadata): Frame {
     val wall = System.currentTimeMillis()
-    val crop = image.cropRect
-    val width = crop.width()
-    val height = crop.height()
-    val plane = image.planes[0]
-    val row = plane.rowStride
-    val pixel = plane.pixelStride
-    val buf = plane.buffer.duplicate()
-    val offset = buf.position() + crop.top * row + crop.left * pixel
+    val width = crop.width
+    val height = crop.height
+    val row = crop.row
+    val pixel = crop.pixel
+    val offset = crop.offset
     val cpuStart = Debug.threadCpuTimeNanos()
     val processCpuStart = android.os.Process.getElapsedCpuTime()
     val sdkStart = SystemClock.elapsedRealtimeNanos()
-    val result = engine.decodeDirectPlane(buf, width, height, row, pixel, planeOffsetBytes = offset,
+    val result = engine.decodeDirectPlane(crop.buffer, width, height, row, pixel, planeOffsetBytes = offset,
         options = DecodeOptions(deadlineMs = LIVE_BUDGET_MS, withSamples = true, withRecovery = true))
     val sdkEnd = SystemClock.elapsedRealtimeNanos()
     val processCpuMs = android.os.Process.getElapsedCpuTime() - processCpuStart
     val cpuEnd = Debug.threadCpuTimeNanos()
     // The snapshot and the result share the exact samples, before this ImageProxy is closed.
-    val gray = ByteArray(width * height)
-    for (y in 0 until height) {
-        val start = offset + y * row
-        if (pixel == 1) {
-            buf.position(start)
-            buf.get(gray, y * width, width)
-        } else for (x in 0 until width) gray[y * width + x] = buf.get(start + x * pixel)
-    }
+    val gray = crop.snapshot()
     val copyEnd = SystemClock.elapsedRealtimeNanos()
     val rotation = image.imageInfo.rotationDegrees
     val swap = rotation == 90 || rotation == 270
@@ -65,11 +55,6 @@ internal fun readFrame(engine: QristalEngine, image: ImageProxy, cameraId: Strin
         Target(key, corners.map { it.x }.average(), corners.map { it.y }.average(),
             max(corners.maxOf { it.x } - corners.minOf { it.x }, corners.maxOf { it.y } - corners.minOf { it.y }))
     } else null
-    val signature = IntArray(64) { i ->
-        val x = ((i % 8 * 2 + 1) * width / 16).coerceAtMost(width - 1)
-        val y = ((i / 8 * 2 + 1) * height / 16).coerceAtMost(height - 1)
-        gray[y * width + x].toInt() and 255
-    }
     perf.put("analyzerStartNs", startNs).put("sdkStartNs", sdkStart).put("sdkEndNs", sdkEnd)
         .put("sdkWallUs", (sdkEnd - sdkStart) / 1000)
         .put("inputPlane", JSONObject()
@@ -81,5 +66,5 @@ internal fun readFrame(engine: QristalEngine, image: ImageProxy, cameraId: Strin
         .put("readWallUs", (SystemClock.elapsedRealtimeNanos() - startNs) / 1000)
         .put("capture", capture.take(image.imageInfo.timestamp))
     return Frame(gray, width, height, image.width, image.height, crop.left, crop.top, row, pixel, rotation,
-        image.imageInfo.timestamp, wall, cameraId, result, corners, target, signature, perf, device)
+        image.imageInfo.timestamp, wall, cameraId, result, corners, target, crop.signature, perf, device)
 }

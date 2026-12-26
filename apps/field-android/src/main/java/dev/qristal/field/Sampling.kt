@@ -23,8 +23,11 @@ private fun phaseRead(channel: String): Boolean =
     channel == "motion-two-finder-phase" || channel == "motion-finder-ring-phase" ||
     channel == "landmark-phase" || channel == "finder-ring-phase" || channel == "two-finder-phase"
 
+internal fun rectifiedTitle(size: Int): String =
+    if (size in 1..8192) "$size × $size px" else "전체 영상 미기록"
+
 internal fun samplerTitle(mode: String, channel: String = ""): String = when (mode) {
-    "RECTIFIED" -> "정류 영상 표본"
+    "RECTIFIED" -> "정류 좌표계 표본"
     "DIRECT" -> "직접 표본"
     "ADAPTIVE" -> "격자 · 국소 임계값"
     "GLOBAL" -> "격자 · 전역 임계값"
@@ -43,6 +46,10 @@ internal fun observationTitle(channel: String): String? {
     if (channel.startsWith("motion-") && !channel.startsWith("motion-motion-")) {
         return observationTitle(channel.removePrefix("motion-"))?.let { "노출 이동 보정 · $it" }
     }
+    // Only the source of the completed triple is known here. The wire
+    // sampling mode still determines which measurements reached the codec.
+    if (channel == "pose-graph-interior") return "파인더 3점 보완 · 낮은 밝기 임계값"
+    if (channel == "pose-graph-envelope") return "파인더 3점 보완 · 높은 밝기 임계값"
     if (channel == "projective-remeasured") return "이전 사영 좌표 · 현재 경계 재측정"
     if (channel == "chart-edge-registered") return "격자 · 흑백 경계 보정 후 재판독"
     if (channel == "ring-edge-registered") return "파인더 · 흑백 경계 보정 후 재판독"

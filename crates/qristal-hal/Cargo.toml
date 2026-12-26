@@ -16,6 +16,8 @@ default = ["std"]
 std = []
 # Opt-in deterministic benchmark clock. All normal clocks ignore action marks.
 action-clock = []
+# Host-only counterfactual execution plans. SDK policy remains fixed.
+observation-study = ["std"]
 
 [lints]
 workspace = true
